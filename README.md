@@ -1,8 +1,9 @@
 # Möbius desktop
 
 Möbius for Mac, Windows and Linux. Like the phone app: sign in once with
-mobius.you (in your own browser), see every workspace of your account, and
-open any of them in the app. The Workspace menu switches between them
+mobius.you (in a small sign-in window; Google's sign-in continues in your
+browser, because Google doesn't allow signing in inside apps), see every
+workspace of your account, and open any of them in the app. The Workspace menu switches between them
 (Cmd/Ctrl+1–9), File → All workspaces (Cmd/Ctrl+Shift+O) goes back to the list.
 
 ## Prototype limits (0.1.0)

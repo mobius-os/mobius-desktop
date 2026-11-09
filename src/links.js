@@ -41,4 +41,28 @@ function popupTarget(url, workspaceOrigin) {
   return EXTERNAL_SCHEMES.has(parsed.protocol) ? 'external' : 'block'
 }
 
-module.exports = { navigationTarget, popupTarget, isMobiusAccountPage }
+/**
+ * Where a navigation of the in-app sign-in window goes:
+ * - "callback": the sign-in's answer (the app's own return link), caught by the app;
+ * - "browser":  Google's sign-in, which refuses to run inside apps, so the
+ *               sign-in continues in the computer's browser;
+ * - "stay":     mobius.you itself and Apple's sign-in pages;
+ * - "external": any other web page (privacy policy links, GitHub, …);
+ * - "block":    anything else.
+ * accountOrigin is mobius.you, or a stand-in during development.
+ */
+function signInTarget(url, accountOrigin, callbackScheme) {
+  const parsed = parse(url)
+  if (!parsed) return 'block'
+  if (parsed.protocol === `${callbackScheme}:`) return 'callback'
+  if (parsed.protocol !== 'https:' && parsed.origin !== accountOrigin) {
+    return parsed.protocol === 'http:' ? 'external' : 'block'
+  }
+  if (parsed.origin === accountOrigin || isMobiusAccountPage(url)) return 'stay'
+  const host = parsed.hostname
+  if (host === 'accounts.google.com') return 'browser'
+  if (host === 'apple.com' || host.endsWith('.apple.com')) return 'stay'
+  return 'external'
+}
+
+module.exports = { navigationTarget, popupTarget, isMobiusAccountPage, signInTarget }

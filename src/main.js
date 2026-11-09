@@ -1,7 +1,7 @@
 // Möbius for the desktop: one window, one mobius.you account, every workspace.
 //
-// Like the phone app, it shows a start screen until you sign in (in your own
-// browser), then the list of your workspaces, and opens one in the same
+// Like the phone app, it shows a start screen until you sign in (in a small
+// mobius.you window; Google's sign-in continues in your browser), then the list of your workspaces, and opens one in the same
 // window. The Workspace menu switches between them. The last workspace opens
 // again at the next launch.
 
@@ -13,10 +13,12 @@ const {
   AccountError, AccountService, AUTH_CALLBACK_SCHEME, MOBIUS_BASE_URL,
   authorizeUrl, newPkce, parseCallback, workspaceOrigin,
 } = require('./account')
-const { navigationTarget, popupTarget } = require('./links')
+const { navigationTarget, popupTarget, signInTarget } = require('./links')
 const { Store } = require('./store')
 
 const WORKSPACE_PARTITION = 'persist:workspaces'
+// The sign-in window's own web data, kept in memory only.
+const SIGN_IN_PARTITION = 'mobius-sign-in'
 // Asked for by the shell; everything else is refused.
 const WORKSPACE_PERMISSIONS = new Set([
   'clipboard-read', 'clipboard-sanitized-write', 'fileSystem', 'fullscreen',
@@ -29,10 +31,12 @@ let mainWindow = null
 let workspaceView = null
 let currentWorkspace = null // { url, origin, name }
 let pendingSignIn = null // { verifier, state }
+let signInWindow = null
 let pendingLinks = []
 const state = {
   screen: 'start', // "start" | "workspaces"
   busy: false,
+  signInWhere: null, // while signing in: "window" | "browser"
   error: null,
   errorMessage: null,
   account: null,
@@ -299,17 +303,96 @@ async function refreshWorkspaces() {
 // ---- sign-in ----
 
 function beginSignIn(forceLogin) {
+  closeSignInWindow()
   pendingSignIn = newPkce()
-  state.busy = true
-  state.error = null
-  state.errorMessage = null
+  Object.assign(state, { busy: true, signInWhere: 'window', error: null, errorMessage: null })
   publish()
-  shell.openExternal(authorizeUrl(pendingSignIn, { forceLogin })).catch(() => {
-    pendingSignIn = null
-    state.busy = false
-    state.error = 'browser'
-    publish()
+  openSignInWindow(pendingSignIn, authorizeUrl(pendingSignIn, { forceLogin, baseUrl: account.baseUrl }))
+}
+
+/**
+ * The mobius.you sign-in page in a small window of the app. Email and Apple
+ * finish here and the window catches the answer itself. Google refuses to sign
+ * in inside apps, so choosing it continues this same sign-in in the browser.
+ */
+function openSignInWindow(signIn, url) {
+  const accountOrigin = new URL(account.baseUrl).origin
+  const win = new BrowserWindow({
+    parent: mainWindow || undefined,
+    width: 480,
+    height: 720,
+    minWidth: 360,
+    minHeight: 480,
+    title: 'Sign in to Möbius',
+    autoHideMenuBar: true,
+    backgroundColor: '#000000',
+    show: false,
+    webPreferences: { partition: SIGN_IN_PARTITION, contextIsolation: true, sandbox: true, nodeIntegration: false },
   })
+  signInWindow = win
+  const contents = win.webContents
+  const current = () => signInWindow === win && pendingSignIn === signIn
+  const route = (event, target) => {
+    const where = signInTarget(target, accountOrigin, AUTH_CALLBACK_SCHEME)
+    if (where === 'stay') return
+    event.preventDefault()
+    if (!current()) return
+    if (where === 'callback') {
+      closeSignInWindow()
+      receiveLink(target)
+    } else if (where === 'browser') {
+      continueInBrowser(signIn)
+    } else if (where === 'external') {
+      shell.openExternal(target)
+    }
+  }
+  contents.on('will-navigate', route)
+  contents.on('will-redirect', route)
+  contents.setWindowOpenHandler(({ url: target }) => {
+    if (/^https?:/i.test(target)) shell.openExternal(target)
+    return { action: 'deny' }
+  })
+  contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+    // -3 is a navigation this window cancelled itself (its answer, or Google).
+    if (!isMainFrame || code === -3 || !current()) return
+    closeSignInWindow()
+    signInEnded('network')
+  })
+  win.on('page-title-updated', (event) => event.preventDefault())
+  win.once('ready-to-show', () => win.show())
+  win.on('closed', () => {
+    if (signInWindow !== win) return
+    signInWindow = null
+    // Closed by hand before finishing: the sign-in is cancelled.
+    if (pendingSignIn === signIn && state.signInWhere === 'window') {
+      pendingSignIn = null
+      signInEnded(null)
+    }
+  })
+  contents.loadURL(url).catch(() => {})
+}
+
+/** Google: the same sign-in (same check values) goes on in the browser. */
+function continueInBrowser(signIn) {
+  state.signInWhere = 'browser'
+  closeSignInWindow()
+  publish()
+  shell.openExternal(authorizeUrl(signIn, { baseUrl: account.baseUrl })).catch(() => {
+    if (pendingSignIn !== signIn) return
+    pendingSignIn = null
+    signInEnded('browser')
+  })
+}
+
+function closeSignInWindow() {
+  const win = signInWindow
+  signInWindow = null
+  if (win && !win.isDestroyed()) win.close()
+}
+
+function signInEnded(error) {
+  Object.assign(state, { busy: false, signInWhere: null, error, errorMessage: null })
+  publish()
 }
 
 async function receiveLink(link) {
@@ -317,20 +400,20 @@ async function receiveLink(link) {
     pendingLinks.push(link)
     return
   }
-  showWindow()
   const signIn = pendingSignIn
-  if (!signIn) return
+  if (!signIn) return showWindow()
+  closeSignInWindow()
+  showWindow()
   let code
   try {
     ({ code } = parseCallback(link, signIn.state))
   } catch (error) {
     if (error.kind === 'invalid') return // not the answer to this sign-in
     pendingSignIn = null
-    state.busy = false
-    state.error = error.kind === 'denied' ? 'denied' : 'signin'
-    return publish()
+    return signInEnded(error.kind === 'denied' ? 'denied' : 'signin')
   }
   pendingSignIn = null
+  state.signInWhere = null
   try {
     const session = await account.exchange(code, signIn.verifier, deviceName())
     await store.saveToken(session.token)
@@ -354,14 +437,16 @@ async function signOut() {
   const token = store.token
   if (token) account.revoke(token).catch(() => {})
   signedOut()
-  await session.fromPartition(WORKSPACE_PARTITION).clearStorageData().catch(() => {})
+  await Promise.all([WORKSPACE_PARTITION, SIGN_IN_PARTITION].map((name) =>
+    session.fromPartition(name).clearStorageData().catch(() => {})))
 }
 
 function signedOut(reason = null) {
   closeWorkspace()
   store.clearAccount()
   pendingSignIn = null
-  Object.assign(state, { screen: 'start', busy: false, error: reason, errorMessage: null, account: null, workspaces: [] })
+  closeSignInWindow()
+  Object.assign(state, { screen: 'start', busy: false, signInWhere: null, error: reason, errorMessage: null, account: null, workspaces: [] })
   publish()
   buildMenu()
 }
@@ -391,8 +476,8 @@ function registerIpc() {
   ipcMain.handle('launcher:cancelSignIn', (event) => {
     if (!fromLauncher(event)) return
     pendingSignIn = null
-    state.busy = false
-    publish()
+    closeSignInWindow()
+    signInEnded(null)
   })
   ipcMain.handle('launcher:open', (event, url) => {
     if (fromLauncher(event) && state.workspaces.some((item) => item.url === url)) openWorkspace(url)

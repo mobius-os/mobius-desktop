@@ -1,5 +1,7 @@
-// End-to-end run against a stand-in mobius.you: sign in, list, open a real
-// workspace, check the bridge, and save screenshots. Run with:
+// End-to-end run against a stand-in mobius.you: sign in with email in the
+// app's sign-in window, list, open a real workspace, check the bridge, sign
+// out, then sign in with Google (which continues in the browser), and save
+// screenshots. Run with:
 //   WORKSPACE_URL=https://… OUT=dir xvfb-run electron test/e2e.js
 const http = require('node:http')
 const fs = require('node:fs')
@@ -12,9 +14,25 @@ const HANDOFF = 'X-Mobius-Web-Session'
 const seen = []
 const results = {}
 
+let authState = null
+const SIGNIN_PAGE = `<!doctype html><title>Sign in</title><body style="font:16px sans-serif;padding:24px">
+<h1>Sign in to Möbius</h1>
+<form method="post" action="/auth/google"><button id="google">Continue with Google</button></form>
+<form method="post" action="/signin/email"><input id="email" name="email"><input id="password" name="password" type="password"><button id="email-go">Sign in</button></form>`
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x')
-  seen.push(url.pathname)
+  seen.push(`${req.method} ${url.pathname}`)
+  if (url.pathname === '/app/v1/authorize') {
+    authState = url.searchParams.get('state')
+    res.writeHead(302, { Location: '/?action=signin' }); return res.end()
+  }
+  if (url.pathname === '/' && req.method === 'GET') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(SIGNIN_PAGE) }
+  if (url.pathname === '/signin/email' && req.method === 'POST') {
+    res.writeHead(302, { Location: `you.mobius.app://auth/callback?code=code_1&state=${authState}` }); return res.end()
+  }
+  if (url.pathname === '/auth/google' && req.method === 'POST') {
+    res.writeHead(302, { Location: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x' }); return res.end()
+  }
   const json = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)) }
   if (url.pathname === '/app/v1/token') return json(200, { token: 'tok_e2e', account: { id: '1', name: 'Alen', email: 'alen@example.com' } })
   if (url.pathname === '/api/app/v1/workspaces') {
@@ -44,11 +62,12 @@ server.listen(0, '127.0.0.1', () => {
   base = `http://127.0.0.1:${server.address().port}`
   process.env.MOBIUS_DESKTOP_BASE_URL = base
   app.setPath('userData', fs.mkdtempSync(path.join(require('os').tmpdir(), 'mobius-desktop-e2e-')))
-  // The system browser would show mobius.you; answer the way it redirects.
+  // Only Google's sign-in goes to the browser; it answers with the app's link.
+  results.browserOpened = []
   shell.openExternal = async (target) => {
+    results.browserOpened.push(target)
     const state = new URL(target).searchParams.get('state')
-    results.authorizeUrl = target
-    setTimeout(() => app.emit('open-url', { preventDefault() {} }, `you.mobius.app://auth/callback?code=code_1&state=${state}`), 300)
+    setTimeout(() => app.emit('open-url', { preventDefault() {} }, `you.mobius.app://auth/callback?code=code_2&state=${state}`), 300)
   }
   require('../src/main.js')
   app.whenReady().then(run).catch((error) => { console.error('E2E FAILED', error); app.exit(1) })
@@ -66,8 +85,21 @@ async function run() {
   const launcher = win.webContents
   await wait(800)
   await shot(launcher, '1-start')
+  const signInWindow = () => BrowserWindow.getAllWindows().find((w) => w !== win && !w.isDestroyed())
+  const signInPage = async () => {
+    await until(() => signInWindow() && !signInWindow().webContents.isLoading() &&
+      signInWindow().webContents.executeJavaScript("!!document.getElementById('google')"))
+    return signInWindow()
+  }
   await launcher.executeJavaScript("document.getElementById('sign-in').click()")
+  let page = await signInPage()
+  results.signInWindowTitle = page.getTitle()
+  results.launcherWhileSigningIn = await launcher.executeJavaScript("document.getElementById('waiting').textContent.trim()")
+  await shot(page.webContents, '1b-signin-window')
+  await page.webContents.executeJavaScript("document.getElementById('email').value='a@b.c'; document.getElementById('password').value='x'; document.getElementById('email-go').click()")
   await until(() => launcher.executeJavaScript("document.querySelectorAll('#list li').length === 2"))
+  results.emailSignInStayedInApp = results.browserOpened.length === 0
+  results.signInWindowClosedAfterEmail = !signInWindow()
   await wait(400)
   await shot(launcher, '2-workspaces')
   await launcher.executeJavaScript("document.querySelector('#list li').click()")
@@ -92,6 +124,24 @@ async function run() {
   await until(() => launcher.executeJavaScript("!document.getElementById('start').hidden"))
   results.backAtStart = true
   results.workspaceClosed = !webContents.getAllWebContents().some((c) => c !== launcher && !c.isDestroyed() && c.getURL())
+
+  // Closing the sign-in window cancels the sign-in.
+  await launcher.executeJavaScript("document.getElementById('sign-in').click()")
+  page = await signInPage()
+  page.close()
+  await until(() => launcher.executeJavaScript("!document.getElementById('sign-in').disabled"))
+  results.closingWindowCancels = true
+
+  // Google: the window closes and the same sign-in continues in the browser.
+  await launcher.executeJavaScript("document.getElementById('sign-in').click()")
+  page = await signInPage()
+  await page.webContents.executeJavaScript("document.getElementById('google').click()")
+  await until(() => results.browserOpened.length === 1)
+  results.googleOpenedInBrowser = results.browserOpened[0]
+  results.launcherWhileInBrowser = await launcher.executeJavaScript("document.getElementById('waiting').textContent.trim()")
+  await until(() => launcher.executeJavaScript("document.querySelectorAll('#list li').length === 2"))
+  results.signedInWithGoogle = true
+  results.signInWindowClosedForGoogle = !signInWindow()
   results.requests = seen
   console.log('E2E RESULTS ' + JSON.stringify(results, null, 2))
   server.close()

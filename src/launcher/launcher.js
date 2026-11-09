@@ -4,7 +4,7 @@ const ERRORS = {
   network: "Couldn't reach Möbius. Check your connection and try again.",
   signin: "Sign-in didn't work. Please try again.",
   denied: 'Sign-in was cancelled on mobius.you.',
-  browser: "Couldn't open the sign-in page. Is a web browser installed?",
+  browser: "Couldn't open your browser for Google sign-in. Is a web browser installed?",
   workspaces: "Couldn't load your workspaces. Please try again.",
   expired: 'You were signed out. Please sign in again.',
 }
@@ -19,8 +19,13 @@ function render(state) {
   const message = state.errorMessage || ERRORS[state.error] || null
   if (!signedIn) {
     $('sign-in').disabled = state.busy
-    $('sign-in').textContent = state.busy ? 'Waiting for your browser…' : 'Sign in with Möbius'
-    $('waiting').hidden = !state.busy
+    const where = state.busy ? state.signInWhere : null
+    $('sign-in').textContent = !state.busy ? 'Sign in with Möbius'
+      : where === 'browser' ? 'Waiting for your browser…' : 'Signing in…'
+    $('waiting').hidden = !where
+    $('waiting-text').textContent = where === 'browser'
+      ? 'Continue with Google in your browser, then come back here.'
+      : 'Finish signing in in the Möbius window.'
     $('other-account').hidden = state.busy
     $('start-error').hidden = !message
     $('start-error').textContent = message || ''
