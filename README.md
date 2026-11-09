@@ -23,6 +23,13 @@ workspace of your account, and open any of them in the app. The Workspace menu s
     npm test
     WORKSPACE_URL=https://<workspace>/ xvfb-run electron --no-sandbox test/e2e.js   # stand-in mobius.you
 
+On a Mac, sign-in uses the system sign-in sheet (ASWebAuthenticationSession), so
+Google works without leaving the app. It comes from the small native module in
+`native/mac-web-auth`, which `npm install` compiles as a universal (arm64 + x64)
+binary; that needs the Xcode command line tools (`xcode-select --install`). Builds
+don't recompile it (`npmRebuild: false`). Without the module, and on Windows and
+Linux, the app uses its own sign-in window and Google continues in the browser.
+
 ## Build
 
     npx electron-builder --linux             # AppImage + deb

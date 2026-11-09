@@ -1,0 +1,10 @@
+{
+  "name": "mobius-mac-web-auth",
+  "version": "1.0.0",
+  "description": "Signs in through macOS's system sign-in sheet (ASWebAuthenticationSession).",
+  "private": true,
+  "license": "MIT",
+  "main": "index.js",
+  "os": ["darwin"],
+  "gypfile": true
+}

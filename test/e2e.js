@@ -61,6 +61,8 @@ async function until(check, ms = 20000) {
 server.listen(0, '127.0.0.1', () => {
   base = `http://127.0.0.1:${server.address().port}`
   process.env.MOBIUS_DESKTOP_BASE_URL = base
+  // This run drives the app's own sign-in window (the Mac's sheet can't be scripted).
+  process.env.MOBIUS_DESKTOP_SIGN_IN_WINDOW = '1'
   app.setPath('userData', fs.mkdtempSync(path.join(require('os').tmpdir(), 'mobius-desktop-e2e-')))
   // Only Google's sign-in goes to the browser; it answers with the app's link.
   results.browserOpened = []

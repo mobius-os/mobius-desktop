@@ -15,6 +15,7 @@ const {
 } = require('./account')
 const { navigationTarget, popupTarget, signInTarget } = require('./links')
 const { Store } = require('./store')
+const signInSheet = require('./sign-in-sheet')
 
 const WORKSPACE_PARTITION = 'persist:workspaces'
 const CRASH_WINDOW_MS = 30_000
@@ -326,11 +327,35 @@ async function refreshWorkspaces() {
 // ---- sign-in ----
 
 function beginSignIn(forceLogin) {
-  closeSignInWindow()
-  pendingSignIn = newPkce()
+  closeSignIn()
+  const signIn = newPkce()
+  pendingSignIn = signIn
   Object.assign(state, { busy: true, signInWhere: 'window', error: null, errorMessage: null })
   publish()
-  openSignInWindow(pendingSignIn, authorizeUrl(pendingSignIn, { forceLogin, baseUrl: account.baseUrl }))
+  const url = authorizeUrl(signIn, { forceLogin, baseUrl: account.baseUrl })
+  if (useSignInSheet()) signInWithSheet(signIn, url, forceLogin)
+  else openSignInWindow(signIn, url)
+}
+
+// On a Mac, the system sign-in sheet: Google works in it too. The tests can
+// ask for the app's own window instead.
+function useSignInSheet() {
+  return signInSheet.available() && !(!app.isPackaged && process.env.MOBIUS_DESKTOP_SIGN_IN_WINDOW)
+}
+
+async function signInWithSheet(signIn, url, forceLogin) {
+  let link
+  try {
+    // "Use a different account" ignores the sign-ins Safari remembers.
+    link = await signInSheet.signIn({ url, scheme: AUTH_CALLBACK_SCHEME, ephemeral: forceLogin, window: mainWindow })
+  } catch (error) {
+    if (pendingSignIn !== signIn) return
+    // The sheet couldn't open at all: the app's own window still works.
+    if (error.kind === 'start') return openSignInWindow(signIn, url)
+    pendingSignIn = null
+    return signInEnded(error.kind === 'cancelled' ? null : 'signin')
+  }
+  if (pendingSignIn === signIn) receiveLink(link)
 }
 
 /**
@@ -361,7 +386,7 @@ function openSignInWindow(signIn, url) {
     event.preventDefault()
     if (!current()) return
     if (where === 'callback') {
-      closeSignInWindow()
+      closeSignIn()
       receiveLink(target)
     } else if (where === 'browser') {
       continueInBrowser(signIn)
@@ -378,7 +403,7 @@ function openSignInWindow(signIn, url) {
   contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
     // -3 is a navigation this window cancelled itself (its answer, or Google).
     if (!isMainFrame || code === -3 || !current()) return
-    closeSignInWindow()
+    closeSignIn()
     signInEnded('network')
   })
   win.on('page-title-updated', (event) => event.preventDefault())
@@ -398,7 +423,7 @@ function openSignInWindow(signIn, url) {
 /** Google: the same sign-in (same check values) goes on in the browser. */
 function continueInBrowser(signIn) {
   state.signInWhere = 'browser'
-  closeSignInWindow()
+  closeSignIn()
   publish()
   shell.openExternal(authorizeUrl(signIn, { baseUrl: account.baseUrl })).catch(() => {
     if (pendingSignIn !== signIn) return
@@ -407,7 +432,9 @@ function continueInBrowser(signIn) {
   })
 }
 
-function closeSignInWindow() {
+/** Ends whichever sign-in UI is open: the app's window or the Mac's sheet. */
+function closeSignIn() {
+  signInSheet.cancel()
   const win = signInWindow
   signInWindow = null
   if (win && !win.isDestroyed()) win.close()
@@ -425,7 +452,7 @@ async function receiveLink(link) {
   }
   const signIn = pendingSignIn
   if (!signIn) return showWindow()
-  closeSignInWindow()
+  closeSignIn()
   showWindow()
   let code
   try {
@@ -468,7 +495,7 @@ function signedOut(reason = null) {
   closeWorkspace()
   store.clearAccount()
   pendingSignIn = null
-  closeSignInWindow()
+  closeSignIn()
   Object.assign(state, { screen: 'start', busy: false, signInWhere: null, error: reason, errorMessage: null, account: null, workspaces: [] })
   publish()
   buildMenu()
@@ -499,7 +526,7 @@ function registerIpc() {
   ipcMain.handle('launcher:cancelSignIn', (event) => {
     if (!fromLauncher(event)) return
     pendingSignIn = null
-    closeSignInWindow()
+    closeSignIn()
     signInEnded(null)
   })
   ipcMain.handle('launcher:open', (event, url) => {

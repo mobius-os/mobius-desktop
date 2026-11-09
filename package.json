@@ -23,6 +23,7 @@
     "appId": "you.mobius.desktop",
     "productName": "Möbius",
     "copyright": "Copyright © 2026 Kodecta",
+    "npmRebuild": false,
     "directories": {
       "output": "dist",
       "buildResources": "assets"
@@ -110,5 +111,8 @@
       "en-GB"
     ],
     "compression": "maximum"
+  },
+  "optionalDependencies": {
+    "mobius-mac-web-auth": "file:native/mac-web-auth"
   }
 }
