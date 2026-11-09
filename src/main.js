@@ -200,8 +200,11 @@ async function removeOfflineWorker(contents, origin) {
   const done = store.get('offlineWorkerRemoved') || []
   if (done.includes(origin)) return
   // This unregisters the push worker too; the shell registers it again as it loads.
-  await contents.session.clearStorageData({ origin, storages: ['serviceworkers'] }).catch(() => {})
-  store.set('offlineWorkerRemoved', [...done, origin])
+  // Only a removal that worked is remembered, so a failed one is tried again next time.
+  try {
+    await contents.session.clearStorageData({ origin, storages: ['serviceworkers'] })
+    store.set('offlineWorkerRemoved', [...done, origin])
+  } catch {}
 }
 
 function safeOrigin(url) {
