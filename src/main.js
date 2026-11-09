@@ -17,6 +17,7 @@ const { navigationTarget, popupTarget, signInTarget } = require('./links')
 const { Store } = require('./store')
 
 const WORKSPACE_PARTITION = 'persist:workspaces'
+const CRASH_WINDOW_MS = 30_000
 // The sign-in window's own web data, kept in memory only.
 const SIGN_IN_PARTITION = 'mobius-sign-in'
 // Asked for by the shell; everything else is refused.
@@ -243,8 +244,21 @@ async function openWorkspace(url) {
       return { action: 'deny' }
     })
   })
-  contents.on('render-process-gone', (_event, details) => {
-    if (details.reason !== 'clean-exit' && workspaceView?.webContents === contents) contents.reload()
+  // A page that dies on every load must not reload forever. A broken stored
+  // service worker is the usual culprit (Chromium kills the page over its
+  // cache calls), so the second crash clears it; the third gives up.
+  const crashes = []
+  contents.on('render-process-gone', async (_event, details) => {
+    if (details.reason === 'clean-exit' || workspaceView?.webContents !== contents) return
+    const now = Date.now()
+    crashes.push(now)
+    while (crashes[0] < now - CRASH_WINDOW_MS) crashes.shift()
+    if (crashes.length === 2) {
+      await contents.session.clearStorageData({ origin, storages: ['serviceworkers', 'cachestorage'] }).catch(() => {})
+    }
+    if (workspaceView?.webContents !== contents) return
+    if (crashes.length <= 2) return contents.reload()
+    workspaceKeptCrashing()
   })
   buildMenu()
 
@@ -271,6 +285,15 @@ function closeWorkspace() {
   workspaceView = null
   currentWorkspace = null
   if (mainWindow) mainWindow.setTitle('Möbius')
+}
+
+function workspaceKeptCrashing() {
+  const name = currentWorkspace?.name || 'The workspace'
+  closeWorkspace()
+  store.set('lastWorkspace', null)
+  Object.assign(state, { screen: 'workspaces', error: null, errorMessage: `${name} kept crashing, so it was closed. Open it again to retry.` })
+  publish()
+  buildMenu()
 }
 
 function showWorkspaceList() {
