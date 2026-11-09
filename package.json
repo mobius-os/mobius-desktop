@@ -54,6 +54,7 @@
       "icon": "assets/icon.png",
       "identity": null,
       "extendInfo": {
+        "CFBundleName": "Mo\u0308bius",
         "NSMicrophoneUsageDescription": "Möbius uses the microphone when you dictate a message.",
         "NSCameraUsageDescription": "Möbius uses the camera when an app you use asks for it."
       }

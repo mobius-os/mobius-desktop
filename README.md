@@ -26,4 +26,6 @@ open any of them in the app. The Workspace menu switches between them
 
     npx electron-builder --linux             # AppImage + deb
     npx electron-builder --mac               # zip (sign on a Mac, or ad-hoc with rcodesign)
+                                             # mac.extendInfo.CFBundleName is "Mo\u0308bius" (decomposed ö) on purpose:
+                                             # it must match the bundle's folder names or Electron can't find its helpers and crashes at launch
     npx electron-builder --win zip -c.win.signAndEditExecutable=false   # installer needs wine or Windows
