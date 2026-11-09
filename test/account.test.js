@@ -1,7 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
-const { AccountService, AUTH_REDIRECT_URI, authorizeUrl, newPkce, parseCallback, workspaceOrigin } = require('../src/account')
+const { AccountService, AUTH_REDIRECT_URI, authorizeUrl, devicePlatform, newPkce, parseCallback, workspaceOrigin } = require('../src/account')
 
 test('the challenge is the S256 hash of the verifier', () => {
   const pkce = newPkce()
@@ -9,19 +9,26 @@ test('the challenge is the S256 hash of the verifier', () => {
   assert.equal(pkce.challenge, crypto.createHash('sha256').update(pkce.verifier).digest('base64url'))
 })
 
-test('the authorize page is the phone client with PKCE', () => {
+test('the authorize page is the desktop client with PKCE', () => {
   const url = new URL(authorizeUrl({ challenge: 'c', state: 's' }, { forceLogin: true }))
   assert.equal(url.origin + url.pathname, 'https://www.mobius.you/app/v1/authorize')
-  assert.equal(url.searchParams.get('client_id'), 'mobius-mobile')
+  assert.equal(url.searchParams.get('client_id'), 'mobius-desktop')
   assert.equal(url.searchParams.get('redirect_uri'), AUTH_REDIRECT_URI)
   assert.equal(url.searchParams.get('code_challenge_method'), 'S256')
   assert.equal(url.searchParams.get('prompt'), 'login')
+  assert.equal(url.searchParams.get('provider'), null)
+})
+
+test('a named provider goes straight to that sign-in', () => {
+  const url = new URL(authorizeUrl({ challenge: 'c', state: 's' }, { provider: 'google' }))
+  assert.equal(url.searchParams.get('provider'), 'google')
+  assert.equal(url.searchParams.get('prompt'), null)
 })
 
 test('a callback is accepted only for this sign-in', () => {
   assert.deepEqual(parseCallback(`${AUTH_REDIRECT_URI}?code=abc&state=s1`, 's1'), { code: 'abc' })
   assert.throws(() => parseCallback(`${AUTH_REDIRECT_URI}?code=abc&state=other`, 's1'), { kind: 'invalid' })
-  assert.throws(() => parseCallback('you.mobius.app://elsewhere?code=abc&state=s1', 's1'), { kind: 'invalid' })
+  assert.throws(() => parseCallback('you.mobius.desktop://elsewhere?code=abc&state=s1', 's1'), { kind: 'invalid' })
   assert.throws(() => parseCallback(`${AUTH_REDIRECT_URI}?error=access_denied&state=s1`, 's1'), { kind: 'denied' })
 })
 
@@ -49,7 +56,9 @@ test('exchange sends the code, verifier and device, and returns the token', asyn
   const body = JSON.parse(calls[0].init.body)
   assert.equal(body.grant_type, 'authorization_code')
   assert.equal(body.code_verifier, 'verifier')
-  assert.deepEqual(body.device, { name: 'Mac (Möbius desktop)', platform: 'android' })
+  assert.deepEqual(body.device, { name: 'Mac (Möbius desktop)', platform: devicePlatform() })
+  assert.equal(body.client_id, 'mobius-desktop')
+  assert.equal(body.redirect_uri, 'you.mobius.desktop://auth/callback')
   assert.equal(calls[0].init.redirect, 'manual')
 })
 
@@ -74,4 +83,14 @@ test('a web session must start on mobius.you', async () => {
     { url: 'https://www.mobius.you/app/v1/web-session/consume', headers: { 'X-Code': 'c' } })
   const bad = fakeFetch({ '/app/v1/web-session': [200, { url: 'https://evil.example/consume' }] })
   await assert.rejects(new AccountService({ fetchImpl: bad.fetchImpl }).webSession('t', 'https://home.example.com/'), { kind: 'server' })
+})
+
+test('signs in as the desktop client with its own return address', () => {
+  assert.equal(AUTH_REDIRECT_URI, 'you.mobius.desktop://auth/callback')
+})
+
+test('the device platform names the kind of computer', () => {
+  assert.equal(devicePlatform('darwin'), 'macos')
+  assert.equal(devicePlatform('win32'), 'windows')
+  assert.equal(devicePlatform('linux'), 'linux')
 })
