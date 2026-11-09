@@ -101,6 +101,13 @@
         "libsecret-1-0"
       ]
     },
-    "artifactName": "Mobius-${version}-${os}-${arch}.${ext}"
+    "artifactName": "Mobius-${version}-${os}-${arch}.${ext}",
+    "electronLanguages": [
+      "en",
+      "en-US",
+      "en_GB",
+      "en-GB"
+    ],
+    "compression": "maximum"
   }
 }
