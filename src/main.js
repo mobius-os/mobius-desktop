@@ -26,6 +26,8 @@ const WORKSPACE_PERMISSIONS = new Set([
   'clipboard-read', 'clipboard-sanitized-write', 'fileSystem', 'fullscreen',
   'media', 'notifications', 'pointerLock',
 ])
+// The workspace shell's offline worker; see configureWorkspaceSession.
+const OFFLINE_WORKER_URLS = ['https://*/sw.js', 'https://*/sw.js?*']
 
 let store
 let account
@@ -184,6 +186,22 @@ function configureWorkspaceSession() {
   })
   workspaces.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
     WORKSPACE_PERMISSIONS.has(permission) && allowed(safeOrigin(requestingOrigin)))
+  // A signed-in workspace page dies on every load while the shell's offline
+  // worker (/sw.js) answers its navigation: Chromium's page process sends a
+  // malformed CacheStorage message and is killed for it (Electron 44 to 46
+  // alike). So workspaces run without that worker. Push notifications have
+  // their own worker (sw-push.js) and are not affected.
+  workspaces.webRequest.onBeforeRequest({ urls: OFFLINE_WORKER_URLS }, (_details, callback) =>
+    callback({ cancel: true }))
+}
+
+/** Removes the offline worker a workspace installed before it was blocked, once per workspace. */
+async function removeOfflineWorker(contents, origin) {
+  const done = store.get('offlineWorkerRemoved') || []
+  if (done.includes(origin)) return
+  // This unregisters the push worker too; the shell registers it again as it loads.
+  await contents.session.clearStorageData({ origin, storages: ['serviceworkers'] }).catch(() => {})
+  store.set('offlineWorkerRemoved', [...done, origin])
 }
 
 function safeOrigin(url) {
@@ -263,6 +281,8 @@ async function openWorkspace(url) {
   })
   buildMenu()
 
+  await removeOfflineWorker(contents, origin)
+  if (workspaceView?.webContents !== contents) return
   let first
   try {
     first = await account.webSession(token, url)
