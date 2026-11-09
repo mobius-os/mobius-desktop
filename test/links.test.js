@@ -29,11 +29,12 @@ test('blank and same-workspace pop-ups stay in the app; others open outside', ()
 })
 
 test('the sign-in window keeps mobius.you and Apple, catches its answer, and sends Google to the browser', () => {
-  const at = (url) => signInTarget(url, 'https://www.mobius.you', 'you.mobius.app')
+  const at = (url) => signInTarget(url, 'https://www.mobius.you', 'you.mobius.desktop')
   assert.equal(at('https://www.mobius.you/?action=signin'), 'stay')
+  assert.equal(at('https://www.mobius.you/app/v1/signin'), 'stay')
   assert.equal(at('https://mobius.you/signin/email'), 'stay')
   assert.equal(at('https://appleid.apple.com/auth/authorize?x=1'), 'stay')
-  assert.equal(at('you.mobius.app://auth/callback?code=1&state=s'), 'callback')
+  assert.equal(at('you.mobius.desktop://auth/callback?code=1&state=s'), 'callback')
   assert.equal(at('https://accounts.google.com/o/oauth2/v2/auth?x=1'), 'browser')
   assert.equal(at('https://github.com/mobius-os/mobius'), 'external')
   assert.equal(at('https://apple.com.evil.net/'), 'external')
@@ -42,6 +43,6 @@ test('the sign-in window keeps mobius.you and Apple, catches its answer, and sen
 })
 
 test('a development stand-in for mobius.you may be plain http', () => {
-  assert.equal(signInTarget('http://127.0.0.1:5000/signin', 'http://127.0.0.1:5000', 'you.mobius.app'), 'stay')
-  assert.equal(signInTarget('http://example.com/', 'http://127.0.0.1:5000', 'you.mobius.app'), 'external')
+  assert.equal(signInTarget('http://127.0.0.1:5000/signin', 'http://127.0.0.1:5000', 'you.mobius.desktop'), 'stay')
+  assert.equal(signInTarget('http://example.com/', 'http://127.0.0.1:5000', 'you.mobius.desktop'), 'external')
 })

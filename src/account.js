@@ -6,19 +6,26 @@
 // account's workspaces and makes one-time web-session hand-offs, so a workspace
 // opens already signed in.
 //
-// mobius.you knows exactly one app client today, the phone app's, so this
-// prototype uses its client id and return address (registered on the computer
-// as a link the app handles) and reports itself as an "android" device, the
-// only device kinds mobius.you accepts. A desktop client and platform on
-// mobius.you replace both once they exist.
+// The app is its own client on mobius.you, "mobius-desktop". Its return address
+// uses the app's own link scheme (its bundle id, registered on the computer as
+// a link the app handles), so it never collides with the phone app's when both
+// are installed on one Mac. It reports the computer's kind as its device
+// platform: macos, windows or linux.
 
 const crypto = require('node:crypto')
 
 const MOBIUS_BASE_URL = 'https://www.mobius.you'
-const CLIENT_ID = 'mobius-mobile'
-const AUTH_CALLBACK_SCHEME = 'you.mobius.app'
+const CLIENT_ID = 'mobius-desktop'
+const AUTH_CALLBACK_SCHEME = 'you.mobius.desktop'
 const AUTH_REDIRECT_URI = `${AUTH_CALLBACK_SCHEME}://auth/callback`
-const DEVICE_PLATFORM = 'android'
+
+/** The device platform mobius.you records for this computer. */
+function devicePlatform(platform = process.platform) {
+  if (platform === 'darwin') return 'macos'
+  if (platform === 'win32') return 'windows'
+  return 'linux'
+}
+const DEVICE_PLATFORM = devicePlatform()
 const REQUEST_TIMEOUT_MS = 30_000
 
 class AccountError extends Error {
@@ -40,7 +47,9 @@ function newPkce() {
   return { verifier, challenge, state }
 }
 
-function authorizeUrl({ challenge, state }, { forceLogin = false, baseUrl = MOBIUS_BASE_URL } = {}) {
+// provider ("google", "apple" or "email") skips mobius.you's choices and goes
+// straight to that sign-in; mobius.you shows the choices for any other value.
+function authorizeUrl({ challenge, state }, { forceLogin = false, provider = null, baseUrl = MOBIUS_BASE_URL } = {}) {
   const url = new URL('/app/v1/authorize', baseUrl)
   url.searchParams.set('response_type', 'code')
   url.searchParams.set('client_id', CLIENT_ID)
@@ -49,6 +58,7 @@ function authorizeUrl({ challenge, state }, { forceLogin = false, baseUrl = MOBI
   url.searchParams.set('code_challenge_method', 'S256')
   url.searchParams.set('state', state)
   if (forceLogin) url.searchParams.set('prompt', 'login')
+  if (provider) url.searchParams.set('provider', provider)
   return url.toString()
 }
 
@@ -195,6 +205,7 @@ module.exports = {
   AccountService,
   AUTH_CALLBACK_SCHEME,
   AUTH_REDIRECT_URI,
+  devicePlatform,
   MOBIUS_BASE_URL,
   authorizeUrl,
   newPkce,

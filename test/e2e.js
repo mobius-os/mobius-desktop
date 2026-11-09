@@ -24,11 +24,11 @@ const server = http.createServer((req, res) => {
   seen.push(`${req.method} ${url.pathname}`)
   if (url.pathname === '/app/v1/authorize') {
     authState = url.searchParams.get('state')
-    res.writeHead(302, { Location: '/?action=signin' }); return res.end()
+    res.writeHead(302, { Location: '/app/v1/signin' }); return res.end()
   }
-  if (url.pathname === '/' && req.method === 'GET') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(SIGNIN_PAGE) }
+  if (url.pathname === '/app/v1/signin' && req.method === 'GET') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(SIGNIN_PAGE) }
   if (url.pathname === '/signin/email' && req.method === 'POST') {
-    res.writeHead(302, { Location: `you.mobius.app://auth/callback?code=code_1&state=${authState}` }); return res.end()
+    res.writeHead(302, { Location: `you.mobius.desktop://auth/callback?code=code_1&state=${authState}` }); return res.end()
   }
   if (url.pathname === '/auth/google' && req.method === 'POST') {
     res.writeHead(302, { Location: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x' }); return res.end()
@@ -69,7 +69,7 @@ server.listen(0, '127.0.0.1', () => {
   shell.openExternal = async (target) => {
     results.browserOpened.push(target)
     const state = new URL(target).searchParams.get('state')
-    setTimeout(() => app.emit('open-url', { preventDefault() {} }, `you.mobius.app://auth/callback?code=code_2&state=${state}`), 300)
+    setTimeout(() => app.emit('open-url', { preventDefault() {} }, `you.mobius.desktop://auth/callback?code=code_2&state=${state}`), 300)
   }
   require('../src/main.js')
   app.whenReady().then(run).catch((error) => { console.error('E2E FAILED', error); app.exit(1) })
@@ -140,6 +140,7 @@ async function run() {
   await page.webContents.executeJavaScript("document.getElementById('google').click()")
   await until(() => results.browserOpened.length === 1)
   results.googleOpenedInBrowser = results.browserOpened[0]
+  results.browserWentStraightToGoogle = new URL(results.browserOpened[0]).searchParams.get('provider') === 'google'
   results.launcherWhileInBrowser = await launcher.executeJavaScript("document.getElementById('waiting').textContent.trim()")
   await until(() => launcher.executeJavaScript("document.querySelectorAll('#list li').length === 2"))
   results.signedInWithGoogle = true

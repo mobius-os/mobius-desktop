@@ -420,12 +420,13 @@ function openSignInWindow(signIn, url) {
   contents.loadURL(url).catch(() => {})
 }
 
-/** Google: the same sign-in (same check values) goes on in the browser. */
+/** Google: the same sign-in (same check values) goes on in the browser,
+ *  straight to Google, since that's what the person just chose. */
 function continueInBrowser(signIn) {
   state.signInWhere = 'browser'
   closeSignIn()
   publish()
-  shell.openExternal(authorizeUrl(signIn, { baseUrl: account.baseUrl })).catch(() => {
+  shell.openExternal(authorizeUrl(signIn, { provider: 'google', baseUrl: account.baseUrl })).catch(() => {
     if (pendingSignIn !== signIn) return
     pendingSignIn = null
     signInEnded('browser')

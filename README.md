@@ -8,10 +8,11 @@ workspace of your account, and open any of them in the app. The Workspace menu s
 
 ## Prototype limits (0.1.0)
 
-- Uses the phone app's mobius.you client and return link
-  (`you.mobius.app://auth/callback`) and reports itself as an `android` device,
-  the only values mobius.you accepts today. A desktop client is the next
-  mobius.you change.
+- Signs in as the `mobius-desktop` client with its own return link
+  (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`,
+  `windows` or `linux` device. This needs mobius.you with that client
+  (mobius-os/mobius.you#257) live; against an older mobius.you every sign-in
+  is refused as an invalid request.
 - Unsigned test builds: the Mac build has an ad-hoc signature only, the
   Windows build is a zip without an installer.
 - No desktop notifications yet: the shell's web push doesn't work in Electron.
