@@ -1,0 +1,476 @@
+// Möbius for the desktop: one window, one mobius.you account, every workspace.
+//
+// Like the phone app, it shows a start screen until you sign in (in your own
+// browser), then the list of your workspaces, and opens one in the same
+// window. The Workspace menu switches between them. The last workspace opens
+// again at the next launch.
+
+const path = require('node:path')
+const {
+  app, BrowserWindow, Menu, WebContentsView, dialog, ipcMain, safeStorage, session, shell,
+} = require('electron')
+const {
+  AccountError, AccountService, AUTH_CALLBACK_SCHEME, MOBIUS_BASE_URL,
+  authorizeUrl, newPkce, parseCallback, workspaceOrigin,
+} = require('./account')
+const { navigationTarget, popupTarget } = require('./links')
+const { Store } = require('./store')
+
+const WORKSPACE_PARTITION = 'persist:workspaces'
+// Asked for by the shell; everything else is refused.
+const WORKSPACE_PERMISSIONS = new Set([
+  'clipboard-read', 'clipboard-sanitized-write', 'fileSystem', 'fullscreen',
+  'media', 'notifications', 'pointerLock',
+])
+
+let store
+let account
+let mainWindow = null
+let workspaceView = null
+let currentWorkspace = null // { url, origin, name }
+let pendingSignIn = null // { verifier, state }
+let pendingLinks = []
+const state = {
+  screen: 'start', // "start" | "workspaces"
+  busy: false,
+  error: null,
+  errorMessage: null,
+  account: null,
+  workspaces: [],
+}
+
+// ---- one running copy, which receives the sign-in link ----
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  if (process.defaultApp && process.argv.length >= 2) {
+    app.setAsDefaultProtocolClient(AUTH_CALLBACK_SCHEME, process.execPath, [path.resolve(process.argv[1])])
+  } else {
+    app.setAsDefaultProtocolClient(AUTH_CALLBACK_SCHEME)
+  }
+  pendingLinks.push(...linksIn(process.argv))
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    receiveLink(url)
+  })
+  app.on('second-instance', (_event, argv) => {
+    linksIn(argv).forEach(receiveLink)
+    showWindow()
+  })
+  app.whenReady().then(start)
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+  app.on('activate', () => showWindow())
+}
+
+function linksIn(argv) {
+  return argv.filter((arg) => typeof arg === 'string' && arg.startsWith(`${AUTH_CALLBACK_SCHEME}:`))
+}
+
+// ---- startup ----
+
+async function start() {
+  store = new Store(app.getPath('userData'), safeStorage)
+  // Development builds can talk to a stand-in mobius.you (see test/e2e.js).
+  const baseUrl = !app.isPackaged && process.env.MOBIUS_DESKTOP_BASE_URL
+  account = baseUrl ? new AccountService({ baseUrl }) : new AccountService()
+  configureWorkspaceSession()
+  registerIpc()
+  createWindow()
+  buildMenu()
+
+  const token = await store.loadToken()
+  if (token) {
+    state.account = store.get('account') || null
+    state.workspaces = store.get('workspaces') || []
+    state.screen = 'workspaces'
+    const last = store.get('lastWorkspace')
+    if (last) openWorkspace(last)
+    refreshWorkspaces()
+  }
+  publish()
+  const links = pendingLinks
+  pendingLinks = []
+  links.forEach(receiveLink)
+}
+
+function deviceName() {
+  const kind = { darwin: 'Mac', win32: 'Windows PC', linux: 'Linux computer' }[process.platform] || 'Computer'
+  return `${kind} (Möbius desktop)`
+}
+
+// ---- window ----
+
+function createWindow() {
+  const bounds = store.get('windowBounds') || {}
+  mainWindow = new BrowserWindow({
+    width: bounds.width || 1280,
+    height: bounds.height || 820,
+    x: bounds.x,
+    y: bounds.y,
+    minWidth: 380,
+    minHeight: 500,
+    title: 'Möbius',
+    backgroundColor: '#000000',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'launcher-preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  })
+  if (bounds.maximized) mainWindow.maximize()
+  mainWindow.once('ready-to-show', () => mainWindow.show())
+  mainWindow.loadFile(path.join(__dirname, 'launcher', 'index.html'))
+  lockDown(mainWindow.webContents, () => 'block')
+  mainWindow.on('resize', layoutWorkspace)
+  mainWindow.on('close', () => {
+    store.set('windowBounds', { ...mainWindow.getNormalBounds(), maximized: mainWindow.isMaximized() })
+  })
+  mainWindow.on('closed', () => {
+    mainWindow = null
+    workspaceView = null
+    currentWorkspace = null
+  })
+}
+
+function showWindow() {
+  if (!app.isReady()) return
+  if (!mainWindow) {
+    createWindow()
+    publish()
+    const last = state.screen === 'workspaces' && store.get('lastWorkspace')
+    if (last) openWorkspace(last)
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function layoutWorkspace() {
+  if (!mainWindow || !workspaceView) return
+  const [width, height] = mainWindow.getContentSize()
+  workspaceView.setBounds({ x: 0, y: 0, width, height })
+}
+
+/** Keeps a page from wandering off: decide(url) says where a navigation may go. */
+function lockDown(contents, decide) {
+  contents.on('will-navigate', (event, url) => {
+    const target = decide(url)
+    if (target === 'stay') return
+    event.preventDefault()
+    if (target === 'external') shell.openExternal(url)
+  })
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+}
+
+// ---- workspaces ----
+
+function configureWorkspaceSession() {
+  const workspaces = session.fromPartition(WORKSPACE_PARTITION)
+  const allowed = (origin) => !!currentWorkspace && origin === currentWorkspace.origin
+  workspaces.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    const origin = safeOrigin(details.requestingUrl)
+    callback(WORKSPACE_PERMISSIONS.has(permission) && allowed(origin))
+  })
+  workspaces.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
+    WORKSPACE_PERMISSIONS.has(permission) && allowed(safeOrigin(requestingOrigin)))
+}
+
+function safeOrigin(url) {
+  try {
+    return new URL(url).origin
+  } catch {
+    return null
+  }
+}
+
+async function openWorkspace(url) {
+  const origin = workspaceOrigin(url)
+  if (!origin || !mainWindow) return
+  const token = store.token
+  if (!token) return signedOut()
+  closeWorkspace()
+  const known = state.workspaces.find((item) => workspaceOrigin(item.url) === origin)
+  currentWorkspace = { url, origin, name: known?.name || new URL(url).host }
+  store.set('lastWorkspace', url)
+  mainWindow.setTitle(`${currentWorkspace.name} — Möbius`)
+
+  workspaceView = new WebContentsView({
+    webPreferences: {
+      partition: WORKSPACE_PARTITION,
+      preload: path.join(__dirname, 'workspace-preload.js'),
+      additionalArguments: [`--mobius-workspace-origin=${origin}`],
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      spellcheck: true,
+    },
+  })
+  workspaceView.setBackgroundColor('#000000')
+  mainWindow.contentView.addChildView(workspaceView)
+  layoutWorkspace()
+  const contents = workspaceView.webContents
+  lockDown(contents, (target) => navigationTarget(target, origin))
+  contents.setWindowOpenHandler(({ url: target }) => {
+    const where = popupTarget(target, origin)
+    if (where === 'external') shell.openExternal(target)
+    if (where !== 'child') return { action: 'deny' }
+    return {
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        width: 520,
+        height: 720,
+        autoHideMenuBar: true,
+        webPreferences: { partition: WORKSPACE_PARTITION, contextIsolation: true, sandbox: true },
+      },
+    }
+  })
+  contents.on('did-create-window', (child) => {
+    // A blank window may go anywhere the sign-in needs, but only http(s).
+    child.webContents.on('will-navigate', (event, target) => {
+      if (!/^https?:/i.test(target)) event.preventDefault()
+    })
+    child.webContents.setWindowOpenHandler(({ url: target }) => {
+      if (/^https?:/i.test(target)) shell.openExternal(target)
+      return { action: 'deny' }
+    })
+  })
+  contents.on('render-process-gone', (_event, details) => {
+    if (details.reason !== 'clean-exit' && workspaceView?.webContents === contents) contents.reload()
+  })
+  buildMenu()
+
+  let first
+  try {
+    first = await account.webSession(token, url)
+  } catch (error) {
+    if (workspaceView?.webContents !== contents) return
+    if (error instanceof AccountError && error.kind === 'unauthorized') return signedOut('expired')
+    // Without a hand-off the workspace still opens; it asks to sign in itself.
+    first = { url, headers: {} }
+  }
+  if (workspaceView?.webContents !== contents) return
+  const extraHeaders = Object.entries(first.headers).map(([name, value]) => `${name}: ${value}\n`).join('')
+  // A redirect inside the shell can abort the first load; that is not an error.
+  contents.loadURL(first.url, { extraHeaders }).catch(() => {})
+}
+
+function closeWorkspace() {
+  if (workspaceView && mainWindow) {
+    mainWindow.contentView.removeChildView(workspaceView)
+    workspaceView.webContents.close()
+  }
+  workspaceView = null
+  currentWorkspace = null
+  if (mainWindow) mainWindow.setTitle('Möbius')
+}
+
+function showWorkspaceList() {
+  closeWorkspace()
+  store.set('lastWorkspace', null)
+  buildMenu()
+  refreshWorkspaces()
+}
+
+async function refreshWorkspaces() {
+  const token = store.token
+  if (!token) return signedOut()
+  state.busy = state.workspaces.length === 0
+  state.error = null
+  state.errorMessage = null
+  publish()
+  try {
+    state.workspaces = await account.workspaces(token)
+    store.set('workspaces', state.workspaces)
+  } catch (error) {
+    if (error.kind === 'unauthorized') return signedOut('expired')
+    state.error = error.kind === 'network' ? 'network' : 'workspaces'
+  } finally {
+    state.busy = false
+  }
+  publish()
+  buildMenu()
+}
+
+// ---- sign-in ----
+
+function beginSignIn(forceLogin) {
+  pendingSignIn = newPkce()
+  state.busy = true
+  state.error = null
+  state.errorMessage = null
+  publish()
+  shell.openExternal(authorizeUrl(pendingSignIn, { forceLogin })).catch(() => {
+    pendingSignIn = null
+    state.busy = false
+    state.error = 'browser'
+    publish()
+  })
+}
+
+async function receiveLink(link) {
+  if (!app.isReady() || !store) {
+    pendingLinks.push(link)
+    return
+  }
+  showWindow()
+  const signIn = pendingSignIn
+  if (!signIn) return
+  let code
+  try {
+    ({ code } = parseCallback(link, signIn.state))
+  } catch (error) {
+    if (error.kind === 'invalid') return // not the answer to this sign-in
+    pendingSignIn = null
+    state.busy = false
+    state.error = error.kind === 'denied' ? 'denied' : 'signin'
+    return publish()
+  }
+  pendingSignIn = null
+  try {
+    const session = await account.exchange(code, signIn.verifier, deviceName())
+    await store.saveToken(session.token)
+    store.set('account', session.account)
+    state.account = session.account
+    state.screen = 'workspaces'
+    state.workspaces = []
+    state.busy = false
+    publish()
+    await refreshWorkspaces()
+  } catch (error) {
+    state.busy = false
+    state.error = error.kind === 'network' ? 'network' : 'signin'
+    state.errorMessage = error.kind === 'server' ? error.message : null
+    publish()
+  }
+}
+
+/** Signs this app out: the token is revoked, and the workspaces' web data cleared. */
+async function signOut() {
+  const token = store.token
+  if (token) account.revoke(token).catch(() => {})
+  signedOut()
+  await session.fromPartition(WORKSPACE_PARTITION).clearStorageData().catch(() => {})
+}
+
+function signedOut(reason = null) {
+  closeWorkspace()
+  store.clearAccount()
+  pendingSignIn = null
+  Object.assign(state, { screen: 'start', busy: false, error: reason, errorMessage: null, account: null, workspaces: [] })
+  publish()
+  buildMenu()
+}
+
+// ---- talking to the pages ----
+
+function publish() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('state', state)
+}
+
+function fromLauncher(event) {
+  return mainWindow && event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame
+}
+
+/** Only the workspace's own top-level page, on the workspace's own address. */
+function fromWorkspace(event) {
+  const contents = workspaceView?.webContents
+  return !!contents && event.sender === contents && event.senderFrame === contents.mainFrame &&
+    safeOrigin(event.senderFrame.url) === currentWorkspace?.origin
+}
+
+function registerIpc() {
+  ipcMain.handle('launcher:state', (event) => (fromLauncher(event) ? state : null))
+  ipcMain.handle('launcher:signIn', (event, forceLogin) => {
+    if (fromLauncher(event)) beginSignIn(forceLogin === true)
+  })
+  ipcMain.handle('launcher:cancelSignIn', (event) => {
+    if (!fromLauncher(event)) return
+    pendingSignIn = null
+    state.busy = false
+    publish()
+  })
+  ipcMain.handle('launcher:open', (event, url) => {
+    if (fromLauncher(event) && state.workspaces.some((item) => item.url === url)) openWorkspace(url)
+  })
+  ipcMain.handle('launcher:refresh', (event) => {
+    if (fromLauncher(event) && !workspaceView && state.screen === 'workspaces') refreshWorkspaces()
+  })
+  ipcMain.handle('launcher:signOut', (event) => {
+    if (fromLauncher(event)) return signOut()
+  })
+  ipcMain.handle('launcher:openWebsite', (event) => {
+    if (fromLauncher(event)) shell.openExternal(MOBIUS_BASE_URL)
+  })
+  // The workspace ended its session: like the phone, the app signs out too and
+  // shows its start screen. Resolve first, so the page's call completes.
+  ipcMain.handle('native:signOut', (event) => {
+    if (!fromWorkspace(event)) throw new Error('not allowed')
+    setImmediate(() => signOut())
+    return true
+  })
+}
+
+// ---- menu ----
+
+function buildMenu() {
+  const mac = process.platform === 'darwin'
+  const signedIn = state.screen === 'workspaces'
+  const items = signedIn ? state.workspaces.slice(0, 9).map((item, index) => ({
+    label: item.name,
+    type: 'radio',
+    checked: currentWorkspace?.origin === workspaceOrigin(item.url),
+    accelerator: `CmdOrCtrl+${index + 1}`,
+    click: () => openWorkspace(item.url),
+  })) : []
+  const go = (fn) => () => workspaceView && fn(workspaceView.webContents)
+  const template = [
+    ...(mac ? [{ role: 'appMenu' }] : []),
+    {
+      label: mac ? 'File' : '&File',
+      submenu: [
+        { label: 'All workspaces', accelerator: 'CmdOrCtrl+Shift+O', enabled: signedIn, click: showWorkspaceList },
+        { type: 'separator' },
+        { label: 'Sign out', enabled: signedIn, click: confirmSignOut },
+        { type: 'separator' },
+        mac ? { role: 'close' } : { role: 'quit' },
+      ],
+    },
+    { role: 'editMenu' },
+    {
+      label: 'View',
+      submenu: [
+        { label: 'Reload', accelerator: 'CmdOrCtrl+R', click: go((c) => c.reload()) },
+        { label: 'Back', accelerator: mac ? 'Cmd+[' : 'Alt+Left', click: go((c) => c.navigationHistory.canGoBack() && c.navigationHistory.goBack()) },
+        { label: 'Forward', accelerator: mac ? 'Cmd+]' : 'Alt+Right', click: go((c) => c.navigationHistory.canGoForward() && c.navigationHistory.goForward()) },
+        { type: 'separator' },
+        { label: 'Actual size', accelerator: 'CmdOrCtrl+0', click: go((c) => c.setZoomLevel(0)) },
+        { label: 'Zoom in', accelerator: 'CmdOrCtrl+Plus', click: go((c) => c.setZoomLevel(c.getZoomLevel() + 0.5)) },
+        { label: 'Zoom out', accelerator: 'CmdOrCtrl+-', click: go((c) => c.setZoomLevel(c.getZoomLevel() - 0.5)) },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+        { label: 'Developer tools', accelerator: mac ? 'Alt+Cmd+I' : 'Ctrl+Shift+I', click: () => (workspaceView?.webContents || mainWindow?.webContents)?.toggleDevTools() },
+      ],
+    },
+    { label: 'Workspace', submenu: items.length ? items : [{ label: 'No workspaces', enabled: false }] },
+    { role: 'windowMenu' },
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+async function confirmSignOut() {
+  if (!mainWindow) return signOut()
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    buttons: ['Sign out', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    message: 'Sign out of Möbius on this computer?',
+    detail: 'Your workspaces stay as they are. You can sign in again any time.',
+  })
+  if (response === 0) signOut()
+}

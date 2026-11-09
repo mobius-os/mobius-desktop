@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Möbius</title>
+  <link rel="stylesheet" href="launcher.css">
+</head>
+<body>
+  <main id="start" class="screen" hidden>
+    <div class="start">
+      <img class="logo" src="../../assets/icon.png" alt="" width="72" height="72">
+      <p class="tagline">Möbius · A self-hosted AI workspace</p>
+      <h1>Your apps and AI agents. <span class="highlight">One workspace.</span></h1>
+      <p class="description">Möbius brings chat, AI agents, and the apps they build into one workspace. Ask for a habit tracker, a news brief, or a tool for your project. Use the result beside the conversation, keep its source, and open the same workspace on your phone.</p>
+      <button id="sign-in" class="primary" type="button">Sign in with Möbius</button>
+      <p id="waiting" class="waiting" hidden>Finish signing in in your browser. <button id="cancel" class="link" type="button">Cancel</button></p>
+      <button id="other-account" class="link" type="button">Use a different account</button>
+      <p id="start-error" class="error" role="alert" hidden></p>
+    </div>
+  </main>
+
+  <main id="workspaces" class="screen" hidden>
+    <header class="top">
+      <div>
+        <h1>Your Möbius</h1>
+        <p class="subtitle">Open existing workspaces</p>
+      </div>
+      <div class="profile">
+        <div class="who">
+          <span id="name" class="name"></span>
+          <span id="email" class="email"></span>
+        </div>
+        <button id="sign-out" class="ghost" type="button">Sign out</button>
+      </div>
+    </header>
+    <p id="list-error" class="error" role="alert" hidden></p>
+    <div id="loading" class="loading" hidden>Loading your workspaces…</div>
+    <div id="empty" class="empty" hidden>
+      <p>No workspaces yet</p>
+      <button id="website" class="primary" type="button">Open mobius.you</button>
+    </div>
+    <ul id="list" class="list"></ul>
+  </main>
+  <script src="launcher.js"></script>
+</body>
+</html>

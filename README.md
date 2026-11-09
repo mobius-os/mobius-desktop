@@ -1,0 +1,29 @@
+# Möbius desktop
+
+Möbius for Mac, Windows and Linux. Like the phone app: sign in once with
+mobius.you (in your own browser), see every workspace of your account, and
+open any of them in the app. The Workspace menu switches between them
+(Cmd/Ctrl+1–9), File → All workspaces (Cmd/Ctrl+Shift+O) goes back to the list.
+
+## Prototype limits (0.1.0)
+
+- Uses the phone app's mobius.you client and return link
+  (`you.mobius.app://auth/callback`) and reports itself as an `android` device,
+  the only values mobius.you accepts today. A desktop client is the next
+  mobius.you change.
+- Unsigned test builds: the Mac build has an ad-hoc signature only, the
+  Windows build is a zip without an installer.
+- No desktop notifications yet: the shell's web push doesn't work in Electron.
+
+## Develop
+
+    npm install && node node_modules/electron/install.js
+    npm start
+    npm test
+    WORKSPACE_URL=https://<workspace>/ xvfb-run electron --no-sandbox test/e2e.js   # stand-in mobius.you
+
+## Build
+
+    npx electron-builder --linux             # AppImage + deb
+    npx electron-builder --mac               # zip (sign on a Mac, or ad-hoc with rcodesign)
+    npx electron-builder --win zip -c.win.signAndEditExecutable=false   # installer needs wine or Windows
