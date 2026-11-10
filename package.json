@@ -57,6 +57,7 @@
       "extendInfo": {
         "CFBundleName": "Mo\u0308bius",
         "NSMicrophoneUsageDescription": "Möbius uses the microphone when you dictate a message.",
+        "NSSpeechRecognitionUsageDescription": "Möbius turns what you say into text when you dictate a message.",
         "NSCameraUsageDescription": "Möbius uses the camera when an app you use asks for it."
       }
     },
@@ -113,6 +114,7 @@
     "compression": "maximum"
   },
   "optionalDependencies": {
+    "mobius-mac-dictation": "file:native/mac-dictation",
     "mobius-mac-web-auth": "file:native/mac-web-auth"
   }
 }
