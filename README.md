@@ -4,6 +4,8 @@
 
 ![A workspace open in Möbius desktop on a Mac](assets/screenshot-mac-workspace.png)
 
+![A workspace open in Möbius desktop on Windows](assets/screenshot-windows-workspace.png)
+
 Möbius for Mac, Windows and Linux. Like the phone app: sign in once with
 mobius.you (in a small sign-in window; Google's sign-in continues in your
 browser, because Google doesn't allow signing in inside apps), see every
