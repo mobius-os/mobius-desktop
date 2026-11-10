@@ -16,6 +16,7 @@ const {
 const { navigationTarget, popupTarget, signInTarget } = require('./links')
 const { Store } = require('./store')
 const signInSheet = require('./sign-in-sheet')
+const { dictation } = require('./dictation')
 
 const WORKSPACE_PARTITION = 'persist:workspaces'
 const CRASH_WINDOW_MS = 30_000
@@ -230,7 +231,10 @@ async function openWorkspace(url) {
     webPreferences: {
       partition: WORKSPACE_PARTITION,
       preload: path.join(__dirname, 'workspace-preload.js'),
-      additionalArguments: [`--mobius-workspace-origin=${origin}`],
+      additionalArguments: [
+        `--mobius-workspace-origin=${origin}`,
+        ...(dictation.available() ? ['--mobius-dictation'] : []),
+      ],
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
@@ -570,6 +574,19 @@ function registerIpc() {
   ipcMain.handle('native:signOut', (event) => {
     if (!fromWorkspace(event)) throw new Error('not allowed')
     setImmediate(() => signOut())
+    return true
+  })
+  // Dictation for the chat's mic button (dictation.js); the page names each session.
+  ipcMain.handle('native:startDictation', (event, session) => {
+    if (!fromWorkspace(event) || !dictation.available() || !Number.isSafeInteger(session)) {
+      throw new Error('not allowed')
+    }
+    dictation.start(event.sender, session)
+    return true
+  })
+  ipcMain.handle('native:stopDictation', (event) => {
+    if (!fromWorkspace(event)) throw new Error('not allowed')
+    dictation.stop(event.sender)
     return true
   })
 }

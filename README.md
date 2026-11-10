@@ -31,6 +31,14 @@ binary; that needs the Xcode command line tools (`xcode-select --install`). Buil
 don't recompile it (`npmRebuild: false`). Without the module, and on Windows and
 Linux, the app uses its own sign-in window and Google continues in the browser.
 
+The chat's mic button uses the Mac's own speech recognition, from the second native
+module in `native/mac-dictation` (built the same way). Chromium's built-in speech
+recognition only works in Google's own Chrome, so without the module, and on Windows
+and Linux, dictation isn't available. macOS asks for the microphone and for speech
+recognition the first time; both texts are in `mac.extendInfo`. Running from source
+(`npm start`) uses Electron's own bundle, which lacks those texts, so dictation is off
+there; try it in a built app.
+
 ## Build
 
     npx electron-builder --linux             # AppImage + deb
