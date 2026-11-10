@@ -1,5 +1,7 @@
 # Möbius desktop
 
+![Möbius desktop on a Mac](assets/screenshot-mac.png)
+
 Möbius for Mac, Windows and Linux. Like the phone app: sign in once with
 mobius.you (in a small sign-in window; Google's sign-in continues in your
 browser, because Google doesn't allow signing in inside apps), see every
