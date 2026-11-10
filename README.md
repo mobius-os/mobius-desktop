@@ -1,8 +1,14 @@
 # Möbius desktop
 
-![Möbius desktop on a Mac](assets/screenshot-mac.png)
+**Mac: the start screen.** What you see before signing in, with the button that signs you in with your mobius.you account.
+
+![The Möbius desktop start screen on a Mac](assets/screenshot-mac.png)
+
+**Mac: a workspace open in the app.** After signing in you pick a workspace, and it opens in the app window. This one shows the Contribute app.
 
 ![A workspace open in Möbius desktop on a Mac](assets/screenshot-mac-workspace.png)
+
+**Windows: the same workspace.** It has the Windows title bar and the app's menu (File, Edit, View, Workspace, Window).
 
 ![A workspace open in Möbius desktop on Windows](assets/screenshot-windows-workspace.png)
 
