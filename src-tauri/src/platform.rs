@@ -5,11 +5,13 @@
 //!   one-time code from a request header (never from the address), and Tauri
 //!   sends no headers with a page load ([`load_with_headers`]);
 //! - on Linux and the Mac, a rule for the page itself that frames don't
-//!   trip ([`guard_main_frame`]; see links::NAVIGATIONS_INCLUDE_FRAMES).
+//!   trip ([`guard_main_frame`]; see links::NAVIGATIONS_INCLUDE_FRAMES);
+//! - deciding a web permission by who asks for it, which Tauri's permission
+//!   callback doesn't say ([`guard_permissions`]).
 
 use std::collections::BTreeMap;
 
-use tauri::{Url, Webview};
+use tauri::{webview::PermissionKind, Url, Webview};
 
 /// Decides whether the page itself may show this address; when not, it deals
 /// with it (opens it in the browser, …) and the page stays where it was.
@@ -72,6 +74,125 @@ fn guard(engine: tauri::webview::PlatformWebview, decide: Decide) {
     let context = Box::into_raw(Box::new(decide)) as *mut c_void;
     // Safety: Tauri hands over its live WKWebView, on the main thread.
     unsafe { mng_install(engine.inner(), decide_url, release_context, context) };
+}
+
+/// Decides whether the site at this address may use this permission.
+pub type Allow = Box<dyn Fn(PermissionKind, &Url) -> bool + Send + 'static>;
+
+/// Answers every web permission request of `view` with `allow`, given the
+/// asking site's address: the requesting frame's on the Mac and Windows. On
+/// Linux, WebKitGTK says neither the frame nor its site, so there it is the
+/// page's own; another site's frame can ask there only when the page lets it
+/// (an `allow="microphone"` frame), as WebKit itself refuses the rest.
+/// Unasked kinds and unknown askers are refused.
+pub fn guard_permissions(view: &Webview, allow: Allow) {
+    let _ = view.with_webview(move |engine| permissions(engine, allow));
+}
+
+#[cfg(target_os = "linux")]
+fn permissions(engine: tauri::webview::PlatformWebview, allow: Allow) {
+    use webkit2gtk::{
+        glib::object::{Cast, ObjectExt},
+        NotificationPermissionRequest, PermissionRequestExt, PointerLockPermissionRequest, UserMediaPermissionRequest,
+        UserMediaPermissionRequestExt, WebViewExt,
+    };
+    // Tauri sets no handler of its own here (app.rs), so this one answers all.
+    engine.inner().connect_permission_request(move |view, request| {
+        let kinds = if let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() {
+            match (media.is_for_audio_device(), media.is_for_video_device()) {
+                (true, true) => vec![PermissionKind::Microphone, PermissionKind::Camera],
+                (true, false) => vec![PermissionKind::Microphone],
+                (false, true) => vec![PermissionKind::Camera],
+                (false, false) => vec![PermissionKind::DisplayCapture],
+            }
+        } else if request.is::<NotificationPermissionRequest>() {
+            vec![PermissionKind::Notifications]
+        } else if request.is::<PointerLockPermissionRequest>() {
+            vec![PermissionKind::PointerLock]
+        } else {
+            vec![PermissionKind::Other]
+        };
+        let page = view.uri().and_then(|uri| Url::parse(&uri).ok());
+        if page.is_some_and(|page| kinds.iter().all(|kind| allow(*kind, &page))) {
+            request.allow();
+        } else {
+            request.deny();
+        }
+        true
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn permissions(engine: tauri::webview::PlatformWebview, allow: Allow) {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    type MpgAllow = extern "C" fn(context: *mut c_void, kind: c_int, requester: *const c_char) -> bool;
+    type MpgRelease = extern "C" fn(context: *mut c_void);
+    extern "C" {
+        fn mpg_install(view: *mut c_void, allow: MpgAllow, release: MpgRelease, context: *mut c_void);
+    }
+    extern "C" fn allow_request(context: *mut c_void, kind: c_int, requester: *const c_char) -> bool {
+        // Safety: `context` is the Box made below, alive until `release_context`.
+        let allow = unsafe { &*(context as *const Allow) };
+        let kind = match kind {
+            0 => PermissionKind::Microphone,
+            1 => PermissionKind::Camera,
+            _ => return false,
+        };
+        let text = unsafe { CStr::from_ptr(requester) }.to_string_lossy();
+        Url::parse(&text).is_ok_and(|requester| allow(kind, &requester))
+    }
+    extern "C" fn release_context(context: *mut c_void) {
+        drop(unsafe { Box::from_raw(context as *mut Allow) });
+    }
+    let context = Box::into_raw(Box::new(allow)) as *mut c_void;
+    // Safety: Tauri hands over its live WKWebView, on the main thread.
+    unsafe { mpg_install(engine.inner(), allow_request, release_context, context) };
+}
+
+#[cfg(windows)]
+fn permissions(engine: tauri::webview::PlatformWebview, allow: Allow) {
+    use webview2_com::{
+        take_pwstr,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE,
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        },
+        PermissionRequestedEventHandler,
+    };
+    use windows_core::PWSTR;
+    // Safety: Tauri hands over its live WebView2 controller, on the UI thread.
+    unsafe {
+        let Ok(core) = engine.controller().CoreWebView2() else { return };
+        // Tauri sets no handler of its own here (app.rs), so this one answers
+        // all, frames' requests included: `Uri` is the asking frame's site.
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            args.PermissionKind(&mut kind)?;
+            let kind = match kind {
+                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => PermissionKind::Microphone,
+                COREWEBVIEW2_PERMISSION_KIND_CAMERA => PermissionKind::Camera,
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => PermissionKind::Notifications,
+                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => PermissionKind::ClipboardRead,
+                COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE => PermissionKind::FileSystemAccess,
+                _ => PermissionKind::Other,
+            };
+            let mut uri = PWSTR::null();
+            args.Uri(&mut uri)?;
+            let requester = take_pwstr(uri);
+            let allowed = Url::parse(&requester).is_ok_and(|requester| allow(kind, &requester));
+            args.SetState(if allowed {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            })
+        }));
+        let mut token = 0;
+        let _ = core.add_PermissionRequested(&handler, &mut token);
+    }
 }
 
 pub fn load_with_headers(view: &Webview, url: String, headers: BTreeMap<String, String>) {

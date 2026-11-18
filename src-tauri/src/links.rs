@@ -89,6 +89,14 @@ pub fn popup_target(url: &Url, workspace_origin: &str) -> Target {
     }
 }
 
+/// Whether a request for a web permission (the microphone, notifications, …)
+/// comes from the open workspace itself. `requester` is the address of the
+/// site asking: another site's frame inside the workspace, mobius.you and a
+/// blank page never may.
+pub fn is_workspace_requester(requester: &Url, workspace_origin: &str) -> bool {
+    origin(requester) == workspace_origin
+}
+
 /// A navigation of a pop-up window the workspace opened: anywhere a
 /// provider's sign-in needs, but only on the web.
 pub fn popup_navigation_allowed(url: &Url) -> bool {
@@ -165,6 +173,20 @@ mod tests {
         assert_eq!(popup_target(&url("file:///tmp/x"), WS), Target::Block);
         assert!(popup_navigation_allowed(&url("https://accounts.google.com/o/oauth2")));
         assert!(!popup_navigation_allowed(&url("file:///tmp/x")));
+    }
+
+    #[test]
+    fn only_the_workspace_itself_may_use_web_permissions() {
+        assert!(is_workspace_requester(&url("https://sam.mobius.you/"), WS));
+        assert!(is_workspace_requester(&url("https://sam.mobius.you:443/apps/x/"), WS));
+        // A site framed in the workspace, or one a pop-up went on to.
+        assert!(!is_workspace_requester(&url("https://frame.example.com/"), WS));
+        assert!(!is_workspace_requester(&url("https://bob.mobius.you/"), WS));
+        assert!(!is_workspace_requester(&url("https://sam.mobius.you:8443/"), WS));
+        assert!(!is_workspace_requester(&url("http://sam.mobius.you/"), WS));
+        assert!(!is_workspace_requester(&url("https://www.mobius.you/"), WS));
+        assert!(!is_workspace_requester(&url("about:blank"), WS));
+        assert!(!is_workspace_requester(&url("data:text/html,x"), WS));
     }
 
     #[test]

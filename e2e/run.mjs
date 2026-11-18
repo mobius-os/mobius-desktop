@@ -1,9 +1,10 @@
 // End-to-end run of the built app against a stand-in mobius.you and a
 // stand-in workspace: sign in with email in the app's sign-in window, list,
 // open the workspace (signed in through the header hand-off), check the
-// bridge and the link rules, sign out from the workspace, sign in with Google
-// (which continues in the "browser" and comes back through the app's link to
-// the running copy), then relaunch signed in. Saves screenshots.
+// bridge, the link rules and who may use web permissions, sign out from the
+// workspace, sign in with Google (which continues in the "browser" and comes
+// back through the app's link to the running copy), then relaunch signed in.
+// Saves screenshots.
 //
 // Linux, under a virtual display with an unlocked keyring (see e2e/linux.sh,
 // which also sets up the workspace's https address and trusted certificate):
@@ -53,9 +54,37 @@ const signInPage = () => `<!doctype html><title>Sign in</title>
 <form id="email" method="post" action="/signin/email"><input name="email" value="sam@example.com"> <button>Sign in</button></form>
 <script>setTimeout(() => document.getElementById(${JSON.stringify(mode)}).submit(), 1500)</script>`
 
-const frame = `<!doctype html><script>
-fetch('/frame-report', { method: 'POST', body: JSON.stringify({
-  bridge: typeof window.MobiusNative, internals: typeof window.__TAURI_INTERNALS__ }) })
+// Asks for a permission the shell uses (notifications: a virtual display has
+// no microphone or camera to ask for); run by the workspace, its frame
+// (another site, allowed the microphone and camera) and a pop-up sent on to
+// that site. WebKit asks only after a click, so each page shows a purple
+// button the run clicks (clickPurple).
+const askButton = '<button id="ask" style="width:240px;height:48px;border:0;background:#6b53d4;color:#fff">Ask</button>'
+const askPermissions = `async function askPermissions() {
+  const out = {}
+  try { out.notifications = await Notification.requestPermission() } catch (error) { out.notifications = error.name }
+  return out
+}`
+
+const frame = `<!doctype html><body style="margin:0">${askButton}<script>
+${askPermissions}
+const tell = (body) => fetch('/frame-report', { method: 'POST', body: JSON.stringify(body) })
+tell({ bridge: typeof window.MobiusNative, internals: typeof window.__TAURI_INTERNALS__ })
+document.getElementById('ask').onclick = async (event) => {
+  event.target.remove()
+  tell({ permissions: await askPermissions() })
+}
+</script>`
+
+// A pop-up the workspace opened blank, then sent to another site.
+const popup = `<!doctype html><body style="margin:0;padding:16px">${askButton}<script>
+${askPermissions}
+document.getElementById('ask').onclick = async (event) => {
+  event.target.remove()
+  const permissions = await askPermissions()
+  await fetch('/frame-report', { method: 'POST', body: JSON.stringify({ popup: permissions }) })
+  window.close()
+}
 </script>`
 
 const account = http.createServer((req, res) => {
@@ -125,8 +154,10 @@ const workspacePage = () => `<!doctype html><title>Stand-in workspace</title>
 <body style="font:16px system-ui,sans-serif;padding:32px;background:#101014;color:#eee">
 <h1>Sam's Möbius (stand-in)</h1>
 <p id="bridge"></p>
-<iframe src="https://${FRAME_HOST}:${workspacePort}/frame" style="border:1px solid #333;height:60px"></iframe>
+<iframe id="frame" allow="microphone; camera" src="https://${FRAME_HOST}:${workspacePort}/frame" style="border:1px solid #333;width:300px;height:60px"></iframe>
+<p>${askButton}</p>
 <script>
+${askPermissions}
 const report = (key, value) => fetch('/report', { method: 'POST', body: JSON.stringify({ key, value }) })
 const keys = window.MobiusNative ? Object.keys(window.MobiusNative) : null
 document.getElementById('bridge').textContent = 'MobiusNative: ' + JSON.stringify(keys)
@@ -143,6 +174,15 @@ async function poll() {
   setTimeout(poll, 300)
 }
 poll()
+// Asks itself, then opens a blank pop-up and sends it to another site.
+document.getElementById('ask').onclick = async (event) => {
+  event.target.remove()
+  // Both within the click: the first ask starts at once.
+  const asked = askPermissions()
+  const popup = window.open('', '', 'width=320,height=200,left=1100,top=680')
+  popup.location.href = 'https://${FRAME_HOST}:${workspacePort}/popup'
+  report('permissions', await asked)
+}
 </script>`
 
 const workspace = https.createServer({ cert: fs.readFileSync(process.env.CERT), key: fs.readFileSync(process.env.KEY) }, (req, res) => {
@@ -157,15 +197,15 @@ const workspace = https.createServer({ cert: fs.readFileSync(process.env.CERT), 
     })
   }
   if (url.pathname === '/next') return res.end(commands.shift() || '')
-  if (url.pathname === '/frame') {
+  if (url.pathname === '/frame' || url.pathname === '/popup') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    return res.end(frame)
+    return res.end(url.pathname === '/frame' ? frame : popup)
   }
   if (url.pathname === '/frame-report') {
     let body = ''
     req.on('data', (chunk) => (body += chunk))
     return req.on('end', () => {
-      reports.frame = JSON.parse(body)
+      reports.frame = { ...reports.frame, ...JSON.parse(body) }
       res.end('{}')
     })
   }
@@ -249,19 +289,31 @@ async function main() {
   commands.push('ping')
   await until('the workspace to stay', () => reports.pong === true)
 
+  // The frame's button, then the workspace's (which opens the pop-up), then the pop-up's.
+  clickPurple('button')
+  await until('the frame to ask', () => reports.frame?.permissions)
+  await wait(500)
+  clickPurple('button')
+  await until('the workspace to ask', () => 'permissions' in reports)
+  await wait(1500)
+  shot('05-popup')
+  clickPurple('button')
+  await until('the pop-up to ask', () => reports.frame?.popup)
+  await wait(1000)
+
   commands.push('signout')
   await until('the sign-out', () => 'revoked' in results)
   await wait(1500)
-  shot('05-signed-out')
+  shot('06-signed-out')
 
   mode = 'google'
   clickPurple('button')
   await until('Google in the browser', () => seen.some((item) => item.startsWith('browser ') && item.includes('provider=google')))
   await wait(300)
-  shot('06-waiting-for-browser')
+  shot('07-waiting-for-browser')
   await until('the Google sign-in', () => saw('token code_2'))
   await wait(2000)
-  shot('07-after-google')
+  shot('08-after-google')
 
   const listed = seen.filter((item) => item === 'GET /api/app/v1/workspaces').length
   app.kill('SIGTERM')
@@ -269,7 +321,7 @@ async function main() {
   launch()
   await until('the relaunch to list workspaces', () => seen.filter((item) => item === 'GET /api/app/v1/workspaces').length > listed)
   await wait(2000)
-  shot('08-relaunched')
+  shot('09-relaunched')
   app.kill('SIGTERM')
 
   results.reports = reports
@@ -283,6 +335,12 @@ async function main() {
     launcherCommandRefused: typeof reports.forbidden === 'string' && reports.forbidden !== 'allowed',
     outsideLinkInBrowser: saw('browser https://example.com/outside'),
     workspaceStayed: reports.pong === true,
+    // Only the workspace itself may use web permissions, never another site's
+    // frame or a pop-up. (Here WebKit refuses the frame itself; the Mac's and
+    // Windows' engines leave it to the app, see platform::guard_permissions.)
+    workspaceGetsPermissions: reports.permissions?.notifications === 'granted',
+    frameRefusedPermissions: reports.frame?.permissions?.notifications === 'denied',
+    popupRefusedPermissions: reports.frame?.popup?.notifications === 'denied',
     // The page closes with the sign-out, often before it can report back.
     signOutFromWorkspace: results.revoked === 'tok_e2e' && reports.signOut !== false,
     googleThroughBrowserAndLink: saw('token code_2'),

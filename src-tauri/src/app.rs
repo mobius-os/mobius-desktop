@@ -354,6 +354,7 @@ pub async fn open_workspace(app: &AppHandle, url: String) {
         }
     };
     platform::guard_main_frame(&view, Box::new(page_rule));
+    platform::guard_permissions(&view, workspace_permission_rule(&origin));
     // The workspace takes the whole window: on Linux a window's views share
     // its height rather than lying on top of each other, so the list steps aside.
     if let Some(launcher) = app.get_webview(LAUNCHER) {
@@ -420,7 +421,7 @@ fn workspace_view(
     let popup_origin = origin.to_string();
     let load_label = label.to_string();
     let initial = Url::parse("about:blank").expect("about:blank");
-    WebviewBuilder::new(label, WebviewUrl::External(initial))
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(initial))
         .initialization_script(bridge_script(origin, native::dictation::available()))
         .background_color(BLACK)
         .auto_resize()
@@ -438,23 +439,35 @@ fn workspace_view(
             }
             _ => NewWindowResponse::Deny,
         })
-        // Asked for by the shell; everything else is refused. The view only
-        // ever shows this workspace or mobius.you (see workspace_page_rule).
-        .on_permission_request(|_, kind| match kind {
-            PermissionKind::Microphone
-            | PermissionKind::Camera
-            | PermissionKind::Notifications
-            | PermissionKind::ClipboardRead
-            | PermissionKind::PointerLock
-            | PermissionKind::FileSystemAccess => PermissionResponse::Allow,
-            _ => PermissionResponse::Deny,
-        })
         // Dictation belongs to one page: a new page ends it.
         .on_page_load(move |_, payload| {
             if payload.event() == PageLoadEvent::Started {
                 native::dictation::stop_for(&load_label);
             }
-        })
+        });
+    // Permissions are answered by platform::guard_permissions, which knows who
+    // asks. On a Mac, Tauri's engine grants the camera and microphone when no
+    // rule is given, so until that guard is in place they are refused here.
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_permission_request(|_, _| PermissionResponse::Deny);
+    builder
+}
+
+/// What the Möbius shell may ask for, and only from the workspace's own
+/// address: never another site's frame inside it, mobius.you or a pop-up.
+fn workspace_permission_rule(origin: &str) -> platform::Allow {
+    let origin = origin.to_string();
+    Box::new(move |kind, requester| {
+        matches!(
+            kind,
+            PermissionKind::Microphone
+                | PermissionKind::Camera
+                | PermissionKind::Notifications
+                | PermissionKind::ClipboardRead
+                | PermissionKind::PointerLock
+                | PermissionKind::FileSystemAccess
+        ) && links::is_workspace_requester(requester, &origin)
+    })
 }
 
 /// A window the workspace opens: integrations open a blank one, then send it
@@ -468,6 +481,10 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
         .inner_size(520.0, 720.0)
         .window_features(features)
         .on_navigation(links::popup_navigation_allowed)
+        // A pop-up shows a provider's sign-in, often another site than the
+        // workspace's: it uses no camera, microphone or the like. Said here,
+        // as on a Mac Tauri's engine grants them when nothing is said.
+        .on_permission_request(|_, _| PermissionResponse::Deny)
         .on_new_window(move |url, _| {
             if links::popup_navigation_allowed(&url) {
                 open_external(&opener, url.as_str());
