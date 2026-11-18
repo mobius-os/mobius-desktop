@@ -1,0 +1,93 @@
+# Tests on every push; installers for Mac, Windows and Linux on pull requests
+# and by hand (Actions → Build → Run workflow). Builds are unsigned (the Mac
+# one ad-hoc signed), as before.
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            xvfb xauth xdotool imagemagick gnome-keyring dbus-x11 python3-pil
+      - name: Unit tests and lint
+        working-directory: src-tauri
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+      - name: End-to-end run (stand-in mobius.you and workspace)
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml
+          ca=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca/ca.key -out $ca/ca.crt -days 2 -subj "/CN=e2e CA"
+          openssl req -newkey rsa:2048 -nodes -keyout $ca/ws.key -out $ca/ws.csr -subj "/CN=workspace.test"
+          printf "subjectAltName=DNS:workspace.test,DNS:frame.test\n" > $ca/ext
+          openssl x509 -req -in $ca/ws.csr -CA $ca/ca.crt -CAkey $ca/ca.key -CAcreateserial -out $ca/ws.crt -days 2 -extfile $ca/ext
+          sudo cp $ca/ca.crt /usr/local/share/ca-certificates/e2e.crt && sudo update-ca-certificates
+          echo "127.0.0.1 workspace.test frame.test" | sudo tee -a /etc/hosts
+          APP=$PWD/src-tauri/target/debug/mobius-desktop CERT=$ca/ws.crt KEY=$ca/ws.key OUT=$PWD/e2e-screens sh e2e/linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screens
+          path: e2e-screens
+
+  installers:
+    if: github.event_name != 'push'
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target universal-apple-darwin --bundles app,dmg
+          - os: windows-latest
+            args: --bundles nsis
+          - os: ubuntu-22.04
+            args: --bundles deb,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Linux build tools
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci
+      - run: npx tauri build ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobius-desktop-${{ matrix.os }}
+          path: |
+            src-tauri/target/**/bundle/dmg/*.dmg
+            src-tauri/target/**/bundle/macos/*.app
+            src-tauri/target/**/bundle/nsis/*.exe
+            src-tauri/target/**/bundle/deb/*.deb
+            src-tauri/target/**/bundle/appimage/*.AppImage

@@ -1,0 +1,172 @@
+//! Möbius for Mac, Windows and Linux. See app.rs for how it works.
+
+pub mod account;
+mod app;
+pub mod links;
+mod menu;
+mod native;
+mod platform;
+pub mod store;
+
+#[cfg(target_os = "macos")]
+use tauri::RunEvent;
+use tauri::{AppHandle, Manager, Webview};
+use tauri_plugin_deep_link::DeepLinkExt;
+
+use crate::app::{desktop, LAUNCHER};
+
+// ---- the start screen's commands (ui/desktop.js) ----
+
+fn from_launcher(webview: &Webview) -> bool {
+    webview.label() == LAUNCHER
+}
+
+#[tauri::command]
+fn launcher_state(webview: Webview, app: AppHandle) -> Option<app::LauncherState> {
+    from_launcher(&webview).then(|| desktop(&app).lock().state.clone())
+}
+
+#[tauri::command]
+fn launcher_sign_in(webview: Webview, app: AppHandle, force_login: bool) {
+    if from_launcher(&webview) {
+        app::begin_sign_in(&app, force_login);
+    }
+}
+
+#[tauri::command]
+fn launcher_cancel_sign_in(webview: Webview, app: AppHandle) {
+    if from_launcher(&webview) {
+        app::cancel_sign_in(&app);
+    }
+}
+
+#[tauri::command]
+fn launcher_open(webview: Webview, app: AppHandle, url: String) {
+    let known = desktop(&app).lock().state.workspaces.iter().any(|item| item.url == url);
+    if from_launcher(&webview) && known {
+        app::spawn_open_workspace(&app, url);
+    }
+}
+
+#[tauri::command]
+fn launcher_refresh(webview: Webview, app: AppHandle) {
+    let listing = {
+        let desktop = desktop(&app);
+        let inner = desktop.lock();
+        inner.current.is_none() && inner.state.screen == "workspaces"
+    };
+    if from_launcher(&webview) && listing {
+        app::spawn_refresh(&app);
+    }
+}
+
+#[tauri::command]
+async fn launcher_sign_out(webview: Webview, app: AppHandle) -> Result<(), ()> {
+    if from_launcher(&webview) {
+        app::sign_out(&app).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn launcher_open_website(webview: Webview, app: AppHandle) {
+    use tauri_plugin_opener::OpenerExt;
+    if from_launcher(&webview) {
+        let _ = app.opener().open_url(account::MOBIUS_BASE_URL, None::<&str>);
+    }
+}
+
+// ---- the open workspace's commands (workspace-bridge.js) ----
+
+/// Only the open workspace's own view, on the workspace's own address.
+fn from_workspace(webview: &Webview, app: &AppHandle) -> Result<(), String> {
+    let current = desktop(app).lock().current.clone();
+    let origin = webview.url().ok().map(|url| url.origin().ascii_serialization());
+    match current {
+        Some(current) if current.label == webview.label() && origin.as_deref() == Some(current.origin.as_str()) => {
+            Ok(())
+        }
+        _ => Err("not allowed".into()),
+    }
+}
+
+/// The workspace ended its session: like the phone, the app signs out too and
+/// shows its start screen. It answers first, so the page's call completes.
+#[tauri::command]
+fn native_sign_out(webview: Webview, app: AppHandle) -> Result<bool, String> {
+    from_workspace(&webview, &app)?;
+    tauri::async_runtime::spawn(async move { app::sign_out(&app).await });
+    Ok(true)
+}
+
+#[tauri::command]
+fn native_start_dictation(webview: Webview, app: AppHandle, session: i64) -> Result<bool, String> {
+    from_workspace(&webview, &app)?;
+    if !native::dictation::available() {
+        return Err("not allowed".into());
+    }
+    native::dictation::start(&app, webview.label().to_string(), session);
+    Ok(true)
+}
+
+#[tauri::command]
+fn native_stop_dictation(webview: Webview, app: AppHandle) -> Result<bool, String> {
+    from_workspace(&webview, &app)?;
+    native::dictation::stop_for(webview.label());
+    Ok(true)
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        // One running copy, which receives the sign-in link.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| app::show_window(app)))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            launcher_state,
+            launcher_sign_in,
+            launcher_cancel_sign_in,
+            launcher_open,
+            launcher_refresh,
+            launcher_sign_out,
+            launcher_open_website,
+            native_sign_out,
+            native_start_dictation,
+            native_stop_dictation,
+        ])
+        .on_menu_event(menu::handle)
+        .setup(|app| {
+            let handle = app.handle().clone();
+            native::dictation::init(&handle);
+            app.manage(app::Desktop::new(&handle));
+            // Installed builds register the link with the computer; this covers running from source.
+            #[cfg(any(windows, target_os = "linux"))]
+            let _ = app.deep_link().register_all();
+            let links_app = handle.clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    if url.scheme() == account::AUTH_CALLBACK_SCHEME {
+                        app::receive_link(&links_app, url.to_string());
+                    }
+                }
+            });
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls.into_iter().filter(|url| url.scheme() == account::AUTH_CALLBACK_SCHEME) {
+                    app::receive_link(&handle, url.to_string());
+                }
+            }
+            app::start(&handle);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while starting Möbius");
+
+    app.run(|_app, _event| {
+        // The Dock icon brings the window back.
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = _event {
+            app::show_window(_app);
+        }
+    });
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories={{categories}}
+Comment=Your Möbius workspaces on the desktop
+Exec={{exec}} %u
+StartupWMClass={{exec}}
+Icon={{icon}}
+Name=Möbius
+Terminal=false
+Type=Application
+MimeType=x-scheme-handler/you.mobius.desktop;

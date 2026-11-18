@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "mobius-desktop",
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["libsecret-1-0"],
+        "desktopTemplate": "linux/mobius-desktop.desktop"
+      }
+    }
+  }
+}
