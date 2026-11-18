@@ -54,8 +54,8 @@ const signInPage = () => `<!doctype html><title>Sign in</title>
 <form id="email" method="post" action="/signin/email"><input name="email" value="sam@example.com"> <button>Sign in</button></form>
 <script>setTimeout(() => document.getElementById(${JSON.stringify(mode)}).submit(), 1500)</script>`
 
-// Asks for a permission the shell uses (notifications: a virtual display has
-// no microphone or camera to ask for); run by the workspace, its frame
+// Asks for permissions the shell uses (notifications and the microphone,
+// one of the app's stand-in devices); run by the workspace, its frame
 // (another site, allowed the microphone and camera) and a pop-up sent on to
 // that site. WebKit asks only after a click, so each page shows a purple
 // button the run clicks (clickPurple).
@@ -63,6 +63,11 @@ const askButton = '<button id="ask" style="width:240px;height:48px;border:0;back
 const askPermissions = `async function askPermissions() {
   const out = {}
   try { out.notifications = await Notification.requestPermission() } catch (error) { out.notifications = error.name }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream.getTracks().forEach((track) => track.stop())
+    out.microphone = 'granted'
+  } catch (error) { out.microphone = error.name || String(error) }
   return out
 }`
 
@@ -243,6 +248,7 @@ function launch() {
       PATH: `${path.join(home, 'bin')}:${process.env.PATH}`,
       MOBIUS_DESKTOP_BASE_URL: base,
       MOBIUS_DESKTOP_SIGN_IN_WINDOW: '1',
+      MOBIUS_DESKTOP_FAKE_MEDIA: '1',
       E2E_ACCOUNT: base,
       E2E_APP: APP,
     },
@@ -336,11 +342,15 @@ async function main() {
     outsideLinkInBrowser: saw('browser https://example.com/outside'),
     workspaceStayed: reports.pong === true,
     // Only the workspace itself may use web permissions, never another site's
-    // frame or a pop-up. (Here WebKit refuses the frame itself; the Mac's and
-    // Windows' engines leave it to the app, see platform::guard_permissions.)
-    workspaceGetsPermissions: reports.permissions?.notifications === 'granted',
-    frameRefusedPermissions: reports.frame?.permissions?.notifications === 'denied',
-    popupRefusedPermissions: reports.frame?.popup?.notifications === 'denied',
+    // frame or a pop-up. WebKit refuses the frame's notifications itself; its
+    // microphone request reaches the app, which can't tell on Linux who asks
+    // and so refuses it, the workspace's own included (platform::guard_permissions).
+    workspaceGetsNotifications: reports.permissions?.notifications === 'granted',
+    linuxRefusesMicrophone: reports.permissions?.microphone === 'NotAllowedError',
+    frameRefusedPermissions: reports.frame?.permissions?.notifications === 'denied' &&
+      reports.frame?.permissions?.microphone === 'NotAllowedError',
+    popupRefusedPermissions: reports.frame?.popup?.notifications === 'denied' &&
+      reports.frame?.popup?.microphone === 'NotAllowedError',
     // The page closes with the sign-out, often before it can report back.
     signOutFromWorkspace: results.revoked === 'tok_e2e' && reports.signOut !== false,
     googleThroughBrowserAndLink: saw('token code_2'),

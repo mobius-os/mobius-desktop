@@ -81,9 +81,8 @@ pub type Allow = Box<dyn Fn(PermissionKind, &Url) -> bool + Send + 'static>;
 
 /// Answers every web permission request of `view` with `allow`, given the
 /// asking site's address: the requesting frame's on the Mac and Windows. On
-/// Linux, WebKitGTK says neither the frame nor its site, so there it is the
-/// page's own; another site's frame can ask there only when the page lets it
-/// (an `allow="microphone"` frame), as WebKit itself refuses the rest.
+/// Linux, WebKitGTK says neither the frame nor its site, so there only
+/// notifications are decided (by the page's address) and the rest refused.
 /// Unasked kinds and unknown askers are refused.
 pub fn guard_permissions(view: &Webview, allow: Allow) {
     let _ = view.with_webview(move |engine| permissions(engine, allow));
@@ -91,29 +90,26 @@ pub fn guard_permissions(view: &Webview, allow: Allow) {
 
 #[cfg(target_os = "linux")]
 fn permissions(engine: tauri::webview::PlatformWebview, allow: Allow) {
-    use webkit2gtk::{
-        glib::object::{Cast, ObjectExt},
-        NotificationPermissionRequest, PermissionRequestExt, PointerLockPermissionRequest, UserMediaPermissionRequest,
-        UserMediaPermissionRequestExt, WebViewExt,
-    };
+    use webkit2gtk::{glib::object::ObjectExt, NotificationPermissionRequest, PermissionRequestExt, WebViewExt};
+    // The tests can give the engine stand-in microphones and cameras, so a
+    // request for them reaches this handler (see e2e/).
+    if cfg!(debug_assertions) && std::env::var_os("MOBIUS_DESKTOP_FAKE_MEDIA").is_some() {
+        use webkit2gtk::SettingsExt;
+        if let Some(settings) = engine.inner().settings() {
+            settings.set_enable_mock_capture_devices(true);
+        }
+    }
     // Tauri sets no handler of its own here (app.rs), so this one answers all.
+    // WebKitGTK names no asker, only the page. Notifications are the one kind
+    // WebKit itself never lets another site's frame ask for, so the page's
+    // address decides them. Anything else (the microphone, the camera, …)
+    // may come from such a frame the page let in (allow="microphone"), so
+    // with no way to tell, it is refused.
     engine.inner().connect_permission_request(move |view, request| {
-        let kinds = if let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() {
-            match (media.is_for_audio_device(), media.is_for_video_device()) {
-                (true, true) => vec![PermissionKind::Microphone, PermissionKind::Camera],
-                (true, false) => vec![PermissionKind::Microphone],
-                (false, true) => vec![PermissionKind::Camera],
-                (false, false) => vec![PermissionKind::DisplayCapture],
-            }
-        } else if request.is::<NotificationPermissionRequest>() {
-            vec![PermissionKind::Notifications]
-        } else if request.is::<PointerLockPermissionRequest>() {
-            vec![PermissionKind::PointerLock]
-        } else {
-            vec![PermissionKind::Other]
-        };
         let page = view.uri().and_then(|uri| Url::parse(&uri).ok());
-        if page.is_some_and(|page| kinds.iter().all(|kind| allow(*kind, &page))) {
+        if request.is::<NotificationPermissionRequest>()
+            && page.is_some_and(|page| allow(PermissionKind::Notifications, &page))
+        {
             request.allow();
         } else {
             request.deny();
