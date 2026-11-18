@@ -7,13 +7,25 @@ fn main() {
     if for_mac && !cfg!(target_os = "macos") {
         println!("cargo:warning=Not building the Mac-only Objective-C parts: they need a Mac.");
     } else if for_mac {
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        build
             .file("src/mac/web_auth.m")
             .file("src/mac/dictation.m")
             .file("src/mac/navigation_guard.m")
             .flag("-fobjc-arc")
-            .flag("-fmodules")
-            .compile("mobius_mac");
+            .flag("-fmodules");
+        build.compile("mobius_mac");
+        // `@available` calls __isPlatformVersionAtLeast from clang's runtime
+        // library, which rustc's link (-nodefaultlibs) leaves out.
+        let output = build
+            .get_compiler()
+            .to_command()
+            .arg("--print-runtime-dir")
+            .output()
+            .expect("failed to ask clang for its runtime directory");
+        let runtime_dir = String::from_utf8(output.stdout).expect("clang printed a non-UTF-8 path");
+        println!("cargo:rustc-link-search=native={}", runtime_dir.trim());
+        println!("cargo:rustc-link-lib=static=clang_rt.osx");
         for framework in ["AppKit", "AuthenticationServices", "AVFoundation", "Speech", "WebKit"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
