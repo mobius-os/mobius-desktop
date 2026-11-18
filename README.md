@@ -63,6 +63,9 @@ the WebKitGTK 4.1 development packages; on a Mac the Xcode command line tools), 
 `npm start` runs the app inside a development bundle without the Mac usage texts, so
 dictation is off there; try it in a built app.
 
+Built Mac apps are signed with the hardened runtime, which refuses the microphone and camera
+unless the signature allows them; `src-tauri/Entitlements.plist` does.
+
 End-to-end on Linux, against a stand-in mobius.you and a stand-in workspace on https
 (see `e2e/linux.sh` for the setup it expects, and `.github/workflows/build.yml` for a
 complete example): signs in with email, opens the workspace signed in, checks the bridge
