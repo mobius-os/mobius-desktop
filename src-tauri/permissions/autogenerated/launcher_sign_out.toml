@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launcher-sign-out"
+description = "Enables the launcher_sign_out command without any pre-configured scope."
+commands.allow = ["launcher_sign_out"]
+
+[[permission]]
+identifier = "deny-launcher-sign-out"
+description = "Denies the launcher_sign_out command without any pre-configured scope."
+commands.deny = ["launcher_sign_out"]

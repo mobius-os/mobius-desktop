@@ -1,5 +1,7 @@
 # Möbius desktop
 
+The screenshots are from the earlier Electron build; the Tauri app shows the same screens.
+
 **Mac: the start screen.** What you see before signing in, with the button that signs you in with your mobius.you account.
 
 ![The Möbius desktop start screen on a Mac](assets/screenshot-mac.png)
@@ -12,50 +14,70 @@
 
 ![A workspace open in Möbius desktop on Windows](assets/screenshot-windows-workspace.png)
 
-Möbius for Mac, Windows and Linux. Like the phone app: sign in once with
-mobius.you (in a small sign-in window; Google's sign-in continues in your
-browser, because Google doesn't allow signing in inside apps), see every
-workspace of your account, and open any of them in the app. The Workspace menu switches between them
-(Cmd/Ctrl+1–9), File → All workspaces (Cmd/Ctrl+Shift+O) goes back to the list.
+Möbius for Mac, Windows and Linux, built with [Tauri](https://tauri.app). Like the
+phone app: sign in once with mobius.you (on a Mac in the system sign-in sheet; on
+Windows and Linux in a small sign-in window, where Google's sign-in continues in
+your browser because Google doesn't allow signing in inside apps), see every
+workspace of your account, and open any of them in the app. The Workspace menu
+switches between them (Cmd/Ctrl+1–9), File → All workspaces (Cmd/Ctrl+Shift+O)
+goes back to the list.
 
-## Prototype limits (0.1.0)
+It uses each computer's own web engine (WebKit on Mac and Linux, WebView2 on
+Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
+
+## How it's put together
+
+- `ui/`: the start screen and workspace list (plain HTML, CSS and JS).
+- `src-tauri/src/app.rs`: the app: one window with the list, and the open workspace over it.
+- `account.rs`, `links.rs`, `store.rs`: mobius.you sign-in, where links may go, and what's
+  kept between launches (the token lives in the computer's keychain).
+- `platform.rs`: two things Tauri can't do, asked of each web engine directly: the
+  workspace's first page carries mobius.you's one-time sign-in code in a request header,
+  and on Mac and Linux the "stay on the workspace" rule is applied to the page itself, not
+  to the sites it embeds in frames.
+- `workspace-bridge.js`: `window.MobiusNative` for the Möbius shell (sign out, Mac dictation),
+  only in the workspace's own top-level page; only that workspace's address may call it.
+- `src/mac/*.m`: the Mac's sign-in sheet (ASWebAuthenticationSession), dictation
+  (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
+  interface, compiled by `build.rs` on a Mac.
+
+## Limits (0.2.0)
 
 - Signs in as the `mobius-desktop` client with its own return link
-  (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`,
-  `windows` or `linux` device. This needs mobius.you with that client
-  (mobius-os/mobius.you#257) live; against an older mobius.you every sign-in
-  is refused as an invalid request.
-- Unsigned test builds: the Mac build has an ad-hoc signature only, the
-  Windows build is a zip without an installer.
-- No desktop notifications yet: the shell's web push doesn't work in Electron.
+  (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
+  `linux` device (mobius-os/mobius.you#257).
+- Unsigned builds: the Mac app is ad-hoc signed, the Windows installer is unsigned.
+- No desktop notifications yet: the shell's web push doesn't work in an embedded web engine.
+- Dictation is Mac only. On Linux the keychain is the Secret Service (GNOME Keyring,
+  KWallet); without one the app can't keep you signed in.
 
 ## Develop
 
-    npm install && node node_modules/electron/install.js
-    npm start
-    npm test
-    WORKSPACE_URL=https://<workspace>/ xvfb-run electron --no-sandbox test/e2e.js   # stand-in mobius.you
+Install [Tauri's prerequisites](https://tauri.app/start/prerequisites/) (Rust; on Linux
+the WebKitGTK 4.1 development packages; on a Mac the Xcode command line tools), then:
 
-On a Mac, sign-in uses the system sign-in sheet (ASWebAuthenticationSession), so
-Google works without leaving the app. It comes from the small native module in
-`native/mac-web-auth`, which `npm install` compiles as a universal (arm64 + x64)
-binary; that needs the Xcode command line tools (`xcode-select --install`). Builds
-don't recompile it (`npmRebuild: false`). Without the module, and on Windows and
-Linux, the app uses its own sign-in window and Google continues in the browser.
+    npm install
+    npm start                 # run from source
+    npm test                  # unit tests
 
-The chat's mic button uses the Mac's own speech recognition, from the second native
-module in `native/mac-dictation` (built the same way). Chromium's built-in speech
-recognition only works in Google's own Chrome, so without the module, and on Windows
-and Linux, dictation isn't available. macOS asks for the microphone and for speech
-recognition the first time; both texts are in `mac.extendInfo`. Running from source
-(`npm start`) uses Electron's own bundle, which lacks those texts, so dictation is off
-there; try it in a built app.
+`npm start` runs the app inside a development bundle without the Mac usage texts, so
+dictation is off there; try it in a built app.
+
+Built Mac apps are signed with the hardened runtime, which refuses the microphone and camera
+unless the signature allows them; `src-tauri/Entitlements.plist` does.
+
+End-to-end on Linux, against a stand-in mobius.you and a stand-in workspace on https
+(see `e2e/linux.sh` for the setup it expects, and `.github/workflows/build.yml` for a
+complete example): signs in with email, opens the workspace signed in, checks the bridge
+and link rules, signs out from the workspace, signs in with Google through the "browser",
+and relaunches; screenshots land in `OUT`.
+
+    APP=src-tauri/target/debug/mobius-desktop CERT=… KEY=… OUT=dist/e2e sh e2e/linux.sh
 
 ## Build
 
-    npx electron-builder --linux             # AppImage + deb
-    npx electron-builder --mac               # zip (sign on a Mac, or ad-hoc with rcodesign)
-                                             # mac.extendInfo.CFBundleName is "Mo\u0308bius" (decomposed ö) on purpose:
-                                             # it must match the bundle's folder names or Electron can't find its helpers and crashes at launch
-    npx electron-builder --win zip -c.win.signExecutable=false          # unsigned; the icon and file details are still set
-                                             # never signAndEditExecutable=false: it also skips the icon (Electron's shows)
+    npx tauri build --target universal-apple-darwin   # Mac: .app and .dmg (on a Mac)
+    npx tauri build --bundles nsis                    # Windows installer (on Windows)
+    npx tauri build --bundles deb,appimage            # Linux
+
+Pull requests and Actions → Build → Run workflow build all three in GitHub Actions.

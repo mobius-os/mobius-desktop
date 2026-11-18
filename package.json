@@ -1,120 +1,20 @@
 {
   "name": "mobius-desktop",
   "productName": "Möbius",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Möbius for Mac, Windows and Linux: every workspace of your mobius.you account in one app.",
   "author": "Kodecta",
   "license": "MIT",
   "homepage": "https://mobius.you",
-  "main": "src/main.js",
   "private": true,
   "scripts": {
-    "start": "electron .",
-    "test": "node --test test/*.test.js",
-    "dist:linux": "electron-builder --linux",
-    "dist:win": "electron-builder --win",
-    "dist:mac": "electron-builder --mac"
+    "start": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon assets/icon.png",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "e2e": "node e2e/run.mjs"
   },
   "devDependencies": {
-    "electron": "^45.2.3",
-    "electron-builder": "^26.18.0"
-  },
-  "build": {
-    "appId": "you.mobius.desktop",
-    "productName": "Möbius",
-    "copyright": "Copyright © 2026 Kodecta",
-    "npmRebuild": false,
-    "directories": {
-      "output": "dist",
-      "buildResources": "assets"
-    },
-    "files": [
-      "src/**/*",
-      "assets/icon.png",
-      "package.json"
-    ],
-    "protocols": [
-      {
-        "name": "Möbius sign-in",
-        "schemes": [
-          "you.mobius.desktop"
-        ]
-      }
-    ],
-    "mac": {
-      "category": "public.app-category.productivity",
-      "target": [
-        {
-          "target": "zip",
-          "arch": [
-            "arm64",
-            "x64"
-          ]
-        }
-      ],
-      "icon": "assets/icon.png",
-      "identity": null,
-      "extendInfo": {
-        "CFBundleName": "Mo\u0308bius",
-        "NSMicrophoneUsageDescription": "Möbius uses the microphone when you dictate a message.",
-        "NSSpeechRecognitionUsageDescription": "Möbius turns what you say into text when you dictate a message.",
-        "NSCameraUsageDescription": "Möbius uses the camera when an app you use asks for it."
-      }
-    },
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "assets/icon.png"
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "artifactName": "Mobius-Setup-${version}.${ext}"
-    },
-    "linux": {
-      "target": [
-        {
-          "target": "AppImage",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "deb",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "category": "Office",
-      "icon": "assets/icon.png",
-      "executableName": "mobius-desktop",
-      "maintainer": "Kodecta",
-      "synopsis": "Your Möbius workspaces on the desktop"
-    },
-    "deb": {
-      "depends": [
-        "libnss3",
-        "libsecret-1-0"
-      ]
-    },
-    "artifactName": "Mobius-${version}-${os}-${arch}.${ext}",
-    "electronLanguages": [
-      "en",
-      "en-US",
-      "en_GB",
-      "en-GB"
-    ],
-    "compression": "maximum"
-  },
-  "optionalDependencies": {
-    "mobius-mac-dictation": "file:native/mac-dictation",
-    "mobius-mac-web-auth": "file:native/mac-web-auth"
+    "@tauri-apps/cli": "^2.12.0"
   }
 }

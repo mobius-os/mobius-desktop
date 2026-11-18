@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "launcher",
+  "description": "The start screen and workspace list (the app's own page). Each open workspace gets its own capability at run time, for its own address only (app.rs).",
+  "webviews": ["launcher"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-launcher-state",
+    "allow-launcher-sign-in",
+    "allow-launcher-cancel-sign-in",
+    "allow-launcher-open",
+    "allow-launcher-refresh",
+    "allow-launcher-sign-out",
+    "allow-launcher-open-website"
+  ]
+}

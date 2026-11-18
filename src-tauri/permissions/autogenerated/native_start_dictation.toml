@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-native-start-dictation"
+description = "Enables the native_start_dictation command without any pre-configured scope."
+commands.allow = ["native_start_dictation"]
+
+[[permission]]
+identifier = "deny-native-start-dictation"
+description = "Denies the native_start_dictation command without any pre-configured scope."
+commands.deny = ["native_start_dictation"]

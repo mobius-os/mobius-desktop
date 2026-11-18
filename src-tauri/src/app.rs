@@ -1,0 +1,893 @@
+//! Möbius for the desktop: one window, one mobius.you account, every workspace.
+//!
+//! Like the phone app, it shows a start screen until you sign in (in a small
+//! mobius.you window, or the Mac's own sign-in sheet; Google's sign-in
+//! continues in your browser), then the list of your workspaces, and opens one
+//! in the same window, over the list. The Workspace menu switches between
+//! them. The last workspace opens again at the next launch.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, MutexGuard,
+    },
+};
+
+use serde::{Deserialize, Serialize};
+use tauri::{
+    ipc::CapabilityBuilder,
+    webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse},
+    window::Color,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder, WebviewUrl,
+    WebviewWindowBuilder, Window, WindowEvent,
+};
+use tauri_plugin_opener::OpenerExt;
+
+use crate::{
+    account::{self, Account, AccountError, AccountService, Pkce, Workspace, AUTH_CALLBACK_SCHEME},
+    links::{self, Target},
+    menu, native, platform,
+    store::{Keychain, Store},
+};
+
+pub const MAIN_WINDOW: &str = "main";
+pub const LAUNCHER: &str = "launcher";
+const BLACK: Color = Color(0, 0, 0, 255);
+/// The app's own commands an open workspace may call (see workspace-bridge.js).
+const WORKSPACE_PERMISSIONS: [&str; 3] =
+    ["allow-native-sign-out", "allow-native-start-dictation", "allow-native-stop-dictation"];
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What the start screen shows (ui/launcher.js renders it).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherState {
+    /// "start" | "workspaces"
+    pub screen: &'static str,
+    pub busy: bool,
+    /// While signing in: "window" | "browser"
+    pub sign_in_where: Option<&'static str>,
+    pub error: Option<&'static str>,
+    pub error_message: Option<String>,
+    pub account: Option<Account>,
+    pub workspaces: Vec<Workspace>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Current {
+    pub origin: String,
+    /// The workspace view's label: a new one for every opening.
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Bounds {
+    x: Option<f64>,
+    y: Option<f64>,
+    width: f64,
+    height: f64,
+    maximized: bool,
+}
+
+pub struct Inner {
+    pub store: Store,
+    pub state: LauncherState,
+    pub current: Option<Current>,
+    pending: Option<Pkce>,
+    sign_in_window: Option<String>,
+    pending_links: Vec<String>,
+    ready: bool,
+    zoom: f64,
+}
+
+pub struct Desktop {
+    inner: Mutex<Inner>,
+    pub account: AccountService,
+    account_origin: String,
+}
+
+impl Desktop {
+    pub fn new(app: &AppHandle) -> Self {
+        let dir = app.path().app_data_dir().expect("the app has a data folder");
+        // Development builds can talk to a stand-in mobius.you (see e2e/).
+        let base_url = if cfg!(debug_assertions) {
+            std::env::var("MOBIUS_DESKTOP_BASE_URL").unwrap_or_else(|_| account::MOBIUS_BASE_URL.into())
+        } else {
+            account::MOBIUS_BASE_URL.into()
+        };
+        let account = AccountService::new(&base_url);
+        let account_origin =
+            Url::parse(&account.base_url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+        Self {
+            inner: Mutex::new(Inner {
+                store: Store::new(dir, Box::new(Keychain)),
+                state: LauncherState { screen: "start", ..Default::default() },
+                current: None,
+                pending: None,
+                sign_in_window: None,
+                pending_links: Vec::new(),
+                ready: false,
+                zoom: 1.0,
+            }),
+            account,
+            account_origin,
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub fn desktop(app: &AppHandle) -> tauri::State<'_, Desktop> {
+    app.state::<Desktop>()
+}
+
+fn device_name() -> String {
+    let kind = if cfg!(target_os = "macos") {
+        "Mac"
+    } else if cfg!(windows) {
+        "Windows PC"
+    } else {
+        "Linux computer"
+    };
+    format!("{kind} (Möbius desktop)")
+}
+
+fn open_external(app: &AppHandle, url: &str) {
+    let _ = app.opener().open_url(url, None::<&str>);
+}
+
+// ---- startup ----
+
+pub fn start(app: &AppHandle) {
+    let links = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        if inner.store.load_token().is_some() {
+            inner.state.account = inner.store.get("account");
+            inner.state.workspaces = inner.store.get("workspaces").unwrap_or_default();
+            inner.state.screen = "workspaces";
+        }
+        inner.ready = true;
+        std::mem::take(&mut inner.pending_links)
+    };
+    create_window(app);
+    menu::rebuild(app);
+    let last: Option<String> = {
+        let desktop = desktop(app);
+        let inner = desktop.lock();
+        if inner.state.screen == "workspaces" {
+            inner.store.get("lastWorkspace")
+        } else {
+            None
+        }
+    };
+    if desktop(app).lock().state.screen == "workspaces" {
+        if let Some(last) = last {
+            spawn_open_workspace(app, last);
+        }
+        spawn_refresh(app);
+    }
+    publish(app);
+    for link in links {
+        receive_link(app, link);
+    }
+}
+
+// ---- window ----
+
+fn main_window(app: &AppHandle) -> Option<Window> {
+    app.get_window(MAIN_WINDOW)
+}
+
+fn create_window(app: &AppHandle) {
+    let bounds: Bounds = desktop(app).lock().store.get("windowBounds").unwrap_or(Bounds {
+        width: 1280.0,
+        height: 820.0,
+        ..Default::default()
+    });
+    let mut builder = tauri::window::WindowBuilder::new(app, MAIN_WINDOW)
+        .title("Möbius")
+        .inner_size(bounds.width.max(380.0), bounds.height.max(500.0))
+        .min_inner_size(380.0, 500.0)
+        .background_color(BLACK)
+        .visible(false);
+    if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+        builder = builder.position(x, y);
+    } else {
+        builder = builder.center();
+    }
+    let window = match builder.build() {
+        Ok(window) => window,
+        Err(error) => {
+            eprintln!("Möbius couldn't open its window: {error}");
+            return app.exit(1);
+        }
+    };
+    if bounds.maximized {
+        let _ = window.maximize();
+    }
+    let size =
+        window.inner_size().ok().and_then(|size| window.scale_factor().ok().map(|scale| size.to_logical::<f64>(scale)));
+    let launcher = WebviewBuilder::new(LAUNCHER, WebviewUrl::App("index.html".into()))
+        .background_color(BLACK)
+        .auto_resize()
+        // The start screen never goes anywhere by itself.
+        .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    let size = size.unwrap_or(LogicalSize::new(1280.0, 820.0));
+    if let Err(error) = window.add_child(launcher, LogicalPosition::new(0.0, 0.0), size) {
+        eprintln!("Möbius couldn't show its start screen: {error}");
+    }
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            save_bounds(&handle);
+            // On a Mac the app stays running with its window hidden, ready for the Dock.
+            if cfg!(target_os = "macos") {
+                api.prevent_close();
+                if let Some(window) = main_window(&handle) {
+                    let _ = window.hide();
+                }
+            } else {
+                handle.exit(0);
+            }
+        }
+    });
+    let _ = window.show();
+}
+
+fn save_bounds(app: &AppHandle) {
+    let Some(window) = main_window(app) else { return };
+    let maximized = window.is_maximized().unwrap_or(false);
+    let Ok(scale) = window.scale_factor() else { return };
+    let mut bounds: Bounds = desktop(app).lock().store.get("windowBounds").unwrap_or_default();
+    bounds.maximized = maximized;
+    // A maximized window keeps the size it returns to.
+    if !maximized {
+        if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            let position = position.to_logical::<f64>(scale);
+            let size = size.to_logical::<f64>(scale);
+            bounds =
+                Bounds { x: Some(position.x), y: Some(position.y), width: size.width, height: size.height, maximized };
+        }
+    }
+    if bounds.width > 0.0 {
+        desktop(app).lock().store.set("windowBounds", Some(bounds));
+    }
+}
+
+pub fn show_window(app: &AppHandle) {
+    if let Some(window) = main_window(app) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn set_title(app: &AppHandle, title: &str) {
+    if let Some(window) = main_window(app) {
+        let _ = window.set_title(title);
+    }
+}
+
+// ---- workspaces ----
+
+pub fn current_workspace_view(app: &AppHandle) -> Option<Webview> {
+    let label = desktop(app).lock().current.as_ref().map(|current| current.label.clone())?;
+    app.get_webview(&label)
+}
+
+fn is_current(app: &AppHandle, label: &str) -> bool {
+    desktop(app).lock().current.as_ref().is_some_and(|current| current.label == label)
+}
+
+pub fn spawn_open_workspace(app: &AppHandle, url: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url).await });
+}
+
+/// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
+fn bridge_script(origin: &str, can_dictate: bool) -> String {
+    include_str!("workspace-bridge.js")
+        .replace("__ORIGIN__", &serde_json::to_string(origin).unwrap_or_default())
+        .replace("__CAN_DICTATE__", if can_dictate { "true" } else { "false" })
+}
+
+pub async fn open_workspace(app: &AppHandle, url: String) {
+    let Some(origin) = account::workspace_origin(&url) else { return };
+    let Some(window) = main_window(app) else { return };
+    let token = desktop(app).lock().store.token();
+    let Some(token) = token else { return signed_out(app, None) };
+    close_workspace(app);
+
+    let id = next_id();
+    let label = format!("workspace-{id}");
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        let name = inner
+            .state
+            .workspaces
+            .iter()
+            .find(|item| account::workspace_origin(&item.url).as_deref() == Some(origin.as_str()))
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| {
+                Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
+            });
+        inner.current = Some(Current { origin: origin.clone(), label: label.clone() });
+        inner.zoom = 1.0;
+        inner.store.set("lastWorkspace", Some(&url));
+        drop(inner);
+        set_title(app, &format!("{name} — Möbius"));
+    }
+
+    // This view, on this workspace's own address only, may call the workspace's commands.
+    let mut capability =
+        CapabilityBuilder::new(format!("workspace-{id}")).remote(format!("{origin}/*")).webview(label.clone());
+    for permission in WORKSPACE_PERMISSIONS {
+        capability = capability.permission(permission);
+    }
+    if let Err(error) = app.add_capability(capability) {
+        eprintln!("Couldn't allow the workspace's bridge: {error}");
+    }
+
+    let page_rule = workspace_page_rule(app, &origin);
+    let builder = workspace_view(app, &label, &origin, page_rule.clone());
+    let size = window
+        .inner_size()
+        .ok()
+        .and_then(|size| window.scale_factor().ok().map(|scale| size.to_logical::<f64>(scale)))
+        .unwrap_or(LogicalSize::new(1280.0, 820.0));
+    let view = match window.add_child(builder, LogicalPosition::new(0.0, 0.0), size) {
+        Ok(view) => view,
+        Err(error) => {
+            eprintln!("Couldn't open the workspace: {error}");
+            return close_workspace(app);
+        }
+    };
+    platform::guard_main_frame(&view, Box::new(page_rule));
+    platform::guard_permissions(&view, workspace_permission_rule(&origin));
+    // The workspace takes the whole window: on Linux a window's views share
+    // its height rather than lying on top of each other, so the list steps aside.
+    if let Some(launcher) = app.get_webview(LAUNCHER) {
+        let _ = launcher.hide();
+    }
+    let _ = view.set_focus();
+    menu::rebuild(app);
+
+    let account = desktop(app).account.clone();
+    let first = match account.web_session(&token, &url).await {
+        Ok(session) => session,
+        Err(AccountError::Unauthorized) => {
+            if is_current(app, &label) {
+                signed_out(app, Some("expired"));
+            }
+            return;
+        }
+        // Without a hand-off the workspace still opens; it asks to sign in itself.
+        Err(_) => account::WebSession { url: url.clone(), headers: BTreeMap::new() },
+    };
+    if !is_current(app, &label) {
+        return;
+    }
+    platform::load_with_headers(&view, first.url, first.headers);
+}
+
+/// Where the workspace page itself may go: its own address and mobius.you
+/// stay in the app, other web pages open in the browser, the rest is refused.
+fn workspace_page_rule(app: &AppHandle, origin: &str) -> impl Fn(&Url) -> bool + Clone + Send + 'static {
+    let app = app.clone();
+    let origin = origin.to_string();
+    let account_origin = desktop(&app).account_origin.clone();
+    move |url: &Url| match links::navigation_target(url, &origin, &account_origin) {
+        Target::Stay => true,
+        Target::External => {
+            open_external(&app, url.as_str());
+            false
+        }
+        _ => false,
+    }
+}
+
+/// A navigation check that may be a frame's (links::NAVIGATIONS_INCLUDE_FRAMES):
+/// only what is never a web page is decided here.
+fn frame_safe(app: &AppHandle, url: &Url) -> bool {
+    match links::any_frame_target(url, AUTH_CALLBACK_SCHEME) {
+        Target::Stay => true,
+        Target::External => {
+            open_external(app, url.as_str());
+            false
+        }
+        _ => false,
+    }
+}
+
+fn workspace_view(
+    app: &AppHandle,
+    label: &str,
+    origin: &str,
+    page_rule: impl Fn(&Url) -> bool + Send + 'static,
+) -> WebviewBuilder<tauri::Wry> {
+    let navigate_app = app.clone();
+    let popup_app = app.clone();
+    let popup_origin = origin.to_string();
+    let load_label = label.to_string();
+    let initial = Url::parse("about:blank").expect("about:blank");
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(initial))
+        .initialization_script(bridge_script(origin, native::dictation::available()))
+        .background_color(BLACK)
+        .auto_resize()
+        .devtools(true)
+        // The page's own rule is applied here on Windows, and when its
+        // response arrives elsewhere (platform::guard_main_frame).
+        .on_navigation(
+            move |url| if links::NAVIGATIONS_INCLUDE_FRAMES { frame_safe(&navigate_app, url) } else { page_rule(url) },
+        )
+        .on_new_window(move |url, features| match links::popup_target(&url, &popup_origin) {
+            Target::Child => open_popup(&popup_app, features),
+            Target::External => {
+                open_external(&popup_app, url.as_str());
+                NewWindowResponse::Deny
+            }
+            _ => NewWindowResponse::Deny,
+        })
+        // Dictation belongs to one page: a new page ends it.
+        .on_page_load(move |_, payload| {
+            if payload.event() == PageLoadEvent::Started {
+                native::dictation::stop_for(&load_label);
+            }
+        });
+    // Permissions are answered by platform::guard_permissions, which knows who
+    // asks. On a Mac, Tauri's engine grants the camera and microphone when no
+    // rule is given, so until that guard is in place they are refused here.
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_permission_request(|_, _| PermissionResponse::Deny);
+    builder
+}
+
+/// What the Möbius shell may ask for, and only from the workspace's own
+/// address: never another site's frame inside it, mobius.you or a pop-up.
+fn workspace_permission_rule(origin: &str) -> platform::Allow {
+    let origin = origin.to_string();
+    Box::new(move |kind, requester| {
+        matches!(
+            kind,
+            PermissionKind::Microphone
+                | PermissionKind::Camera
+                | PermissionKind::Notifications
+                | PermissionKind::ClipboardRead
+                | PermissionKind::PointerLock
+                | PermissionKind::FileSystemAccess
+        ) && links::is_workspace_requester(requester, &origin)
+    })
+}
+
+/// A window the workspace opens: integrations open a blank one, then send it
+/// to a provider's sign-in, which comes back to the page that opened it.
+fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> NewWindowResponse<tauri::Wry> {
+    let label = format!("popup-{}", next_id());
+    let opener = app.clone();
+    let blank = Url::parse("about:blank").expect("about:blank");
+    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
+        .title("Möbius")
+        .inner_size(520.0, 720.0)
+        .window_features(features)
+        .on_navigation(links::popup_navigation_allowed)
+        // A pop-up shows a provider's sign-in, often another site than the
+        // workspace's: it uses no camera, microphone or the like. Said here,
+        // as on a Mac Tauri's engine grants them when nothing is said.
+        .on_permission_request(|_, _| PermissionResponse::Deny)
+        .on_new_window(move |url, _| {
+            if links::popup_navigation_allowed(&url) {
+                open_external(&opener, url.as_str());
+            }
+            NewWindowResponse::Deny
+        });
+    match builder.build() {
+        Ok(window) => {
+            #[cfg(not(target_os = "macos"))]
+            let _ = window.remove_menu();
+            NewWindowResponse::Create { window }
+        }
+        Err(_) => NewWindowResponse::Deny,
+    }
+}
+
+pub fn close_workspace(app: &AppHandle) {
+    let current = desktop(app).lock().current.take();
+    if let Some(current) = current {
+        native::dictation::stop_for(&current.label);
+        if let Some(view) = app.get_webview(&current.label) {
+            let _ = view.close();
+        }
+    }
+    set_title(app, "Möbius");
+    if let Some(launcher) = app.get_webview(LAUNCHER) {
+        let _ = launcher.show();
+        let _ = launcher.set_focus();
+    }
+}
+
+pub fn show_workspace_list(app: &AppHandle) {
+    close_workspace(app);
+    desktop(app).lock().store.set::<String>("lastWorkspace", None);
+    menu::rebuild(app);
+    spawn_refresh(app);
+}
+
+pub fn spawn_refresh(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { refresh_workspaces(&app).await });
+}
+
+pub async fn refresh_workspaces(app: &AppHandle) {
+    let token = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        let Some(token) = inner.store.token() else {
+            drop(inner);
+            return signed_out(app, None);
+        };
+        inner.state.busy = inner.state.workspaces.is_empty();
+        inner.state.error = None;
+        inner.state.error_message = None;
+        token
+    };
+    publish(app);
+    let result = desktop(app).account.workspaces(&token).await;
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.state.busy = false;
+        match result {
+            Ok(list) => {
+                inner.store.set("workspaces", Some(&list));
+                inner.state.workspaces = list;
+            }
+            Err(AccountError::Unauthorized) => {
+                drop(inner);
+                return signed_out(app, Some("expired"));
+            }
+            Err(AccountError::Network) => inner.state.error = Some("network"),
+            Err(_) => inner.state.error = Some("workspaces"),
+        }
+    }
+    publish(app);
+    menu::rebuild(app);
+}
+
+// ---- sign-in ----
+
+pub fn begin_sign_in(app: &AppHandle, force_login: bool) {
+    close_sign_in(app);
+    let pkce = account::new_pkce();
+    let url = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.pending = Some(pkce.clone());
+        inner.state.busy = true;
+        inner.state.sign_in_where = Some("window");
+        inner.state.error = None;
+        inner.state.error_message = None;
+        account::authorize_url(&pkce, force_login, None, &desktop.account.base_url)
+    };
+    publish(app);
+    if use_sign_in_sheet() {
+        sign_in_with_sheet(app, pkce, url, force_login);
+    } else {
+        open_sign_in_window(app, pkce, url);
+    }
+}
+
+/// Whether this sign-in is still the one in progress.
+fn is_pending(app: &AppHandle, pkce: &Pkce) -> bool {
+    desktop(app).lock().pending.as_ref().is_some_and(|pending| pending.state == pkce.state)
+}
+
+/// On a Mac, the system sign-in sheet: Google works in it too. The tests can
+/// ask for the app's own window instead.
+fn use_sign_in_sheet() -> bool {
+    native::sign_in_sheet::available()
+        && !(cfg!(debug_assertions) && std::env::var_os("MOBIUS_DESKTOP_SIGN_IN_WINDOW").is_some())
+}
+
+fn sign_in_with_sheet(app: &AppHandle, pkce: Pkce, url: String, force_login: bool) {
+    let handle = app.clone();
+    // "Use a different account" ignores the sign-ins Safari remembers.
+    native::sign_in_sheet::sign_in(app, url.clone(), force_login, move |result| {
+        let app = handle;
+        if !is_pending(&app, &pkce) {
+            return;
+        }
+        match result {
+            Ok(link) => receive_link(&app, link),
+            // The sheet couldn't open at all: the app's own window still works.
+            Err(native::sign_in_sheet::SheetError::Start) => open_sign_in_window(&app, pkce, url),
+            Err(error) => {
+                desktop(&app).lock().pending = None;
+                sign_in_ended(
+                    &app,
+                    if error == native::sign_in_sheet::SheetError::Cancelled { None } else { Some("signin") },
+                );
+            }
+        }
+    });
+}
+
+/// The mobius.you sign-in page in a small window of the app. Email and Apple
+/// finish here and the window catches the answer itself. Google refuses to
+/// sign in inside apps, so choosing it continues this same sign-in in the
+/// browser.
+fn open_sign_in_window(app: &AppHandle, pkce: Pkce, url: String) {
+    let Ok(url) = Url::parse(&url) else { return };
+    let label = format!("sign-in-{}", next_id());
+    let page_rule = sign_in_page_rule(app, &pkce, &label);
+    let navigation_rule = page_rule.clone();
+    let navigate_app = app.clone();
+    let popup_app = app.clone();
+    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title("Sign in to Möbius")
+        .inner_size(480.0, 720.0)
+        .min_inner_size(360.0, 480.0)
+        .background_color(BLACK)
+        // Its web data is kept in memory only.
+        .incognito(true)
+        // The page's own rule is applied here on Windows, and when its
+        // response arrives elsewhere; the sign-in's answer is caught here.
+        .on_navigation(move |target| {
+            if !links::NAVIGATIONS_INCLUDE_FRAMES {
+                return navigation_rule(target);
+            }
+            match links::any_frame_target(target, AUTH_CALLBACK_SCHEME) {
+                Target::Callback => navigation_rule(target),
+                _ => frame_safe(&navigate_app, target),
+            }
+        })
+        .on_new_window(move |target, _| {
+            if matches!(target.scheme(), "http" | "https") {
+                open_external(&popup_app, target.as_str());
+            }
+            NewWindowResponse::Deny
+        });
+    let window = match builder.build() {
+        Ok(window) => window,
+        Err(_) => {
+            desktop(app).lock().pending = None;
+            return sign_in_ended(app, Some("signin"));
+        }
+    };
+    platform::guard_main_frame(window.as_ref(), Box::new(page_rule));
+    #[cfg(not(target_os = "macos"))]
+    let _ = window.remove_menu();
+    desktop(app).lock().sign_in_window = Some(label.clone());
+    let closed_app = app.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::Destroyed = event {
+            let app = closed_app.clone();
+            let desktop = desktop(&app);
+            let mut inner = desktop.lock();
+            if inner.sign_in_window.as_deref() != Some(label.as_str()) {
+                return;
+            }
+            inner.sign_in_window = None;
+            // Closed by hand before finishing: the sign-in is cancelled.
+            let mine = inner.pending.as_ref().is_some_and(|pending| pending.state == pkce.state);
+            if mine && inner.state.sign_in_where == Some("window") {
+                inner.pending = None;
+                drop(inner);
+                sign_in_ended(&app, None);
+            }
+        }
+    });
+}
+
+/// Where the sign-in page may go (links::sign_in_target): mobius.you and
+/// Apple stay, the answer is caught, Google continues in the browser, other
+/// pages open there.
+fn sign_in_page_rule(app: &AppHandle, pkce: &Pkce, label: &str) -> impl Fn(&Url) -> bool + Clone + Send + 'static {
+    let (app, pkce, label) = (app.clone(), pkce.clone(), label.to_string());
+    let account_origin = desktop(&app).account_origin.clone();
+    move |target: &Url| {
+        let where_to = links::sign_in_target(target, &account_origin, AUTH_CALLBACK_SCHEME);
+        if where_to == Target::Stay {
+            return true;
+        }
+        let (app, pkce, label, target) = (app.clone(), pkce.clone(), label.clone(), target.to_string());
+        // Acted on after this check returns, never inside it.
+        tauri::async_runtime::spawn(async move {
+            let current =
+                desktop(&app).lock().sign_in_window.as_deref() == Some(label.as_str()) && is_pending(&app, &pkce);
+            if !current {
+                return;
+            }
+            match where_to {
+                Target::Callback => {
+                    close_sign_in(&app);
+                    receive_link(&app, target);
+                }
+                Target::Browser => continue_in_browser(&app, &pkce),
+                Target::External => open_external(&app, &target),
+                _ => {}
+            }
+        });
+        false
+    }
+}
+
+/// Google: the same sign-in (same check values) goes on in the browser,
+/// straight to Google, since that's what the person just chose.
+fn continue_in_browser(app: &AppHandle, pkce: &Pkce) {
+    let url = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.state.sign_in_where = Some("browser");
+        account::authorize_url(pkce, false, Some("google"), &desktop.account.base_url)
+    };
+    close_sign_in(app);
+    publish(app);
+    if app.opener().open_url(&url, None::<&str>).is_err() && is_pending(app, pkce) {
+        desktop(app).lock().pending = None;
+        sign_in_ended(app, Some("browser"));
+    }
+}
+
+/// Ends whichever sign-in UI is open: the app's window or the Mac's sheet.
+pub fn close_sign_in(app: &AppHandle) {
+    native::sign_in_sheet::cancel(app);
+    let label = desktop(app).lock().sign_in_window.take();
+    if let Some(window) = label.and_then(|label| app.get_webview_window(&label)) {
+        let _ = window.close();
+    }
+}
+
+pub fn cancel_sign_in(app: &AppHandle) {
+    desktop(app).lock().pending = None;
+    close_sign_in(app);
+    sign_in_ended(app, None);
+}
+
+fn sign_in_ended(app: &AppHandle, error: Option<&'static str>) {
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.state.busy = false;
+        inner.state.sign_in_where = None;
+        inner.state.error = error;
+        inner.state.error_message = None;
+    }
+    publish(app);
+}
+
+/// A sign-in answer: from the app's own window, the Mac's sheet, or the
+/// computer handing the app its link (after Google in the browser).
+pub fn receive_link(app: &AppHandle, link: String) {
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        if !inner.ready {
+            inner.pending_links.push(link);
+            return;
+        }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { finish_sign_in(&app, link).await });
+}
+
+async fn finish_sign_in(app: &AppHandle, link: String) {
+    let Some(pkce) = desktop(app).lock().pending.clone() else { return show_window(app) };
+    close_sign_in(app);
+    show_window(app);
+    let code = match account::parse_callback(&link, &pkce.state) {
+        Ok(code) => code,
+        // Not the answer to this sign-in.
+        Err(AccountError::Invalid) => return,
+        Err(error) => {
+            desktop(app).lock().pending = None;
+            return sign_in_ended(app, Some(if error == AccountError::Denied { "denied" } else { "signin" }));
+        }
+    };
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.pending = None;
+        inner.state.sign_in_where = None;
+    }
+    let account = desktop(app).account.clone();
+    let result = account.exchange(&code, &pkce.verifier, &device_name()).await;
+    let saved = result.and_then(|session| {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner
+            .store
+            .save_token(&session.token)
+            .map_err(|message| AccountError::Server { code: "keychain".into(), message: Some(message) })?;
+        inner.store.set("account", Some(&session.account));
+        inner.state.account = Some(session.account);
+        inner.state.screen = "workspaces";
+        inner.state.workspaces = Vec::new();
+        inner.state.busy = false;
+        Ok(())
+    });
+    match saved {
+        Ok(()) => {
+            publish(app);
+            menu::rebuild(app);
+            refresh_workspaces(app).await;
+        }
+        Err(error) => {
+            {
+                let desktop = desktop(app);
+                let mut inner = desktop.lock();
+                inner.state.busy = false;
+                inner.state.error = Some(if error == AccountError::Network { "network" } else { "signin" });
+                inner.state.error_message = match error {
+                    AccountError::Server { message, .. } => message,
+                    _ => None,
+                };
+            }
+            publish(app);
+        }
+    }
+}
+
+/// Signs this app out: the token is revoked, and the workspaces' web data cleared.
+pub async fn sign_out(app: &AppHandle) {
+    let token = desktop(app).lock().store.token();
+    if let Some(token) = token {
+        let account = desktop(app).account.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = account.revoke(&token).await;
+        });
+    }
+    signed_out(app, None);
+    // Every view of the app shares one store of web data (the sign-in window's is in memory).
+    if let Some(launcher) = app.get_webview(LAUNCHER) {
+        let _ = launcher.clear_all_browsing_data();
+    }
+}
+
+pub fn signed_out(app: &AppHandle, reason: Option<&'static str>) {
+    close_workspace(app);
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.store.clear_account();
+        inner.pending = None;
+    }
+    close_sign_in(app);
+    {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.state = LauncherState { screen: "start", error: reason, ..Default::default() };
+    }
+    publish(app);
+    menu::rebuild(app);
+}
+
+// ---- view menu actions ----
+
+pub fn zoom(app: &AppHandle, change: Option<f64>) {
+    let Some(view) = current_workspace_view(app) else { return };
+    let scale = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        inner.zoom = change.map_or(1.0, |factor| (inner.zoom * factor).clamp(0.3, 3.0));
+        inner.zoom
+    };
+    let _ = view.set_zoom(scale);
+}
+
+// ---- talking to the start screen ----
+
+pub fn publish(app: &AppHandle) {
+    let state = desktop(app).lock().state.clone();
+    let _ = app.emit_to(LAUNCHER, "state", state);
+}
