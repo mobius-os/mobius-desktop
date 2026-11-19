@@ -23,8 +23,8 @@
   "bundle": {
     "active": true,
     "targets": ["deb", "appimage", "nsis", "app", "dmg"],
-    "publisher": "Kodecta",
-    "copyright": "Copyright © 2026 Kodecta",
+    "publisher": "Möbius",
+    "copyright": "Copyright © 2026 Möbius",
     "category": "Productivity",
     "shortDescription": "Your Möbius workspaces on the desktop",
     "longDescription": "Möbius for Mac, Windows and Linux: every workspace of your mobius.you account in one app.",
