@@ -26,8 +26,11 @@ fn launcher_state(webview: Webview, app: AppHandle) -> Option<app::LauncherState
     from_launcher(&webview).then(|| desktop(&app).lock().state.clone())
 }
 
+/// Async so it runs off the main thread: it may open the sign-in window, and on
+/// Windows a window built inside a synchronous command never finishes loading
+/// and freezes the app (WebView2 waits for the main thread this would block).
 #[tauri::command]
-fn launcher_sign_in(webview: Webview, app: AppHandle, force_login: bool) {
+async fn launcher_sign_in(webview: Webview, app: AppHandle, force_login: bool) {
     if from_launcher(&webview) {
         app::begin_sign_in(&app, force_login);
     }
