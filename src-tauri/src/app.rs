@@ -86,6 +86,35 @@ pub struct Inner {
     zoom: f64,
 }
 
+impl Inner {
+    /// Whether `pkce` is still the sign-in in progress.
+    fn is_attempt(&self, pkce: &Pkce) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.state == pkce.state)
+    }
+
+    /// Records a just-built sign-in window as the open one, unless its
+    /// sign-in was cancelled or replaced while the window was being built
+    /// (sign-in starts off the main thread, so Cancel can run meanwhile).
+    /// False: the window is stale and must be closed, not tracked.
+    fn adopt_sign_in_window(&mut self, pkce: &Pkce, label: &str) -> bool {
+        let current = self.is_attempt(pkce);
+        if current {
+            self.sign_in_window = Some(label.to_string());
+        }
+        current
+    }
+
+    /// Ends this sign-in if it is still the one in progress; false when a
+    /// cancel or a newer sign-in already replaced it.
+    fn end_attempt(&mut self, pkce: &Pkce) -> bool {
+        let current = self.is_attempt(pkce);
+        if current {
+            self.pending = None;
+        }
+        current
+    }
+}
+
 pub struct Desktop {
     inner: Mutex<Inner>,
     pub account: AccountService,
@@ -589,7 +618,7 @@ pub fn begin_sign_in(app: &AppHandle, force_login: bool) {
 
 /// Whether this sign-in is still the one in progress.
 fn is_pending(app: &AppHandle, pkce: &Pkce) -> bool {
-    desktop(app).lock().pending.as_ref().is_some_and(|pending| pending.state == pkce.state)
+    desktop(app).lock().is_attempt(pkce)
 }
 
 /// On a Mac, the system sign-in sheet: Google works in it too. The tests can
@@ -660,14 +689,19 @@ fn open_sign_in_window(app: &AppHandle, pkce: Pkce, url: String) {
     let window = match builder.build() {
         Ok(window) => window,
         Err(_) => {
-            desktop(app).lock().pending = None;
-            return sign_in_ended(app, Some("signin"));
+            if desktop(app).lock().end_attempt(&pkce) {
+                sign_in_ended(app, Some("signin"));
+            }
+            return;
         }
     };
     platform::guard_main_frame(window.as_ref(), Box::new(page_rule));
     #[cfg(not(target_os = "macos"))]
     let _ = window.remove_menu();
-    desktop(app).lock().sign_in_window = Some(label.clone());
+    if !desktop(app).lock().adopt_sign_in_window(&pkce, &label) {
+        let _ = window.close();
+        return;
+    }
     let closed_app = app.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Destroyed = event {
@@ -890,4 +924,85 @@ pub fn zoom(app: &AppHandle, change: Option<f64>) {
 pub fn publish(app: &AppHandle) {
     let state = desktop(app).lock().state.clone();
     let _ = app.emit_to(LAUNCHER, "state", state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoVault;
+
+    impl crate::store::Vault for NoVault {
+        fn load(&self) -> Option<String> {
+            None
+        }
+        fn save(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self) {}
+    }
+
+    fn inner() -> Inner {
+        let dir = std::env::temp_dir().join("mobius-desktop-test-sign-in-attempts");
+        Inner {
+            store: Store::new(dir, Box::new(NoVault)),
+            state: LauncherState::default(),
+            current: None,
+            pending: None,
+            sign_in_window: None,
+            pending_links: Vec::new(),
+            ready: true,
+            zoom: 1.0,
+        }
+    }
+
+    /// begin_sign_in, up to the window being built.
+    fn begin(inner: &mut Inner) -> Pkce {
+        let pkce = account::new_pkce();
+        inner.pending = Some(pkce.clone());
+        pkce
+    }
+
+    #[test]
+    fn a_window_built_for_the_current_sign_in_is_tracked() {
+        let mut inner = inner();
+        let pkce = begin(&mut inner);
+        assert!(inner.adopt_sign_in_window(&pkce, "sign-in-1"));
+        assert_eq!(inner.sign_in_window.as_deref(), Some("sign-in-1"));
+    }
+
+    #[test]
+    fn a_window_finished_after_cancel_is_not_tracked() {
+        let mut inner = inner();
+        let pkce = begin(&mut inner);
+        // Cancel while the window is still being built: nothing to close yet.
+        inner.pending = None;
+        assert!(!inner.adopt_sign_in_window(&pkce, "sign-in-1"));
+        assert_eq!(inner.sign_in_window, None);
+    }
+
+    #[test]
+    fn a_late_window_does_not_replace_a_retry() {
+        let mut inner = inner();
+        let old = begin(&mut inner);
+        inner.pending = None;
+        let retry = begin(&mut inner);
+        assert!(inner.adopt_sign_in_window(&retry, "sign-in-2"));
+        // The cancelled attempt's window finishes last.
+        assert!(!inner.adopt_sign_in_window(&old, "sign-in-1"));
+        assert_eq!(inner.sign_in_window.as_deref(), Some("sign-in-2"));
+        assert!(inner.is_attempt(&retry));
+    }
+
+    #[test]
+    fn a_stale_build_failure_leaves_a_retry_running() {
+        let mut inner = inner();
+        let old = begin(&mut inner);
+        inner.pending = None;
+        let retry = begin(&mut inner);
+        assert!(!inner.end_attempt(&old));
+        assert!(inner.is_attempt(&retry));
+        assert!(inner.end_attempt(&retry));
+        assert!(inner.pending.is_none());
+    }
 }
