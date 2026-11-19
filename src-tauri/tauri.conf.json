@@ -23,7 +23,7 @@
   "bundle": {
     "active": true,
     "targets": ["deb", "appimage", "nsis", "app", "dmg"],
-    "publisher": "Kodecta",
+    "publisher": "Möbius",
     "copyright": "Copyright © 2026 Möbius",
     "category": "Productivity",
     "shortDescription": "Your Möbius workspaces on the desktop",
@@ -43,7 +43,8 @@
     },
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
       }
     },
     "macOS": {
