@@ -4,8 +4,9 @@
 ; folder under Software\<publisher>\<product>, and its reinstall page hands that
 ; folder to the old uninstaller. With the publisher now "Möbius" that entry is
 ; missing on machines that had 0.2.x, so the default "Uninstall before
-; installing" upgrade would fail with "unable to uninstall". Carry the old entry
-; over before the first page shows, and drop it once the install is done.
+; installing" upgrade would fail with "unable to uninstall", and a silent
+; upgrade would install a second copy in the default folder. Carry the old entry
+; over before anything is installed, and drop it once the install is done.
 
 ; Tauri includes this file before it defines PRODUCTNAME and MANUPRODUCTKEY, so
 ; the function below has to spell them out. NSIS_HOOK_POSTINSTALL is expanded
@@ -15,11 +16,14 @@
 !define MOBIUS_OLD_PRODUCTKEY "Software\Kodecta\${MOBIUS_PRODUCTNAME}"
 
 Var MobiusOldInstallDir
+Var MobiusDefaultInstallDir
 
-; None of Tauri's hooks run before the reinstall page, so this uses MUI's own
-; callback from .onGUIInit, which runs after .onInit has set the registry
-; context and the install folder. Silent installs show no pages and never run
-; the old uninstaller, so they do not need it.
+; None of Tauri's hooks run before the reinstall page, so the GUI calls this
+; from MUI's own callback in .onGUIInit, which runs after .onInit has set the
+; registry context and the install folder. Silent installs (/S) skip
+; .onGUIInit, so NSIS_HOOK_PREINSTALL below calls it for them before any file
+; is written. Once the new entry exists it does nothing, so it is safe to reach
+; twice.
 !define MUI_CUSTOMFUNCTION_GUIINIT MobiusCarryOverInstallFolder
 Function MobiusCarryOverInstallFolder
   ReadRegStr $MobiusOldInstallDir SHCTX "${MOBIUS_PRODUCTKEY}" ""
@@ -35,6 +39,20 @@ Function MobiusCarryOverInstallFolder
     ${EndIf}
   ${EndIf}
 FunctionEnd
+
+; Runs at the top of the Install section, right after SetOutPath $INSTDIR.
+!macro NSIS_HOOK_PREINSTALL
+  ${If} ${Silent}
+    StrCpy $MobiusDefaultInstallDir $INSTDIR
+    Call MobiusCarryOverInstallFolder
+    ${If} $INSTDIR != $MobiusDefaultInstallDir
+      ; SetOutPath already created the default folder; install into the old
+      ; one instead and remove the default again if it is still empty.
+      SetOutPath $INSTDIR
+      RMDir $MobiusDefaultInstallDir
+    ${EndIf}
+  ${EndIf}
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   !if "${MOBIUS_PRODUCTKEY}" != "${MANUPRODUCTKEY}"
