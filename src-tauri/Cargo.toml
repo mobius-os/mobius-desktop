@@ -1,6 +1,6 @@
 [package]
 name = "mobius-desktop"
-version = "0.2.2"
+version = "0.2.3"
 description = "Möbius for Mac, Windows and Linux: every workspace of your mobius.you account in one app."
 authors = ["Möbius"]
 license = "MIT"
