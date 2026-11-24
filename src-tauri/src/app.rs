@@ -19,8 +19,8 @@ use tauri::{
     ipc::CapabilityBuilder,
     webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse},
     window::Color,
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder, WebviewUrl,
-    WebviewWindowBuilder, Window, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Rect, Url, Webview, WebviewBuilder,
+    WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 
@@ -247,7 +247,6 @@ fn create_window(app: &AppHandle) {
         window.inner_size().ok().and_then(|size| window.scale_factor().ok().map(|scale| size.to_logical::<f64>(scale)));
     let launcher = WebviewBuilder::new(LAUNCHER, WebviewUrl::App("index.html".into()))
         .background_color(BLACK)
-        .auto_resize()
         // The start screen never goes anywhere by itself.
         .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
         .on_new_window(|_, _| NewWindowResponse::Deny);
@@ -255,9 +254,15 @@ fn create_window(app: &AppHandle) {
     if let Err(error) = window.add_child(launcher, LogicalPosition::new(0.0, 0.0), size) {
         eprintln!("Möbius couldn't show its start screen: {error}");
     }
+    fill_window(&window);
     let handle = app.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    window.on_window_event(move |event| match event {
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            if let Some(window) = main_window(&handle) {
+                fill_window(&window);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
             save_bounds(&handle);
             // On a Mac the app stays running with its window hidden, ready for the Dock.
             if cfg!(target_os = "macos") {
@@ -269,8 +274,22 @@ fn create_window(app: &AppHandle) {
                 handle.exit(0);
             }
         }
+        _ => {}
     });
     let _ = window.show();
+}
+
+/// Every view in the window covers all of it, and the app keeps it that way
+/// itself. Tauri's auto_resize would instead keep each view's share of the
+/// window as measured when the view was added. The window can still be growing
+/// at that moment (restoring maximized at launch, entering full screen), so
+/// the share came out below 1 and the workspace stayed in a corner of the window.
+fn fill_window(window: &Window) {
+    let Ok(size) = window.inner_size() else { return };
+    let bounds = Rect { position: PhysicalPosition::new(0, 0).into(), size: size.into() };
+    for view in window.webviews() {
+        let _ = view.set_bounds(bounds);
+    }
 }
 
 fn save_bounds(app: &AppHandle) {
@@ -382,6 +401,8 @@ pub async fn open_workspace(app: &AppHandle, url: String) {
             return close_workspace(app);
         }
     };
+    // The window may have changed size since it was measured above.
+    fill_window(&window);
     platform::guard_main_frame(&view, Box::new(page_rule));
     platform::guard_permissions(&view, workspace_permission_rule(&origin));
     // The workspace takes the whole window: on Linux a window's views share
@@ -453,7 +474,6 @@ fn workspace_view(
     let builder = WebviewBuilder::new(label, WebviewUrl::External(initial))
         .initialization_script(bridge_script(origin, native::dictation::available()))
         .background_color(BLACK)
-        .auto_resize()
         .devtools(true)
         // The page's own rule is applied here on Windows, and when its
         // response arrives elsewhere (platform::guard_main_frame).
