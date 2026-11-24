@@ -41,7 +41,7 @@ Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
   (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
   interface, compiled by `build.rs` on a Mac.
 
-## Limits (0.2.2)
+## Limits (0.2.3)
 
 - Signs in as the `mobius-desktop` client with its own return link
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
