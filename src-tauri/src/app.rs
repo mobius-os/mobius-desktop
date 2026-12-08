@@ -80,6 +80,10 @@ pub struct Inner {
     pub state: LauncherState,
     pub current: Option<Current>,
     pending: Option<Pkce>,
+    /// Moves on whenever a sign-in starts or stops, or the account signs out.
+    /// A sign-in or workspace list that was awaiting the network when it moved
+    /// belongs to an older session and is dropped, not saved.
+    epoch: u64,
     sign_in_window: Option<String>,
     pending_links: Vec<String>,
     ready: bool,
@@ -90,6 +94,24 @@ impl Inner {
     /// Whether `pkce` is still the sign-in in progress.
     fn is_attempt(&self, pkce: &Pkce) -> bool {
         self.pending.as_ref().is_some_and(|pending| pending.state == pkce.state)
+    }
+
+    /// Makes `pkce` the sign-in in progress, replacing any other.
+    fn start_attempt(&mut self, pkce: Pkce) {
+        self.pending = Some(pkce);
+        self.epoch += 1;
+    }
+
+    /// Stops any sign-in in progress, and anything still awaited for the old session.
+    fn stop_attempts(&mut self) {
+        self.pending = None;
+        self.epoch += 1;
+    }
+
+    /// Takes the answer to `pkce`, once: the epoch its result may be saved
+    /// in, or None when it was cancelled, replaced or already answered.
+    fn claim_answer(&mut self, pkce: &Pkce) -> Option<u64> {
+        self.end_attempt(pkce).then_some(self.epoch)
     }
 
     /// Records a just-built sign-in window as the open one, unless its
@@ -139,6 +161,7 @@ impl Desktop {
                 state: LauncherState { screen: "start", ..Default::default() },
                 current: None,
                 pending: None,
+                epoch: 0,
                 sign_in_window: None,
                 pending_links: Vec::new(),
                 ready: false,
@@ -578,7 +601,7 @@ pub fn spawn_refresh(app: &AppHandle) {
 }
 
 pub async fn refresh_workspaces(app: &AppHandle) {
-    let token = {
+    let (token, epoch) = {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
         let Some(token) = inner.store.token() else {
@@ -588,13 +611,18 @@ pub async fn refresh_workspaces(app: &AppHandle) {
         inner.state.busy = inner.state.workspaces.is_empty();
         inner.state.error = None;
         inner.state.error_message = None;
-        token
+        (token, inner.epoch)
     };
     publish(app);
     let result = desktop(app).account.workspaces(&token).await;
     {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
+        // Signed out (and perhaps in again) meanwhile: this list, or this
+        // refusal, is about a session that is gone.
+        if inner.epoch != epoch {
+            return;
+        }
         inner.state.busy = false;
         match result {
             Ok(list) => {
@@ -621,7 +649,7 @@ pub fn begin_sign_in(app: &AppHandle, force_login: bool) {
     let url = {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
-        inner.pending = Some(pkce.clone());
+        inner.start_attempt(pkce.clone());
         inner.state.busy = true;
         inner.state.sign_in_where = Some("window");
         inner.state.error = None;
@@ -763,10 +791,8 @@ fn sign_in_page_rule(app: &AppHandle, pkce: &Pkce, label: &str) -> impl Fn(&Url)
                 return;
             }
             match where_to {
-                Target::Callback => {
-                    close_sign_in(&app);
-                    receive_link(&app, target);
-                }
+                // The window closes once the answer proves to be this sign-in's.
+                Target::Callback => receive_link(&app, target),
                 Target::Browser => continue_in_browser(&app, &pkce),
                 Target::External => open_external(&app, &target),
                 _ => {}
@@ -803,7 +829,7 @@ pub fn close_sign_in(app: &AppHandle) {
 }
 
 pub fn cancel_sign_in(app: &AppHandle) {
-    desktop(app).lock().pending = None;
+    desktop(app).lock().stop_attempts();
     close_sign_in(app);
     sign_in_ended(app, None);
 }
@@ -837,39 +863,53 @@ pub fn receive_link(app: &AppHandle, link: String) {
 
 async fn finish_sign_in(app: &AppHandle, link: String) {
     let Some(pkce) = desktop(app).lock().pending.clone() else { return show_window(app) };
+    let code = match account::parse_callback(&link, &pkce.state) {
+        Ok(code) => Ok(code),
+        // Not the answer to this sign-in: its window stays open.
+        Err(AccountError::Invalid) => return,
+        Err(error) => Err(if error == AccountError::Denied { "denied" } else { "signin" }),
+    };
+    let epoch = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        let Some(epoch) = inner.claim_answer(&pkce) else { return };
+        inner.state.sign_in_where = None;
+        epoch
+    };
     close_sign_in(app);
     show_window(app);
-    let code = match account::parse_callback(&link, &pkce.state) {
+    let code = match code {
         Ok(code) => code,
-        // Not the answer to this sign-in.
-        Err(AccountError::Invalid) => return,
-        Err(error) => {
-            desktop(app).lock().pending = None;
-            return sign_in_ended(app, Some(if error == AccountError::Denied { "denied" } else { "signin" }));
-        }
+        Err(error) => return sign_in_ended(app, Some(error)),
     };
-    {
-        let desktop = desktop(app);
-        let mut inner = desktop.lock();
-        inner.pending = None;
-        inner.state.sign_in_where = None;
-    }
     let account = desktop(app).account.clone();
     let result = account.exchange(&code, &pkce.verifier, &device_name()).await;
-    let saved = result.and_then(|session| {
+    let saved = {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
-        inner
-            .store
-            .save_token(&session.token)
-            .map_err(|message| AccountError::Server { code: "keychain".into(), message: Some(message) })?;
-        inner.store.set("account", Some(&session.account));
-        inner.state.account = Some(session.account);
-        inner.state.screen = "workspaces";
-        inner.state.workspaces = Vec::new();
-        inner.state.busy = false;
-        Ok(())
-    });
+        // Cancelled, signed out or signed in again meanwhile: this answer is
+        // no longer wanted, and the session it made is ended, not kept.
+        if inner.epoch != epoch {
+            if let Ok(session) = result {
+                tauri::async_runtime::spawn(async move {
+                    let _ = account.revoke(&session.token).await;
+                });
+            }
+            return;
+        }
+        result.and_then(|session| {
+            inner
+                .store
+                .save_token(&session.token)
+                .map_err(|message| AccountError::Server { code: "keychain".into(), message: Some(message) })?;
+            inner.store.set("account", Some(&session.account));
+            inner.state.account = Some(session.account);
+            inner.state.screen = "workspaces";
+            inner.state.workspaces = Vec::new();
+            inner.state.busy = false;
+            Ok(())
+        })
+    };
     match saved {
         Ok(()) => {
             publish(app);
@@ -914,7 +954,7 @@ pub fn signed_out(app: &AppHandle, reason: Option<&'static str>) {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
         inner.store.clear_account();
-        inner.pending = None;
+        inner.stop_attempts();
     }
     close_sign_in(app);
     {
@@ -969,6 +1009,7 @@ mod tests {
             state: LauncherState::default(),
             current: None,
             pending: None,
+            epoch: 0,
             sign_in_window: None,
             pending_links: Vec::new(),
             ready: true,
@@ -979,7 +1020,7 @@ mod tests {
     /// begin_sign_in, up to the window being built.
     fn begin(inner: &mut Inner) -> Pkce {
         let pkce = account::new_pkce();
-        inner.pending = Some(pkce.clone());
+        inner.start_attempt(pkce.clone());
         pkce
     }
 
@@ -1024,5 +1065,45 @@ mod tests {
         assert!(inner.is_attempt(&retry));
         assert!(inner.end_attempt(&retry));
         assert!(inner.pending.is_none());
+    }
+
+    #[test]
+    fn an_answer_is_claimed_once() {
+        let mut inner = inner();
+        let pkce = begin(&mut inner);
+        assert!(inner.claim_answer(&pkce).is_some());
+        // The same answer delivered twice exchanges its code only once.
+        assert_eq!(inner.claim_answer(&pkce), None);
+    }
+
+    #[test]
+    fn a_sign_in_answered_before_sign_out_is_not_saved_after_it() {
+        let mut inner = inner();
+        let pkce = begin(&mut inner);
+        let epoch = inner.claim_answer(&pkce).unwrap();
+        inner.stop_attempts();
+        assert_ne!(inner.epoch, epoch);
+    }
+
+    #[test]
+    fn a_sign_in_answered_before_a_retry_is_not_saved_after_it() {
+        let mut inner = inner();
+        let old = begin(&mut inner);
+        let epoch = inner.claim_answer(&old).unwrap();
+        let retry = begin(&mut inner);
+        assert_ne!(inner.epoch, epoch);
+        assert_eq!(inner.claim_answer(&retry), Some(inner.epoch));
+    }
+
+    #[test]
+    fn a_workspace_list_from_before_sign_out_belongs_to_no_later_session() {
+        let mut inner = inner();
+        // refresh_workspaces notes the epoch before asking for the list.
+        let epoch = inner.epoch;
+        inner.stop_attempts();
+        let pkce = begin(&mut inner);
+        let new_session = inner.claim_answer(&pkce).unwrap();
+        assert_ne!(new_session, epoch);
+        assert_eq!(inner.epoch, new_session);
     }
 }
