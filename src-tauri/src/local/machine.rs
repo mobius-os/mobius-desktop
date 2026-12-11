@@ -82,6 +82,15 @@ mod tests {
     }
 
     #[test]
+    fn the_machine_cant_reach_this_computers_loopback() {
+        let text = definition(Size::default_for(8), 41234);
+        assert!(text.contains("\nnetworkOpts:\n"));
+        assert!(text.contains("\n  hostLoopback: false\n"));
+        // Older Lima doesn't know the setting.
+        assert!(text.contains("\nminimumLimaVersion: 2.3.0\n"));
+    }
+
+    #[test]
     fn the_secret_key_is_made_inside_the_machine_once() {
         let text = definition(Size::default_for(8), 41234);
         assert!(text.contains("if [ ! -s /etc/mobius/desktop.env ]"));
