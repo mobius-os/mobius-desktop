@@ -79,6 +79,22 @@ pub struct Hosting {
     setup_codes: Mutex<HashMap<String, String>>,
     /// Why the last New workspace couldn't begin, until the next one.
     create_failed: Mutex<Option<String>>,
+    /// How many times Stop or Delete began for each workspace: an open
+    /// promised before then (an OpenTicket) is cancelled. Only ever held for
+    /// a moment, on any thread.
+    stops: Mutex<HashMap<String, u64>>,
+    /// Held while an open puts a local workspace's view in place, and by Stop
+    /// and Delete to cancel opens. Never taken on the main thread, which
+    /// installs the view while it is held.
+    installing: Mutex<()>,
+}
+
+/// An open promised by Start, Create or a click, good until Stop or Delete
+/// begins for the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTicket {
+    id: String,
+    stops: u64,
 }
 
 impl Hosting {
@@ -93,6 +109,8 @@ impl Hosting {
             machines: Mutex::default(),
             setup_codes: Mutex::default(),
             create_failed: Mutex::default(),
+            stops: Mutex::default(),
+            installing: Mutex::default(),
         }
     }
 
@@ -114,6 +132,33 @@ impl Hosting {
 
     fn create_failed(&self) -> std::sync::MutexGuard<'_, Option<String>> {
         self.create_failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn stops(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.stops.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ticket(&self, id: &str) -> OpenTicket {
+        OpenTicket { id: id.to_string(), stops: self.stops().get(id).copied().unwrap_or(0) }
+    }
+
+    fn installing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.installing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cancels every open promised so far. Waits while one is putting its
+    /// view in place, so the caller's close afterwards finds it.
+    fn cancel_opens(&self, id: &str) {
+        let _installing = self.installing();
+        *self.stops().entry(id.to_string()).or_default() += 1;
+    }
+
+    /// Keeps Stop and Delete from cancelling while the workspace's view is put
+    /// in place; None when they already did after the ticket was given.
+    pub fn hold(&self, ticket: &OpenTicket) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let installing = self.installing();
+        let stops = self.stops().get(&ticket.id).copied().unwrap_or(0);
+        (stops == ticket.stops).then_some(installing)
     }
 
     /// Whether `id` may open by itself once Möbius answers: not while the
@@ -415,6 +460,7 @@ async fn create(app: &AppHandle, name: String) {
     changed(app);
     let Ok(item) = reserved else { return };
     let (id, port) = (item.id.clone(), item.port);
+    let ticket = hosting(app).ticket(&id);
 
     let definition = machine::definition(size, port);
     let machine_name = item.machine.clone();
@@ -434,7 +480,7 @@ async fn create(app: &AppHandle, name: String) {
     hosting(app).end(&id, result);
     refresh(app).await;
     if ready && hosting(app).opens_when_ready(&id) {
-        app::spawn_open_workspace(app, item.url());
+        app::spawn_open_local_workspace(app, item.url(), ticket);
     }
 }
 
@@ -464,6 +510,7 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
     }
+    let ticket = hosting(app).ticket(id);
     changed(app);
     let mut result = Ok(());
     if !running {
@@ -478,7 +525,7 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     refresh(app).await;
     // Also the last workspace, reopened at launch.
     if ready && open && hosting(app).opens_when_ready(id) {
-        app::spawn_open_workspace(app, item.url());
+        app::spawn_open_local_workspace(app, item.url(), ticket);
     }
 }
 
@@ -487,7 +534,7 @@ pub fn open(app: &AppHandle, id: &str) {
     let Some(item) = find(app, id) else { return };
     let running = hosting(app).machines().get(&item.machine) == Some(&Machine::Running);
     if running {
-        app::spawn_open_workspace(app, item.url());
+        app::spawn_open_local_workspace(app, item.url(), hosting(app).ticket(id));
     } else {
         spawn_start(app, id.to_string(), true);
     }
@@ -503,6 +550,8 @@ async fn stop(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "stopping", "Stopping…") {
         return;
     }
+    // An open Start promised earlier must not show the stopped workspace.
+    hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
     let machine_name = item.machine.clone();
@@ -548,6 +597,7 @@ async fn delete(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "deleting", "Deleting…") {
         return;
     }
+    hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
     // Asked now, not taken from the last look (empty before the first one):
@@ -620,6 +670,37 @@ mod tests {
         hosting.end("a", Err("broke".into()));
         // A failed attempt doesn't block a retry.
         assert!(hosting.begin("a", "starting", "Starting…"));
+    }
+
+    #[test]
+    fn stop_cancels_an_open_promised_before_it() {
+        let hosting = Hosting::with(None);
+        let before = hosting.ticket("a");
+        let other = hosting.ticket("b");
+        hosting.cancel_opens("a");
+        assert!(hosting.hold(&before).is_none());
+        // Other workspaces, and opens promised afterwards, aren't affected.
+        assert!(hosting.hold(&other).is_some());
+        let after = hosting.ticket("a");
+        assert!(hosting.hold(&after).is_some());
+    }
+
+    #[test]
+    fn stop_waits_while_an_open_puts_its_view_in_place() {
+        let hosting = std::sync::Arc::new(Hosting::with(None));
+        let ticket = hosting.ticket("a");
+        let held = hosting.hold(&ticket).unwrap();
+        let stopping = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || hosting.cancel_opens("a"))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        // A click's ticket is still given meanwhile (on the main thread).
+        assert_eq!(hosting.ticket("a").stops, 0);
+        drop(held);
+        stopping.join().unwrap();
+        assert!(hosting.hold(&ticket).is_none());
     }
 
     #[test]
