@@ -550,11 +550,19 @@ async fn delete(app: &AppHandle, id: &str) {
     }
     close_if_open(app, &item);
     changed(app);
-    // What Lima says now: a machine missed by an older look would be left behind.
-    refresh(app).await;
+    // Asked now, not taken from the last look (empty before the first one):
+    // the row is forgotten only once the machine is deleted or surely gone.
+    // When that can't be told, nothing is deleted or forgotten and Delete can
+    // be tried again.
     let machine_name = item.machine.clone();
-    let exists = hosting(app).machines().contains_key(&item.machine);
-    let result = if exists { blocking(app, move |lima| lima.delete(&machine_name)).await } else { Ok(()) };
+    let result = match blocking_value(app, move |lima| lima.has(&machine_name)).await {
+        Ok(true) => {
+            let machine_name = item.machine.clone();
+            blocking(app, move |lima| lima.delete(&machine_name)).await
+        }
+        Ok(false) => Ok(()),
+        Err(reason) => Err(format!("Nothing was deleted: it isn't clear whether its Linux machine exists. {reason}")),
+    };
     let result = result.and_then(|()| {
         update_registry(app, |list| {
             list.retain(|other| other.id != id);
