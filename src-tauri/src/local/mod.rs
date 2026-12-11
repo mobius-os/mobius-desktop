@@ -77,6 +77,8 @@ pub struct Hosting {
     machines: Mutex<HashMap<String, Machine>>,
     /// Setup codes of the workspaces that have no owner yet, by workspace id.
     setup_codes: Mutex<HashMap<String, String>>,
+    /// Why the last New workspace couldn't begin, until the next one.
+    create_failed: Mutex<Option<String>>,
 }
 
 impl Hosting {
@@ -85,7 +87,13 @@ impl Hosting {
     }
 
     fn with(lima: Option<Lima>) -> Self {
-        Self { lima, phases: Mutex::default(), machines: Mutex::default(), setup_codes: Mutex::default() }
+        Self {
+            lima,
+            phases: Mutex::default(),
+            machines: Mutex::default(),
+            setup_codes: Mutex::default(),
+            create_failed: Mutex::default(),
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -102,6 +110,10 @@ impl Hosting {
 
     fn setup_codes(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.setup_codes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn create_failed(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.create_failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Whether `id` may open by itself once Möbius answers: not while the
@@ -170,12 +182,28 @@ fn registry(app: &AppHandle) -> Vec<LocalWorkspace> {
     desktop(app).lock().store.get(REGISTRY).unwrap_or_default()
 }
 
-fn save_registry(app: &AppHandle, list: &[LocalWorkspace]) {
-    desktop(app).lock().store.set(REGISTRY, Some(list));
+/// Changes the list in one step: read, changed and saved under one lock, so
+/// two changes never overwrite each other. It changes only once it is saved
+/// on disk; otherwise the reason is returned and nothing changed.
+fn update_registry<T>(
+    app: &AppHandle,
+    change: impl FnOnce(&mut Vec<LocalWorkspace>) -> Result<T, String>,
+) -> Result<T, String> {
+    let desktop = desktop(app);
+    let mut inner = desktop.lock();
+    let mut list: Vec<LocalWorkspace> = inner.store.get(REGISTRY).unwrap_or_default();
+    let value = change(&mut list)?;
+    inner.store.try_set(REGISTRY, Some(&list))?;
+    Ok(value)
 }
 
 fn find(app: &AppHandle, id: &str) -> Option<LocalWorkspace> {
     registry(app).into_iter().find(|item| item.id == id)
+}
+
+/// Why the last New workspace couldn't begin, for the start screen.
+pub fn create_failed(app: &AppHandle) -> Option<String> {
+    hosting(app).create_failed().clone()
 }
 
 /// The start screen's rows, from what the app remembers and what Lima said last.
@@ -369,17 +397,24 @@ async fn create(app: &AppHandle, name: String) {
         return;
     }
     let name = clean_name(&name);
-    let mut list = registry(app);
-    let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
-    let Some(port) = machine::free_port(&taken) else { return };
-    let id = new_id();
     let size = Size::default_for(std::thread::available_parallelism().map_or(4, usize::from));
-    let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
-    // Remembered first, so a workspace that fails halfway can still be seen and deleted.
-    list.push(item.clone());
-    save_registry(app, &list);
-    hosting(app).begin(&id, "creating", "Preparing a private Linux machine…");
+    // Saved first, so a workspace that fails halfway can still be seen and
+    // deleted. Lima isn't asked for a machine the app couldn't remember.
+    let reserved = update_registry(app, |list| {
+        let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
+        let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
+        let id = new_id();
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
+        list.push(item.clone());
+        Ok(item)
+    });
+    *hosting(app).create_failed() = reserved.as_ref().err().map(|reason| format!("The workspace wasn't created. {reason}"));
+    if let Ok(item) = &reserved {
+        hosting(app).begin(&item.id, "creating", "Preparing a private Linux machine…");
+    }
     changed(app);
+    let Ok(item) = reserved else { return };
+    let (id, port) = (item.id.clone(), item.port);
 
     let definition = machine::definition(size, port);
     let machine_name = item.machine.clone();
@@ -520,9 +555,13 @@ async fn delete(app: &AppHandle, id: &str) {
     let machine_name = item.machine.clone();
     let exists = hosting(app).machines().contains_key(&item.machine);
     let result = if exists { blocking(app, move |lima| lima.delete(&machine_name)).await } else { Ok(()) };
+    let result = result.and_then(|()| {
+        update_registry(app, |list| {
+            list.retain(|other| other.id != id);
+            Ok(())
+        })
+    });
     if result.is_ok() {
-        let list: Vec<LocalWorkspace> = registry(app).into_iter().filter(|other| other.id != id).collect();
-        save_registry(app, &list);
         hosting(app).setup_codes().remove(id);
     }
     hosting(app).end(id, result);

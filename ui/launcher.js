@@ -55,6 +55,8 @@ function render(state) {
 
   $('local').hidden = !state.localAvailable && local.length === 0
   $('new-local').hidden = !state.localAvailable
+  $('local-error').hidden = !state.localError
+  $('local-error').textContent = state.localError || ''
   $('local-list').replaceChildren(...local.map(localRow))
 }
 

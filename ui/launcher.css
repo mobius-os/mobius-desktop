@@ -149,6 +149,7 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
   cursor: text;
 }
 .setup-code .hint { margin-top: 6px; }
+.local-error { text-align: left; max-width: none; margin: 0 0 10px; }
 
 .loading, .empty { color: var(--dim); text-align: center; padding: 48px 0; }
 .empty p { color: #fff; font-size: 18px; margin: 0 0 20px; }
