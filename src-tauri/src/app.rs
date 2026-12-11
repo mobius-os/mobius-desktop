@@ -27,7 +27,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     account::{self, Account, AccountError, AccountService, Pkce, Workspace, AUTH_CALLBACK_SCHEME},
     links::{self, Target},
-    menu, native, platform,
+    local, menu, native, platform,
     store::{Keychain, Store},
 };
 
@@ -57,6 +57,12 @@ pub struct LauncherState {
     pub error_message: Option<String>,
     pub account: Option<Account>,
     pub workspaces: Vec<Workspace>,
+    /// Whether this computer can host workspaces (local/mod.rs).
+    pub local_available: bool,
+    /// The workspaces this computer hosts; filled in when published.
+    pub local: Vec<local::LocalView>,
+    /// Why the last New workspace couldn't begin; filled in when published.
+    pub local_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,9 +229,14 @@ pub fn start(app: &AppHandle) {
     };
     if desktop(app).lock().state.screen == "workspaces" {
         if let Some(last) = last {
-            spawn_open_workspace(app, last);
+            match local::id_for(app, &last) {
+                // It may have been stopped meanwhile: open starts it first.
+                Some(id) => local::open(app, &id),
+                None => spawn_open_workspace(app, last),
+            }
         }
         spawn_refresh(app);
+        local::spawn_refresh(app);
     }
     publish(app);
     for link in links {
@@ -268,10 +279,18 @@ fn create_window(app: &AppHandle) {
     }
     let size =
         window.inner_size().ok().and_then(|size| window.scale_factor().ok().map(|scale| size.to_logical::<f64>(scale)));
+    // Under `tauri dev` the start screen is served by the CLI, at the dev URL.
+    let dev_origin = app
+        .config()
+        .build
+        .dev_url
+        .as_ref()
+        .filter(|_| tauri::is_dev())
+        .map(|url| url.origin().ascii_serialization());
     let launcher = WebviewBuilder::new(LAUNCHER, WebviewUrl::App("index.html".into()))
         .background_color(BLACK)
         // The start screen never goes anywhere by itself.
-        .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+        .on_navigation(move |url| links::launcher_navigation_allowed(url, dev_origin.as_deref()))
         .on_new_window(|_, _| NewWindowResponse::Deny);
     let size = size.unwrap_or(LogicalSize::new(1280.0, 820.0));
     if let Err(error) = window.add_child(launcher, LogicalPosition::new(0.0, 0.0), size) {
@@ -362,7 +381,14 @@ fn is_current(app: &AppHandle, label: &str) -> bool {
 
 pub fn spawn_open_workspace(app: &AppHandle, url: String) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { open_workspace(&app, url).await });
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, None).await });
+}
+
+/// Opens a workspace this computer hosts, unless Stop or Delete cancelled
+/// `ticket` before its view is in place.
+pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::OpenTicket) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, Some(ticket)).await });
 }
 
 /// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
@@ -372,11 +398,24 @@ fn bridge_script(origin: &str, can_dictate: bool) -> String {
         .replace("__CAN_DICTATE__", if can_dictate { "true" } else { "false" })
 }
 
-pub async fn open_workspace(app: &AppHandle, url: String) {
-    let Some(origin) = account::workspace_origin(&url) else { return };
+pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>) {
+    // A workspace this computer hosts is plain http on its loopback, and
+    // signs people in itself: mobius.you has no hand-off for it.
+    let hosted_here = local::origin_of(app, &url);
+    let Some(origin) = account::workspace_origin(&url).or(hosted_here.clone()) else { return };
     let Some(window) = main_window(app) else { return };
     let token = desktop(app).lock().store.token();
     let Some(token) = token else { return signed_out(app, None) };
+    // Stop and Delete wait while the view is put in place, then close it; an
+    // open they cancelled first doesn't happen.
+    let hosting = app.state::<local::Hosting>();
+    let held = match &ticket {
+        Some(ticket) => match hosting.hold(ticket) {
+            Some(held) => Some(held),
+            None => return,
+        },
+        None => None,
+    };
     close_workspace(app);
 
     let id = next_id();
@@ -435,7 +474,12 @@ pub async fn open_workspace(app: &AppHandle, url: String) {
     }
     let _ = view.set_focus();
     menu::rebuild(app);
+    drop(held);
 
+    if hosted_here.is_some() {
+        platform::load_with_headers(&view, url, BTreeMap::new());
+        return;
+    }
     let account = desktop(app).account.clone();
     let first = match account.web_session(&token, &url).await {
         Ok(session) => session,
@@ -498,6 +542,10 @@ fn workspace_view(
         .initialization_script(bridge_script(origin, native::dictation::available()))
         .background_color(BLACK)
         .devtools(true)
+        // Files dropped on the page reach it as the web's own drop events, as
+        // in a browser (attaching to a message); Tauri would keep them itself.
+        // A drop the page ignores doesn't navigate: `file:` is refused below.
+        .disable_drag_drop_handler()
         // The page's own rule is applied here on Windows, and when its
         // response arrives elsewhere (platform::guard_main_frame).
         .on_navigation(
@@ -982,7 +1030,12 @@ pub fn zoom(app: &AppHandle, change: Option<f64>) {
 // ---- talking to the start screen ----
 
 pub fn publish(app: &AppHandle) {
-    let state = desktop(app).lock().state.clone();
+    let mut state = desktop(app).lock().state.clone();
+    if state.screen == "workspaces" {
+        state.local_available = app.state::<local::Hosting>().available();
+        state.local = local::views(app);
+        state.local_error = local::create_failed(app);
+    }
     let _ = app.emit_to(LAUNCHER, "state", state);
 }
 

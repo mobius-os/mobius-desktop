@@ -1,0 +1,137 @@
+# The Linux machine that hosts one Möbius workspace on this computer.
+# local/machine.rs fills in the blanks (double-underscored capitals); Lima
+# keeps the result with the machine, so a change here applies to machines
+# created afterwards.
+#
+# What it promises:
+# - nothing of the computer is shared with it (no folders), and only the
+#   workspace's own port is reachable, on this computer's loopback only: the
+#   agent's root stays inside the machine;
+# - the machine can't reach what listens on this computer's loopback (other
+#   local workspaces, and services that rely on loopback to stay private);
+# - Möbius runs as the same container as on a server, started by systemd in
+#   the background, so a slow first download never times out the start;
+# - its secret key is made inside the machine, once, and never leaves it.
+# 2.3: networkOpts.hostLoopback.
+minimumLimaVersion: 2.3.0
+
+base:
+- template:_images/debian-13
+
+vmType: vz
+arch: aarch64
+cpus: __CPUS__
+memory: "__MEMORY_GIB__GiB"
+disk: "__DISK_GIB__GiB"
+mounts: []
+
+vmOpts:
+  vz:
+    rosetta:
+      # Runs the Intel (amd64) Möbius image until an arm64 one is published.
+      enabled: true
+      binfmt: true
+
+containerd:
+  system: false
+  user: false
+
+portForwards:
+- guestPort: __PORT__
+  hostPort: __PORT__
+  hostIP: "127.0.0.1"
+- guestPortRange: [1, 65535]
+  ignore: true
+
+networkOpts:
+  # Without this the machine reaches this computer's 127.0.0.1 through
+  # host.lima.internal. The workspace's own port still reaches it from this
+  # computer: Lima forwards it from the computer's side.
+  hostLoopback: false
+
+provision:
+# Runs at every boot, so every step is safe to repeat.
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+
+    # Docker Engine (the open-source engine, not Docker Desktop), once.
+    if ! command -v docker >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y ca-certificates curl openssl
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+      chmod a+r /etc/apt/keyrings/docker.asc
+      . /etc/os-release
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" \
+        > /etc/apt/sources.list.d/docker.list
+      apt-get update
+      apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    fi
+
+    # This workspace's settings, once. Not traced: the trace (in the boot
+    # log) would print the secret key.
+    install -d -m 0700 /etc/mobius
+    if [ ! -s /etc/mobius/desktop.env ]; then
+      set +x
+      umask 077
+      {
+        echo "SECRET_KEY=$(openssl rand -hex 32)"
+        echo "MOBIUS_IMAGE=__IMAGE__"
+        echo "MOBIUS_IMAGE_PLATFORM=__IMAGE_PLATFORM__"
+      } > /etc/mobius/desktop.env.new
+      mv /etc/mobius/desktop.env.new /etc/mobius/desktop.env
+      set -x
+    fi
+
+    cat > /etc/mobius/compose.yml <<'COMPOSE'
+    name: mobius
+    services:
+      app:
+        image: ${MOBIUS_IMAGE}
+        platform: ${MOBIUS_IMAGE_PLATFORM}
+        container_name: mobius
+        restart: unless-stopped
+        environment:
+          - SECRET_KEY=${SECRET_KEY}
+          - FRONTEND_ORIGIN=http://127.0.0.1:__PORT__
+          - MOBIUS_ACCOUNT_ORIGIN=https://www.mobius.you
+          - DATABASE_URL=sqlite:////data/db/ultimate.db
+          - DATA_DIR=/data
+          - MOBIUS_AGENT_SUDO=1
+        volumes:
+          - mobius_app_data:/data
+        ports:
+          - "127.0.0.1:__PORT__:8000"
+    volumes:
+      mobius_app_data:
+        # Outside the project, so no compose command can delete the workspace's data.
+        external: true
+    COMPOSE
+
+    cat > /etc/systemd/system/mobius.service <<'UNIT'
+    [Unit]
+    Description=Möbius workspace
+    Requires=docker.service
+    After=docker.service network-online.target
+    Wants=network-online.target
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStartPre=/bin/sh -c 'docker volume inspect mobius_app_data >/dev/null 2>&1 || docker volume create mobius_app_data'
+    ExecStart=/usr/bin/docker compose --env-file /etc/mobius/desktop.env -f /etc/mobius/compose.yml up -d --pull missing
+    TimeoutStartSec=infinity
+    # The first download can fail on a flaky connection: try again.
+    Restart=on-failure
+    RestartSec=30
+
+    [Install]
+    WantedBy=multi-user.target
+    UNIT
+
+    systemctl daemon-reload
+    systemctl enable mobius.service
+    systemctl start --no-block mobius.service

@@ -9,6 +9,16 @@ const ERRORS = {
   expired: 'You were signed out. Please sign in again.',
 }
 const STATUS = { starting: 'Starting', stopped: 'Stopped', failed: 'Failed' }
+const LOCAL_STATUS = {
+  creating: 'Setting up',
+  starting: 'Starting',
+  running: 'Running',
+  stopping: 'Stopping',
+  stopped: 'Stopped',
+  deleting: 'Deleting',
+  failed: "Didn't work",
+}
+const BUSY = new Set(['creating', 'starting', 'stopping', 'deleting'])
 
 function render(state) {
   if (!state) return
@@ -36,11 +46,131 @@ function render(state) {
   $('email').textContent = state.account?.email || ''
   $('list-error').hidden = !message
   $('list-error').textContent = message || ''
+  const local = state.local || []
   $('loading').hidden = !state.busy
-  $('empty').hidden = state.busy || !!message || state.workspaces.length > 0
+  $('empty').hidden = state.busy || !!message || state.workspaces.length > 0 || local.length > 0
 
   const list = $('list')
   list.replaceChildren(...state.workspaces.map(row))
+
+  $('local').hidden = !state.localAvailable && local.length === 0
+  $('new-local').hidden = !state.localAvailable
+  $('local-error').hidden = !state.localError
+  $('local-error').textContent = state.localError || ''
+  $('local-list').replaceChildren(...local.map(localRow))
+}
+
+function localRow(workspace) {
+  const busy = BUSY.has(workspace.status)
+  const item = document.createElement('li')
+  item.className = 'local-item'
+  if (!busy) {
+    item.tabIndex = 0
+    item.setAttribute('role', 'button')
+  } else {
+    item.classList.add('busy')
+  }
+  const badge = document.createElement('span')
+  badge.className = 'badge local-badge'
+  badge.textContent = (workspace.name.trim()[0] || 'M').toUpperCase()
+  const info = document.createElement('div')
+  info.className = 'info'
+  const title = document.createElement('div')
+  title.className = 'title'
+  title.textContent = workspace.name
+  const detail = document.createElement('div')
+  detail.className = !workspace.detail ? 'url' : workspace.status === 'failed' ? 'url detail failed-detail' : 'url detail'
+  detail.textContent = workspace.detail || workspace.url.replace(/^http:\/\//, '').replace(/\/$/, '')
+  info.append(title, detail)
+  if (workspace.setupCode) info.append(setupCode(workspace))
+  else if (workspace.setupUnknown) info.append(setupUnknown(workspace))
+  const status = document.createElement('span')
+  status.className = `status ${workspace.status}`
+  status.textContent = LOCAL_STATUS[workspace.status] || ''
+  item.append(badge, info, status)
+
+  if (!busy) {
+    const actions = document.createElement('div')
+    actions.className = 'actions'
+    const action = (label, name) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'ghost small'
+      button.textContent = label
+      button.addEventListener('click', (event) => {
+        event.stopPropagation()
+        window.desktop.local(workspace.id, name)
+      })
+      actions.append(button)
+    }
+    if (workspace.status === 'running') action('Stop', 'stop')
+    else action('Start', 'start')
+    action('Delete', 'delete')
+    item.append(actions)
+    const open = () => window.desktop.local(workspace.id, 'open')
+    item.addEventListener('click', open)
+    item.addEventListener('keydown', (event) => {
+      if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault()
+        open()
+      }
+    })
+  }
+  return item
+}
+
+// Möbius creates the workspace's owner only with this one-time code.
+function setupCode(workspace) {
+  const box = document.createElement('div')
+  box.className = 'setup-code'
+  const line = document.createElement('div')
+  line.className = 'setup-code-line'
+  const label = document.createElement('span')
+  label.textContent = 'Setup code'
+  const code = document.createElement('code')
+  code.textContent = workspace.setupCode
+  code.addEventListener('click', (event) => event.stopPropagation())
+  const copy = document.createElement('button')
+  copy.type = 'button'
+  copy.className = 'ghost small'
+  copy.textContent = 'Copy'
+  copy.addEventListener('click', (event) => {
+    event.stopPropagation()
+    window.desktop.local(workspace.id, 'copy-setup-code')
+    copy.textContent = 'Copied'
+  })
+  copy.addEventListener('keydown', (event) => event.stopPropagation())
+  line.append(label, code, copy)
+  const hint = document.createElement('p')
+  hint.className = 'hint'
+  hint.textContent = 'Open the workspace and enter this code to create your account. It works once.'
+  box.append(line, hint)
+  return box
+}
+
+// Möbius didn't say whether the workspace has its owner, or its code couldn't
+// be read: it doesn't open by itself until that is known.
+function setupUnknown(workspace) {
+  const box = document.createElement('div')
+  box.className = 'setup-code'
+  const line = document.createElement('div')
+  line.className = 'setup-code-line'
+  const text = document.createElement('span')
+  text.textContent = "Couldn't check whether this workspace has its account yet."
+  const retry = document.createElement('button')
+  retry.type = 'button'
+  retry.className = 'ghost small'
+  retry.textContent = 'Check again'
+  retry.addEventListener('click', (event) => {
+    event.stopPropagation()
+    window.desktop.local(workspace.id, 'check-setup')
+    retry.textContent = 'Checking…'
+    retry.disabled = true
+  })
+  retry.addEventListener('keydown', (event) => event.stopPropagation())
+  line.append(text, retry)
+  box.append(line)
+  return box
 }
 
 function row(workspace) {
@@ -86,6 +216,21 @@ $('other-account').addEventListener('click', () => window.desktop.signIn(true))
 $('cancel').addEventListener('click', () => window.desktop.cancelSignIn())
 $('sign-out').addEventListener('click', () => window.desktop.signOut())
 $('website').addEventListener('click', () => window.desktop.openWebsite())
+$('new-local').addEventListener('click', () => {
+  $('new-local-form').hidden = false
+  $('new-local').hidden = true
+  $('new-local-name').select()
+})
+$('new-local-cancel').addEventListener('click', () => {
+  $('new-local-form').hidden = true
+  $('new-local').hidden = false
+})
+$('new-local-form').addEventListener('submit', (event) => {
+  event.preventDefault()
+  window.desktop.createLocal($('new-local-name').value)
+  $('new-local-form').hidden = true
+  $('new-local').hidden = false
+})
 window.addEventListener('focus', () => {
   if (!$('workspaces').hidden) window.desktop.refresh()
 })

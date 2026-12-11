@@ -30,6 +30,8 @@ url = "2"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.3"
+# Tauri's own async runtime; "time" for waiting between checks.
+tokio = { version = "1", features = ["time"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launcher-create-local"
+description = "Enables the launcher_create_local command without any pre-configured scope."
+commands.allow = ["launcher_create_local"]
+
+[[permission]]
+identifier = "deny-launcher-create-local"
+description = "Denies the launcher_create_local command without any pre-configured scope."
+commands.deny = ["launcher_create_local"]

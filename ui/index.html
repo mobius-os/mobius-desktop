@@ -41,6 +41,27 @@
       <button id="website" class="primary" type="button">Open mobius.you</button>
     </div>
     <ul id="list" class="list"></ul>
+
+    <section id="local" class="local" hidden aria-labelledby="local-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="local-heading">On this computer</h2>
+          <p class="subtitle">Workspaces this computer hosts, each in its own private Linux machine</p>
+        </div>
+        <button id="new-local" class="ghost" type="button">New workspace</button>
+      </div>
+      <form id="new-local-form" class="new-local" hidden>
+        <label for="new-local-name">Name</label>
+        <div class="new-local-row">
+          <input id="new-local-name" type="text" maxlength="60" value="My Mac" autocomplete="off" required>
+          <button class="primary small" type="submit">Create</button>
+          <button id="new-local-cancel" class="link" type="button">Cancel</button>
+        </div>
+        <p class="hint">It uses up to 6 GB of memory while running and keeps its data on this computer. The first start downloads Linux and Möbius, which takes several minutes.</p>
+      </form>
+      <p id="local-error" class="error local-error" role="alert" hidden></p>
+      <ul id="local-list" class="list"></ul>
+    </section>
   </main>
   <script src="desktop.js"></script>
   <script src="launcher.js"></script>

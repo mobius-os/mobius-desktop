@@ -3,6 +3,7 @@
 pub mod account;
 mod app;
 pub mod links;
+mod local;
 mod menu;
 mod native;
 mod platform;
@@ -51,6 +52,32 @@ fn launcher_open(webview: Webview, app: AppHandle, url: String) {
     }
 }
 
+/// Creates a workspace hosted on this computer (local/mod.rs).
+#[tauri::command]
+fn launcher_create_local(webview: Webview, app: AppHandle, name: String) {
+    if from_launcher(&webview) && app.state::<local::Hosting>().available() {
+        local::spawn_create(&app, name);
+    }
+}
+
+/// Opens, starts, stops or deletes a workspace hosted on this computer.
+/// Delete asks first, in a dialog of the app's own.
+#[tauri::command]
+fn launcher_local(webview: Webview, app: AppHandle, id: String, action: String) {
+    if !from_launcher(&webview) {
+        return;
+    }
+    match action.as_str() {
+        "open" => local::open(&app, &id),
+        "start" => local::spawn_start(&app, id, false),
+        "stop" => local::spawn_stop(&app, id),
+        "delete" => local::confirm_delete(&app, id),
+        "copy-setup-code" => local::copy_setup_code(&app, &id),
+        "check-setup" => local::spawn_refresh(&app),
+        _ => {}
+    }
+}
+
 #[tauri::command]
 fn launcher_refresh(webview: Webview, app: AppHandle) {
     let listing = {
@@ -60,6 +87,7 @@ fn launcher_refresh(webview: Webview, app: AppHandle) {
     };
     if from_launcher(&webview) && listing {
         app::spawn_refresh(&app);
+        local::spawn_refresh(&app);
     }
 }
 
@@ -124,7 +152,11 @@ pub fn run() {
         // One running copy, which receives the sign-in link.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| app::show_window(app)))
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_opener::init())
+        // Opens pages in the computer's browser for the app's own Rust code only.
+        // Its script for every page would catch links that open a new tab, then
+        // ask for a command no page may use, and the click did nothing: such
+        // links go through each view's on_new_window instead (app.rs).
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             launcher_state,
@@ -134,6 +166,8 @@ pub fn run() {
             launcher_refresh,
             launcher_sign_out,
             launcher_open_website,
+            launcher_create_local,
+            launcher_local,
             native_sign_out,
             native_start_dictation,
             native_stop_dictation,
@@ -143,6 +177,7 @@ pub fn run() {
             let handle = app.handle().clone();
             native::dictation::init(&handle);
             app.manage(app::Desktop::new(&handle));
+            app.manage(local::Hosting::new(&handle));
             // Installed builds register the link with the computer; this covers running from source.
             #[cfg(any(windows, target_os = "linux"))]
             let _ = app.deep_link().register_all();

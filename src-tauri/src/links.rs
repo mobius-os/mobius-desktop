@@ -97,6 +97,14 @@ pub fn is_workspace_requester(requester: &Url, workspace_origin: &str) -> bool {
     origin(requester) == workspace_origin
 }
 
+/// A navigation of the start screen: only the app's own page. Under `tauri dev`
+/// the CLI serves that page itself, from `dev_origin`; a release has none.
+pub fn launcher_navigation_allowed(url: &Url, dev_origin: Option<&str>) -> bool {
+    url.scheme() == "tauri"
+        || url.host_str() == Some("tauri.localhost")
+        || dev_origin.is_some_and(|dev_origin| origin(url) == dev_origin)
+}
+
 /// A navigation of a pop-up window the workspace opened: anywhere a
 /// provider's sign-in needs, but only on the web.
 pub fn popup_navigation_allowed(url: &Url) -> bool {
@@ -198,6 +206,18 @@ mod tests {
         assert_eq!(any_frame_target(&url("mailto:a@b.c"), scheme), Target::External);
         assert_eq!(any_frame_target(&url("file:///etc/passwd"), scheme), Target::Block);
         assert_eq!(any_frame_target(&url("you.mobius.desktop://auth/callback?code=1"), scheme), Target::Callback);
+    }
+
+    #[test]
+    fn launcher_stays_on_the_app_page() {
+        assert!(launcher_navigation_allowed(&url("tauri://localhost/index.html"), None));
+        assert!(launcher_navigation_allowed(&url("http://tauri.localhost/index.html"), None));
+        assert!(!launcher_navigation_allowed(&url("https://www.mobius.you/"), None));
+        // `tauri dev`: the CLI's own server, and nothing else on the computer.
+        assert!(!launcher_navigation_allowed(&url("http://127.0.0.1:1430/"), None));
+        assert!(launcher_navigation_allowed(&url("http://127.0.0.1:1430/"), Some("http://127.0.0.1:1430")));
+        assert!(!launcher_navigation_allowed(&url("http://127.0.0.1:4000/"), Some("http://127.0.0.1:1430")));
+        assert!(!launcher_navigation_allowed(&url("https://www.mobius.you/"), Some("http://127.0.0.1:1430")));
     }
 
     #[test]

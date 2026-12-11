@@ -12,6 +12,8 @@
     "allow-launcher-open",
     "allow-launcher-refresh",
     "allow-launcher-sign-out",
-    "allow-launcher-open-website"
+    "allow-launcher-open-website",
+    "allow-launcher-create-local",
+    "allow-launcher-local"
   ]
 }
