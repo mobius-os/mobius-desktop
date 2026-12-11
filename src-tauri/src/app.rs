@@ -254,10 +254,18 @@ fn create_window(app: &AppHandle) {
     }
     let size =
         window.inner_size().ok().and_then(|size| window.scale_factor().ok().map(|scale| size.to_logical::<f64>(scale)));
+    // Under `tauri dev` the start screen is served by the CLI, at the dev URL.
+    let dev_origin = app
+        .config()
+        .build
+        .dev_url
+        .as_ref()
+        .filter(|_| tauri::is_dev())
+        .map(|url| url.origin().ascii_serialization());
     let launcher = WebviewBuilder::new(LAUNCHER, WebviewUrl::App("index.html".into()))
         .background_color(BLACK)
         // The start screen never goes anywhere by itself.
-        .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+        .on_navigation(move |url| links::launcher_navigation_allowed(url, dev_origin.as_deref()))
         .on_new_window(|_, _| NewWindowResponse::Deny);
     let size = size.unwrap_or(LogicalSize::new(1280.0, 820.0));
     if let Err(error) = window.add_child(launcher, LogicalPosition::new(0.0, 0.0), size) {
