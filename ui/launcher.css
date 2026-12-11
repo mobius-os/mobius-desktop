@@ -75,7 +75,7 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .who { display: flex; flex-direction: column; align-items: flex-end; font-size: 14px; }
 .email { color: var(--dim); }
 
-.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .list li {
   display: flex;
   align-items: center;
@@ -133,6 +133,8 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .primary.small { min-width: 0; padding: 10px 20px; }
 .ghost.small { padding: 6px 12px; font-size: 13px; }
 .actions { display: flex; gap: 8px; }
+/* A long name wraps instead of widening the list. */
+.local-item .title { overflow-wrap: anywhere; }
 .local-badge { background: #2a2a31; }
 .list li.busy { cursor: default; }
 .status.creating, .status.stopping, .status.deleting { color: #ffc857; }
@@ -154,6 +156,17 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
   cursor: text;
 }
 .setup-code .hint { margin-top: 6px; }
+.setup-code code { white-space: nowrap; }
+.local-error { text-align: left; max-width: none; margin: 0 0 10px; }
+
+/* Narrow windows (the app's is at least 380 px wide): the status and buttons
+   go under the name, lined up with it. */
+@media (max-width: 560px) {
+  .local-item { flex-wrap: wrap; row-gap: 12px; }
+  .local-item .info { flex: 1 1 calc(100% - 56px); }
+  .local-item .status { margin-left: 56px; }
+  .local-item .actions { margin-left: auto; }
+}
 
 .loading, .empty { color: var(--dim); text-align: center; padding: 48px 0; }
 .empty p { color: #fff; font-size: 18px; margin: 0 0 20px; }

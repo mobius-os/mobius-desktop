@@ -9,7 +9,8 @@
 //! For now a local workspace is reachable on this computer only, at
 //! http://127.0.0.1:<port>, and signs people in itself. Möbius creates its
 //! owner only with the one-time setup code it saves in its data folder, so
-//! until then the start screen shows that code (`setup_code`). Reaching it from
+//! until then the start screen shows that code (`Setup`), and a workspace
+//! opens by itself only once Möbius says it has its owner. Reaching it from
 //! a phone comes with its mobius.you address.
 
 pub mod lima;
@@ -61,6 +62,39 @@ pub struct LocalView {
     /// The one-time code Möbius asks for to create the workspace's owner,
     /// while it has none.
     pub setup_code: Option<String>,
+    /// Whether it couldn't be told if the workspace has its owner yet, or its
+    /// setup code couldn't be read: the start screen offers to check again.
+    pub setup_unknown: bool,
+}
+
+/// What the app knows of a running workspace's owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Setup {
+    /// Möbius said it has its owner. It keeps one, so this stays.
+    Done,
+    /// Möbius waits for its owner, who needs this one-time code.
+    Code(String),
+    /// Möbius didn't answer, or its code couldn't be read.
+    Unknown,
+}
+
+impl Setup {
+    /// Whether asking again needs the setup code read: Möbius waits for its
+    /// owner and the code isn't known yet.
+    fn needs_code(before: Option<&Setup>, answer: Option<bool>) -> bool {
+        answer == Some(true) && !matches!(before, Some(Setup::Done | Setup::Code(_)))
+    }
+
+    /// What is known after asking Möbius again: `answer` is whether it waits
+    /// for its owner (None: no answer), `code` the setup code if it was read.
+    fn next(before: Option<&Setup>, answer: Option<bool>, code: Option<String>) -> Setup {
+        match (before, answer) {
+            (Some(Setup::Done), _) | (_, Some(false)) => Setup::Done,
+            (Some(Setup::Code(code)), _) => Setup::Code(code.clone()),
+            (_, Some(true)) => code.map_or(Setup::Unknown, Setup::Code),
+            (_, None) => Setup::Unknown,
+        }
+    }
 }
 
 /// Something under way for one workspace, or how its last attempt failed.
@@ -74,9 +108,69 @@ pub struct Hosting {
     /// None where the app can't host workspaces (see `hosting_lima`).
     lima: Option<Lima>,
     phases: Mutex<HashMap<String, Phase>>,
-    machines: Mutex<HashMap<String, Machine>>,
-    /// Setup codes of the workspaces that have no owner yet, by workspace id.
-    setup_codes: Mutex<HashMap<String, String>>,
+    machines: Mutex<Inventory>,
+    /// What is known of each running workspace's owner, by workspace id.
+    setup: Mutex<HashMap<String, Setup>>,
+    /// Why the last New workspace couldn't begin, until the next one.
+    create_failed: Mutex<Option<String>>,
+    /// How many times Stop or Delete began for each workspace: an open
+    /// promised before then (an OpenTicket) is cancelled. Only ever held for
+    /// a moment, on any thread.
+    stops: Mutex<HashMap<String, u64>>,
+    /// Held while an open puts a local workspace's view in place, and by Stop
+    /// and Delete to cancel opens. Never taken on the main thread, which
+    /// installs the view while it is held.
+    installing: Mutex<()>,
+}
+
+/// What Lima said about the machines, kept in order: a look at Lima that began
+/// before a newer look, or before the app's own Start or Stop, never replaces
+/// what that newer one said (looks can fail or finish out of order).
+#[derive(Debug, Default)]
+struct Inventory {
+    machines: HashMap<String, Machine>,
+    /// The last number given to a look or a change of the app's own.
+    issued: u64,
+    /// The number of what `machines` holds.
+    kept: u64,
+}
+
+impl Inventory {
+    /// A number for a look at Lima about to begin.
+    fn look(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued
+    }
+
+    /// Lima's list from look `number`, unless something newer is already kept.
+    fn keep_list(&mut self, number: u64, machines: HashMap<String, Machine>) -> bool {
+        if number <= self.kept {
+            return false;
+        }
+        self.machines = machines;
+        self.kept = number;
+        true
+    }
+
+    /// What the app itself just did to a machine (it started or stopped):
+    /// newer than any look already under way.
+    fn keep_change(&mut self, name: &str, machine: Machine) {
+        self.issued += 1;
+        self.kept = self.issued;
+        self.machines.insert(name.to_string(), machine);
+    }
+
+    fn get(&self, name: &str) -> Option<Machine> {
+        self.machines.get(name).copied()
+    }
+}
+
+/// An open promised by Start, Create or a click, good until Stop or Delete
+/// begins for the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTicket {
+    id: String,
+    stops: u64,
 }
 
 impl Hosting {
@@ -85,7 +179,15 @@ impl Hosting {
     }
 
     fn with(lima: Option<Lima>) -> Self {
-        Self { lima, phases: Mutex::default(), machines: Mutex::default(), setup_codes: Mutex::default() }
+        Self {
+            lima,
+            phases: Mutex::default(),
+            machines: Mutex::default(),
+            setup: Mutex::default(),
+            create_failed: Mutex::default(),
+            stops: Mutex::default(),
+            installing: Mutex::default(),
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -96,18 +198,74 @@ impl Hosting {
         self.phases.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn machines(&self) -> std::sync::MutexGuard<'_, HashMap<String, Machine>> {
+    fn machines(&self) -> std::sync::MutexGuard<'_, Inventory> {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn setup_codes(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.setup_codes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn setup(&self) -> std::sync::MutexGuard<'_, HashMap<String, Setup>> {
+        self.setup.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether `id` may open by itself once Möbius answers: not while the
-    /// start screen shows its setup code, which has to be seen first.
+    fn create_failed(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.create_failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn stops(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.stops.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ticket(&self, id: &str) -> OpenTicket {
+        OpenTicket { id: id.to_string(), stops: self.stops().get(id).copied().unwrap_or(0) }
+    }
+
+    fn installing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.installing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cancels every open promised so far. Waits while one is putting its
+    /// view in place, so the caller's close afterwards finds it.
+    fn cancel_opens(&self, id: &str) {
+        let _installing = self.installing();
+        *self.stops().entry(id.to_string()).or_default() += 1;
+    }
+
+    /// Keeps Stop and Delete from cancelling while the workspace's view is put
+    /// in place; None when they already did after the ticket was given.
+    pub fn hold(&self, ticket: &OpenTicket) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let installing = self.installing();
+        let stops = self.stops().get(&ticket.id).copied().unwrap_or(0);
+        (stops == ticket.stops).then_some(installing)
+    }
+
+    /// Records what one check learned, against what is known now rather than
+    /// when the check began: checks overlap (refresh, Check again, Start), and
+    /// one that waited on reading the code mustn't undo a newer answer.
+    /// Nothing is kept for a workspace that no longer `exists` (Delete removes
+    /// its entry after forgetting it, so asking under the lock leaves none).
+    fn settle_setup(&self, id: &str, answer: Option<bool>, code: Option<String>, exists: impl FnOnce() -> bool) {
+        let mut setup = self.setup();
+        if !exists() {
+            return;
+        }
+        let now = Setup::next(setup.get(id), answer, code);
+        setup.insert(id.to_string(), now);
+    }
+
+    /// Whether `id` may open by itself once Möbius answers: only once Möbius
+    /// said it has its owner. Otherwise the start screen shows its setup code,
+    /// which has to be seen first, or offers to check again.
     fn opens_when_ready(&self, id: &str) -> bool {
-        !self.setup_codes().contains_key(id)
+        self.setup().get(id) == Some(&Setup::Done)
+    }
+
+    /// How a click on Open may go now: None while something is under way for
+    /// the workspace (a Stop, say: the start screen may not show it yet),
+    /// otherwise whether its machine is running, as last kept.
+    fn admit_open(&self, id: &str, machine: &str) -> Option<bool> {
+        if matches!(self.phases().get(id), Some(Phase::Busy { .. })) {
+            return None;
+        }
+        Some(self.machines().get(machine) == Some(Machine::Running))
     }
 
     /// Marks `id` busy unless something is already under way for it.
@@ -133,10 +291,13 @@ impl Hosting {
     }
 }
 
-/// Apple silicon Macs, with the app's own Lima. Development builds can point
-/// MOBIUS_LIMACTL at another limactl.
+/// Lima's Apple virtualization (vmType vz) and Rosetta for Linux need macOS 13.
+const MACOS_MIN: u32 = 13;
+
+/// Apple silicon Macs on macOS 13 or later, with the app's own Lima.
+/// Development builds can point MOBIUS_LIMACTL at another limactl.
 fn hosting_lima(app: &AppHandle) -> Option<Lima> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || macos_major()? < MACOS_MIN {
         return None;
     }
     let bundled = app.path().resource_dir().ok().map(|dir| dir.join("lima/bin/limactl"));
@@ -149,6 +310,16 @@ fn hosting_lima(app: &AppHandle) -> Option<Lima> {
     limactl.is_file().then(|| Lima::new(limactl, home))
 }
 
+/// The Mac's major version (13 for macOS 13.6), as `sw_vers` reports it.
+fn macos_major() -> Option<u32> {
+    let output = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
+    major_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn major_version(text: &str) -> Option<u32> {
+    text.trim().split('.').next()?.parse().ok()
+}
+
 fn hosting(app: &AppHandle) -> tauri::State<'_, Hosting> {
     app.state::<Hosting>()
 }
@@ -157,27 +328,47 @@ fn registry(app: &AppHandle) -> Vec<LocalWorkspace> {
     desktop(app).lock().store.get(REGISTRY).unwrap_or_default()
 }
 
-fn save_registry(app: &AppHandle, list: &[LocalWorkspace]) {
-    desktop(app).lock().store.set(REGISTRY, Some(list));
+/// Changes the list in one step: read, changed and saved under one lock, so
+/// two changes never overwrite each other. It changes only once it is saved
+/// on disk; otherwise the reason is returned and nothing changed.
+fn update_registry<T>(
+    app: &AppHandle,
+    change: impl FnOnce(&mut Vec<LocalWorkspace>) -> Result<T, String>,
+) -> Result<T, String> {
+    let desktop = desktop(app);
+    let mut inner = desktop.lock();
+    let mut list: Vec<LocalWorkspace> = inner.store.get(REGISTRY).unwrap_or_default();
+    let value = change(&mut list)?;
+    inner.store.try_set(REGISTRY, Some(&list))?;
+    Ok(value)
 }
 
 fn find(app: &AppHandle, id: &str) -> Option<LocalWorkspace> {
     registry(app).into_iter().find(|item| item.id == id)
 }
 
+/// Why the last New workspace couldn't begin, for the start screen.
+pub fn create_failed(app: &AppHandle) -> Option<String> {
+    hosting(app).create_failed().clone()
+}
+
 /// The start screen's rows, from what the app remembers and what Lima said last.
 pub fn views(app: &AppHandle) -> Vec<LocalView> {
     let hosting = hosting(app);
     let phases = hosting.phases().clone();
-    let machines = hosting.machines().clone();
-    let codes = hosting.setup_codes().clone();
+    let machines = hosting.machines().machines.clone();
+    let setup = hosting.setup().clone();
     registry(app)
         .into_iter()
         .map(|item| {
             let mut shown = view(&item, phases.get(&item.id), machines.get(&item.machine));
             // Only while Möbius is up to ask for it.
             if shown.status == "running" {
-                shown.setup_code = codes.get(&item.id).cloned();
+                match setup.get(&item.id) {
+                    Some(Setup::Code(code)) => shown.setup_code = Some(code.clone()),
+                    Some(Setup::Unknown) => shown.setup_unknown = true,
+                    Some(Setup::Done) | None => {}
+                }
             }
             shown
         })
@@ -193,7 +384,15 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         (None, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
         (None, None) => ("failed", Some("Its Linux machine is missing.".into())),
     };
-    LocalView { id: item.id.clone(), name: item.name.clone(), url: item.url(), status, detail, setup_code: None }
+    LocalView {
+        id: item.id.clone(),
+        name: item.name.clone(),
+        url: item.url(),
+        status,
+        detail,
+        setup_code: None,
+        setup_unknown: false,
+    }
 }
 
 /// The id of the workspace this computer hosts at `url`, if any.
@@ -221,21 +420,21 @@ pub fn spawn_refresh(app: &AppHandle) {
 
 async fn refresh(app: &AppHandle) {
     let Some(lima) = hosting(app).lima.clone() else { return };
+    let look = hosting(app).machines().look();
     if let Ok(Ok(machines)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
-        *hosting(app).machines() = machines;
-        changed(app);
+        if hosting(app).machines().keep_list(look, machines) {
+            changed(app);
+        }
     }
     let running: Vec<LocalWorkspace> = {
-        let machines = hosting(app).machines().clone();
+        let machines = hosting(app).machines().machines.clone();
         registry(app).into_iter().filter(|item| machines.get(&item.machine) == Some(&Machine::Running)).collect()
     };
-    let mut any = false;
     for item in &running {
-        any |= update_setup_code(app, item).await;
+        update_setup(app, item).await;
     }
-    if any {
-        changed(app);
-    }
+    // Always, so the start screen's Check again hears back.
+    changed(app);
 }
 
 /// Whether Möbius in the workspace still waits for its owner; None when it
@@ -256,28 +455,23 @@ async fn needs_owner(port: u16) -> Option<bool> {
     Some(!status.configured)
 }
 
-/// Reads the workspace's setup code while it has no owner and forgets it once
-/// it has one. Returns whether what the start screen shows changed.
-async fn update_setup_code(app: &AppHandle, item: &LocalWorkspace) -> bool {
-    match needs_owner(item.port).await {
-        Some(false) => hosting(app).setup_codes().remove(&item.id).is_some(),
-        Some(true) if !hosting(app).setup_codes().contains_key(&item.id) => {
-            let machine_name = item.machine.clone();
-            // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
-            let read = blocking_value(app, move |lima| {
-                lima.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
-            })
-            .await;
-            match read.ok().and_then(|text| setup_code(&text)) {
-                Some(code) => {
-                    hosting(app).setup_codes().insert(item.id.clone(), code);
-                    true
-                }
-                None => false,
-            }
-        }
-        _ => false,
-    }
+/// Asks Möbius whether the workspace has its owner, and reads its setup code
+/// while it hasn't.
+async fn update_setup(app: &AppHandle, item: &LocalWorkspace) {
+    let answer = needs_owner(item.port).await;
+    let before = hosting(app).setup().get(&item.id).cloned();
+    let code = if Setup::needs_code(before.as_ref(), answer) {
+        let machine_name = item.machine.clone();
+        // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
+        let read = blocking_value(app, move |lima| {
+            lima.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
+        })
+        .await;
+        read.ok().and_then(|text| setup_code(&text))
+    } else {
+        None
+    };
+    hosting(app).settle_setup(&item.id, answer, code, || find(app, &item.id).is_some());
 }
 
 /// The code as Möbius saved it (XXXX-XXXX-XXXX-XXXX), or None for anything else.
@@ -292,7 +486,7 @@ fn setup_code(text: &str) -> Option<String> {
 /// Puts a workspace's setup code on the Mac's clipboard.
 pub fn copy_setup_code(app: &AppHandle, id: &str) {
     use std::io::Write;
-    let Some(code) = hosting(app).setup_codes().get(id).cloned() else { return };
+    let Some(Setup::Code(code)) = hosting(app).setup().get(id).cloned() else { return };
     let copied = std::process::Command::new("/usr/bin/pbcopy")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -363,18 +557,27 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         return;
     }
     let name = clean_name(&name);
-    let mut list = registry(app);
-    let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
-    let Some(port) = machine::free_port(&taken) else { return };
-    let id = new_id();
     // Never beyond what this computer can give, whatever the start screen sent.
     let size = size.clamped(&machine::SizeBounds::for_host());
-    let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
-    // Remembered first, so a workspace that fails halfway can still be seen and deleted.
-    list.push(item.clone());
-    save_registry(app, &list);
-    hosting(app).begin(&id, "creating", "Preparing a private Linux machine…");
+    // Saved first, so a workspace that fails halfway can still be seen and
+    // deleted. Lima isn't asked for a machine the app couldn't remember.
+    let reserved = update_registry(app, |list| {
+        let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
+        let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
+        let id = new_id();
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
+        list.push(item.clone());
+        Ok(item)
+    });
+    *hosting(app).create_failed() =
+        reserved.as_ref().err().map(|reason| format!("The workspace wasn't created. {reason}"));
+    if let Ok(item) = &reserved {
+        hosting(app).begin(&item.id, "creating", "Preparing a private Linux machine…");
+    }
     changed(app);
+    let Ok(item) = reserved else { return };
+    let (id, port) = (item.id.clone(), item.port);
+    let ticket = hosting(app).ticket(&id);
 
     let definition = machine::definition(size, port);
     let machine_name = item.machine.clone();
@@ -384,6 +587,9 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         changed(app);
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if result.is_ok() {
+            hosting(app).machines().keep_change(&item.machine, Machine::Running);
+        }
     }
     if result.is_ok() {
         hosting(app).step(&id, "creating", "Downloading Möbius. The first time takes several minutes…");
@@ -394,7 +600,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     hosting(app).end(&id, result);
     refresh(app).await;
     if ready && hosting(app).opens_when_ready(&id) {
-        app::spawn_open_workspace(app, item.url());
+        app::spawn_open_local_workspace(app, item.url(), ticket);
     }
 }
 
@@ -420,15 +626,19 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let Some(item) = find(app, id) else { return };
     // What Lima says now, not at the last look: a running machine isn't started again.
     refresh(app).await;
-    let running = hosting(app).machines().get(&item.machine) == Some(&Machine::Running);
+    let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
     }
+    let ticket = hosting(app).ticket(id);
     changed(app);
     let mut result = Ok(());
     if !running {
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if result.is_ok() {
+            hosting(app).machines().keep_change(&item.machine, Machine::Running);
+        }
     }
     if result.is_ok() {
         result = wait_ready(item.port, READY_WITHIN).await;
@@ -438,18 +648,20 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     refresh(app).await;
     // Also the last workspace, reopened at launch.
     if ready && open && hosting(app).opens_when_ready(id) {
-        app::spawn_open_workspace(app, item.url());
+        app::spawn_open_local_workspace(app, item.url(), ticket);
     }
 }
 
 /// Opens a local workspace, starting it first when it isn't running.
 pub fn open(app: &AppHandle, id: &str) {
     let Some(item) = find(app, id) else { return };
-    let running = hosting(app).machines().get(&item.machine) == Some(&Machine::Running);
-    if running {
-        app::spawn_open_workspace(app, item.url());
-    } else {
-        spawn_start(app, id.to_string(), true);
+    // Taken first: a Stop or Delete that begins after it cancels it; one that
+    // began before is still under way, or has kept its result, below.
+    let ticket = hosting(app).ticket(id);
+    match hosting(app).admit_open(id, &item.machine) {
+        Some(true) => app::spawn_open_local_workspace(app, item.url(), ticket),
+        Some(false) => spawn_start(app, id.to_string(), true),
+        None => {}
     }
 }
 
@@ -463,10 +675,17 @@ async fn stop(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "stopping", "Stopping…") {
         return;
     }
+    // An open Start promised earlier must not show the stopped workspace.
+    hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
     let machine_name = item.machine.clone();
     let result = blocking(app, move |lima| lima.stop(&machine_name)).await;
+    // Kept before the row stops being busy, so no older or failed look at
+    // Lima can show it running again.
+    if result.is_ok() {
+        hosting(app).machines().keep_change(&item.machine, Machine::Stopped);
+    }
     hosting(app).end(id, result);
     refresh(app).await;
 }
@@ -508,17 +727,30 @@ async fn delete(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "deleting", "Deleting…") {
         return;
     }
+    hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
-    // What Lima says now: a machine missed by an older look would be left behind.
-    refresh(app).await;
+    // Asked now, not taken from the last look (empty before the first one):
+    // the row is forgotten only once the machine is deleted or surely gone.
+    // When that can't be told, nothing is deleted or forgotten and Delete can
+    // be tried again.
     let machine_name = item.machine.clone();
-    let exists = hosting(app).machines().contains_key(&item.machine);
-    let result = if exists { blocking(app, move |lima| lima.delete(&machine_name)).await } else { Ok(()) };
+    let result = match blocking_value(app, move |lima| lima.has(&machine_name)).await {
+        Ok(true) => {
+            let machine_name = item.machine.clone();
+            blocking(app, move |lima| lima.delete(&machine_name)).await
+        }
+        Ok(false) => Ok(()),
+        Err(reason) => Err(format!("Nothing was deleted: it isn't clear whether its Linux machine exists. {reason}")),
+    };
+    let result = result.and_then(|()| {
+        update_registry(app, |list| {
+            list.retain(|other| other.id != id);
+            Ok(())
+        })
+    });
     if result.is_ok() {
-        let list: Vec<LocalWorkspace> = registry(app).into_iter().filter(|other| other.id != id).collect();
-        save_registry(app, &list);
-        hosting(app).setup_codes().remove(id);
+        hosting(app).setup().remove(id);
     }
     hosting(app).end(id, result);
     refresh(app).await;
@@ -571,14 +803,69 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_waits_while_its_setup_code_is_shown() {
+    fn stop_cancels_an_open_promised_before_it() {
         let hosting = Hosting::with(None);
-        assert!(hosting.opens_when_ready("a"));
-        hosting.setup_codes().insert("a".into(), "ABCD-EF23-GHJK-4567".into());
+        let before = hosting.ticket("a");
+        let other = hosting.ticket("b");
+        hosting.cancel_opens("a");
+        assert!(hosting.hold(&before).is_none());
+        // Other workspaces, and opens promised afterwards, aren't affected.
+        assert!(hosting.hold(&other).is_some());
+        let after = hosting.ticket("a");
+        assert!(hosting.hold(&after).is_some());
+    }
+
+    #[test]
+    fn stop_waits_while_an_open_puts_its_view_in_place() {
+        let hosting = std::sync::Arc::new(Hosting::with(None));
+        let ticket = hosting.ticket("a");
+        let held = hosting.hold(&ticket).unwrap();
+        let stopping = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || hosting.cancel_opens("a"))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        // A click's ticket is still given meanwhile (on the main thread).
+        assert_eq!(hosting.ticket("a").stops, 0);
+        drop(held);
+        stopping.join().unwrap();
+        assert!(hosting.hold(&ticket).is_none());
+    }
+
+    #[test]
+    fn a_workspace_opens_by_itself_only_once_it_has_its_owner() {
+        let hosting = Hosting::with(None);
+        // Not asked yet, Möbius didn't answer, or its code is shown.
         assert!(!hosting.opens_when_ready("a"));
-        assert!(hosting.opens_when_ready("b"));
-        hosting.setup_codes().remove("a");
+        hosting.setup().insert("a".into(), Setup::Unknown);
+        assert!(!hosting.opens_when_ready("a"));
+        hosting.setup().insert("a".into(), Setup::Code("ABCD-EF23-GHJK-4567".into()));
+        assert!(!hosting.opens_when_ready("a"));
+        hosting.setup().insert("a".into(), Setup::Done);
         assert!(hosting.opens_when_ready("a"));
+        assert!(!hosting.opens_when_ready("b"));
+    }
+
+    #[test]
+    fn an_owner_is_known_only_from_mobiuss_own_answer() {
+        let code = || Some("ABCD-EF23-GHJK-4567".to_string());
+        // No answer, or the code couldn't be read: unknown, not "has its owner".
+        assert_eq!(Setup::next(None, None, None), Setup::Unknown);
+        assert_eq!(Setup::next(None, Some(true), None), Setup::Unknown);
+        assert_eq!(Setup::next(None, Some(true), code()), Setup::Code(code().unwrap()));
+        assert_eq!(Setup::next(Some(&Setup::Unknown), Some(false), None), Setup::Done);
+        // A code once read stays until Möbius says it has its owner.
+        let shown = Setup::Code(code().unwrap());
+        assert_eq!(Setup::next(Some(&shown), None, None), shown);
+        assert_eq!(Setup::next(Some(&shown), Some(false), None), Setup::Done);
+        // Möbius keeps its owner: a later timeout doesn't hide that.
+        assert_eq!(Setup::next(Some(&Setup::Done), None, None), Setup::Done);
+        // The code is read only while it's needed and missing.
+        assert!(Setup::needs_code(None, Some(true)));
+        assert!(Setup::needs_code(Some(&Setup::Unknown), Some(true)));
+        assert!(!Setup::needs_code(Some(&shown), Some(true)));
+        assert!(!Setup::needs_code(None, None));
     }
 
     #[test]
@@ -588,6 +875,80 @@ mod tests {
         assert_eq!(setup_code("cat: /data/setup-code: No such file or directory"), None);
         assert_eq!(setup_code("abcd-ef23-ghjk-4567"), None);
         assert_eq!(setup_code("ABCD-EF23-GHJK"), None);
+    }
+
+    #[test]
+    fn a_look_at_lima_from_before_stop_doesnt_bring_it_back() {
+        let mut inventory = Inventory::default();
+        let running = HashMap::from([("m-1".to_string(), Machine::Running)]);
+        let first = inventory.look();
+        assert!(inventory.keep_list(first, running.clone()));
+
+        // A refresh (the window got focus) begins, then Stop finishes.
+        let before_stop = inventory.look();
+        inventory.keep_change("m-1", Machine::Stopped);
+        // Stop's own refresh fails: nothing is kept, Stopped stays.
+        let _failed = inventory.look();
+        assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
+        // The earlier refresh then succeeds, late: it's dropped.
+        assert!(!inventory.keep_list(before_stop, running.clone()));
+        assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
+
+        // A look begun after Stop counts.
+        let stopped = HashMap::from([("m-1".to_string(), Machine::Stopped)]);
+        let after = inventory.look();
+        let later = inventory.look();
+        assert!(inventory.keep_list(later, stopped));
+        // Two looks finishing out of order: the older one doesn't win either.
+        assert!(!inventory.keep_list(after, running));
+        assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
+    }
+
+    #[test]
+    fn open_follows_what_stop_kept_not_the_rows_on_screen() {
+        let hosting = Hosting::with(None);
+        hosting.machines().keep_change("m-a", Machine::Running);
+        assert_eq!(hosting.admit_open("a", "m-a"), Some(true));
+        // While Stop is under way, a click opens nothing.
+        assert!(hosting.begin("a", "stopping", "Stopping…"));
+        assert_eq!(hosting.admit_open("a", "m-a"), None);
+        // Once it's done, Open starts the machine again instead of showing it stopped.
+        hosting.machines().keep_change("m-a", Machine::Stopped);
+        hosting.end("a", Ok(()));
+        assert_eq!(hosting.admit_open("a", "m-a"), Some(false));
+    }
+
+    #[test]
+    fn a_late_code_read_doesnt_undo_a_newer_owner() {
+        let hosting = Hosting::with(None);
+        let code = || Some("ABCD-EF23-GHJK-4567".to_string());
+        // A check sees no owner yet and starts reading the code…
+        assert!(Setup::needs_code(hosting.setup().get("a"), Some(true)));
+        // …meanwhile another check hears the owner now exists…
+        hosting.settle_setup("a", Some(false), None, || true);
+        // …then the first one finishes, with the code or without it.
+        hosting.settle_setup("a", Some(true), code(), || true);
+        assert_eq!(hosting.setup().get("a"), Some(&Setup::Done));
+        hosting.settle_setup("a", Some(true), None, || true);
+        assert_eq!(hosting.setup().get("a"), Some(&Setup::Done));
+        assert!(hosting.opens_when_ready("a"));
+
+        // A code another check already read is kept, not reset to unknown.
+        hosting.settle_setup("b", Some(true), code(), || true);
+        hosting.settle_setup("b", None, None, || true);
+        assert_eq!(hosting.setup().get("b"), Some(&Setup::Code(code().unwrap())));
+
+        // A check that ends after Delete keeps nothing.
+        hosting.settle_setup("c", Some(true), code(), || false);
+        assert_eq!(hosting.setup().get("c"), None);
+    }
+
+    #[test]
+    fn hosting_needs_macos_13() {
+        assert_eq!(major_version("13.6.1\n"), Some(13));
+        assert_eq!(major_version("26.1"), Some(26));
+        assert!(major_version("12.7.6").unwrap() < MACOS_MIN);
+        assert_eq!(major_version(""), None);
     }
 
     #[test]

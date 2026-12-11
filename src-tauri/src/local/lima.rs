@@ -89,26 +89,44 @@ impl Lima {
 
     /// Every machine of the app's, by name.
     pub fn machines(&self) -> Result<HashMap<String, Machine>, String> {
-        self.run(&["list", "--json"]).map(|text| parse_list(&text))
+        self.run(&["list", "--json"]).and_then(|text| parse_list(&text))
+    }
+
+    /// Whether the machine exists, asked afresh: listed by Lima, or its folder
+    /// is still there (Lima leaves out of its list a machine it can't read).
+    /// An error when that can't be told.
+    pub fn has(&self, name: &str) -> Result<bool, String> {
+        if self.machines()?.contains_key(name) {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(self.home.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!("Couldn't look for the machine's folder: {error}")),
+        }
     }
 }
 
-/// `limactl list --json` prints one JSON object per machine, one per line.
-pub fn parse_list(text: &str) -> HashMap<String, Machine> {
+/// `limactl list --json` prints one JSON object per machine, one per line
+/// (nothing when there are none). A line that isn't one makes the whole list
+/// unreadable: a machine missing from it must really be gone.
+pub fn parse_list(text: &str) -> Result<HashMap<String, Machine>, String> {
     #[derive(Deserialize)]
     struct Item {
         name: String,
         status: String,
     }
     text.lines()
-        .filter_map(|line| serde_json::from_str::<Item>(line).ok())
-        .map(|item| {
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let item = serde_json::from_str::<Item>(line)
+                .map_err(|_| "Lima's list of machines couldn't be read.".to_string())?;
             let machine = match item.status.as_str() {
                 "Running" => Machine::Running,
                 "Stopped" => Machine::Stopped,
                 _ => Machine::Broken,
             };
-            (item.name, machine)
+            Ok((item.name, machine))
         })
         .collect()
 }
@@ -141,13 +159,59 @@ mod tests {
             r#"{"name":"m-4d5e6f","status":"Stopped"}"#,
             "\n",
             r#"{"name":"m-000000","status":"Broken"}"#,
-            "\nnot json\n"
+            "\n"
         );
-        let list = parse_list(text);
+        let list = parse_list(text).unwrap();
         assert_eq!(list.len(), 3);
         assert_eq!(list["m-1a2b3c"], Machine::Running);
         assert_eq!(list["m-4d5e6f"], Machine::Stopped);
         assert_eq!(list["m-000000"], Machine::Broken);
+        assert_eq!(parse_list("").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_list_that_cant_be_read_isnt_taken_for_no_machines() {
+        assert!(parse_list("not json\n").is_err());
+        assert!(parse_list(concat!(r#"{"name":"m-1a2b3c","status":"Running"}"#, "\n{\"name\":")).is_err());
+        assert!(parse_list(r#"{"status":"Running"}"#).is_err());
+    }
+
+    /// A Lima whose limactl is a script printing `list` and exiting with `code`.
+    #[cfg(unix)]
+    fn fake_lima(name: &str, list: &str, code: i32) -> Lima {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-lima-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let limactl = dir.join("limactl");
+        std::fs::write(
+            &limactl,
+            format!("#!/bin/sh\nprintf '%s' '{list}'\necho 'level=fatal msg=\"no\"' >&2\nexit {code}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Lima::new(limactl, dir.join("home"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_is_gone_only_when_lima_says_so_and_its_folder_is_gone() {
+        let listed = fake_lima("listed", r#"{"name":"m-1","status":"Stopped"}"#, 0);
+        assert_eq!(listed.has("m-1"), Ok(true));
+        assert_eq!(listed.has("m-2"), Ok(false));
+
+        // Left out of the list, but its folder is still there.
+        std::fs::create_dir_all(listed.home.join("m-2")).unwrap();
+        assert_eq!(listed.has("m-2"), Ok(true));
+
+        // Lima didn't answer, or answered something unreadable: not "gone".
+        let failed = fake_lima("failed", "", 1);
+        let garbled = fake_lima("garbled", "oops", 0);
+        assert!(failed.has("m-1").is_err());
+        assert!(garbled.has("m-1").is_err());
+        for lima in [listed, failed, garbled] {
+            let _ = std::fs::remove_dir_all(lima.home.parent().unwrap());
+        }
     }
 
     #[test]

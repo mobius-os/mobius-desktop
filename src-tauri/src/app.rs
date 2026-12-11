@@ -64,6 +64,8 @@ pub struct LauncherState {
     pub local_sizes: Option<local::machine::SizeBounds>,
     /// The workspaces this computer hosts; filled in when published.
     pub local: Vec<local::LocalView>,
+    /// Why the last New workspace couldn't begin; filled in when published.
+    pub local_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -359,7 +361,14 @@ fn is_current(app: &AppHandle, label: &str) -> bool {
 
 pub fn spawn_open_workspace(app: &AppHandle, url: String) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { open_workspace(&app, url).await });
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, None).await });
+}
+
+/// Opens a workspace this computer hosts, unless Stop or Delete cancelled
+/// `ticket` before its view is in place.
+pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::OpenTicket) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, Some(ticket)).await });
 }
 
 /// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
@@ -369,7 +378,7 @@ fn bridge_script(origin: &str, can_dictate: bool) -> String {
         .replace("__CAN_DICTATE__", if can_dictate { "true" } else { "false" })
 }
 
-pub async fn open_workspace(app: &AppHandle, url: String) {
+pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>) {
     // A workspace this computer hosts is plain http on its loopback, and
     // signs people in itself: mobius.you has no hand-off for it.
     let hosted_here = local::origin_of(app, &url);
@@ -377,6 +386,16 @@ pub async fn open_workspace(app: &AppHandle, url: String) {
     let Some(window) = main_window(app) else { return };
     let token = desktop(app).lock().store.token();
     let Some(token) = token else { return signed_out(app, None) };
+    // Stop and Delete wait while the view is put in place, then close it; an
+    // open they cancelled first doesn't happen.
+    let hosting = app.state::<local::Hosting>();
+    let held = match &ticket {
+        Some(ticket) => match hosting.hold(ticket) {
+            Some(held) => Some(held),
+            None => return,
+        },
+        None => None,
+    };
     close_workspace(app);
 
     let id = next_id();
@@ -435,6 +454,7 @@ pub async fn open_workspace(app: &AppHandle, url: String) {
     }
     let _ = view.set_focus();
     menu::rebuild(app);
+    drop(held);
 
     if hosted_here.is_some() {
         platform::load_with_headers(&view, url, BTreeMap::new());
@@ -980,6 +1000,7 @@ pub fn publish(app: &AppHandle) {
             state.local_sizes = Some(local::size_bounds());
         }
         state.local = local::views(app);
+        state.local_error = local::create_failed(app);
     }
     let _ = app.emit_to(LAUNCHER, "state", state);
 }

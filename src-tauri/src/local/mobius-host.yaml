@@ -7,10 +7,13 @@
 # - nothing of the computer is shared with it (no folders), and only the
 #   workspace's own port is reachable, on this computer's loopback only: the
 #   agent's root stays inside the machine;
+# - the machine can't reach what listens on this computer's loopback (other
+#   local workspaces, and services that rely on loopback to stay private);
 # - Möbius runs as the same container as on a server, started by systemd in
 #   the background, so a slow first download never times out the start;
 # - its secret key is made inside the machine, once, and never leaves it.
-minimumLimaVersion: 2.0.0
+# 2.3: networkOpts.hostLoopback.
+minimumLimaVersion: 2.3.0
 
 base:
 - template:_images/debian-13
@@ -40,6 +43,12 @@ portForwards:
 - guestPortRange: [1, 65535]
   ignore: true
 
+networkOpts:
+  # Without this the machine reaches this computer's 127.0.0.1 through
+  # host.lima.internal. The workspace's own port still reaches it from this
+  # computer: Lima forwards it from the computer's side.
+  hostLoopback: false
+
 provision:
 # Runs at every boot, so every step is safe to repeat.
 - mode: system
@@ -62,9 +71,11 @@ provision:
       apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
     fi
 
-    # This workspace's settings, once.
+    # This workspace's settings, once. Not traced: the trace (in the boot
+    # log) would print the secret key.
     install -d -m 0700 /etc/mobius
     if [ ! -s /etc/mobius/desktop.env ]; then
+      set +x
       umask 077
       {
         echo "SECRET_KEY=$(openssl rand -hex 32)"
@@ -72,6 +83,7 @@ provision:
         echo "MOBIUS_IMAGE_PLATFORM=__IMAGE_PLATFORM__"
       } > /etc/mobius/desktop.env.new
       mv /etc/mobius/desktop.env.new /etc/mobius/desktop.env
+      set -x
     fi
 
     cat > /etc/mobius/compose.yml <<'COMPOSE'

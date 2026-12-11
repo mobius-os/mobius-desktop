@@ -41,7 +41,7 @@ Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
   (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
   interface, compiled by `build.rs` on a Mac.
 
-## Workspaces on this computer (Apple silicon Macs)
+## Workspaces on this computer (Apple silicon Macs, macOS 13 or later)
 
 Besides the workspaces of the account, the list has an **On this computer** section: New
 workspace runs Möbius on this Mac, in its own private Linux machine. It is the same Möbius
@@ -58,6 +58,8 @@ the Mac's own virtualization. Nothing has to be installed: the app ships Lima
   running when the app quits. Delete removes the machine and everything in the workspace.
 - For now the workspace is reachable from this Mac only and signs people in itself; a
   mobius.you address (phone, webhooks) is next.
+- It needs macOS 13 or later (Lima's Apple virtualization and Rosetta for Linux). On older
+  macOS, and on Intel Macs, the section isn't shown; the account's workspaces work as before.
 
 ## Limits (0.2.3)
 

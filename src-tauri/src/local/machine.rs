@@ -154,10 +154,28 @@ mod tests {
     }
 
     #[test]
+    fn the_machine_cant_reach_this_computers_loopback() {
+        let text = definition(Size::default_for(8), 41234);
+        assert!(text.contains("\nnetworkOpts:\n"));
+        assert!(text.contains("\n  hostLoopback: false\n"));
+        // Older Lima doesn't know the setting.
+        assert!(text.contains("\nminimumLimaVersion: 2.3.0\n"));
+    }
+
+    #[test]
     fn the_secret_key_is_made_inside_the_machine_once() {
         let text = definition(Size::default_for(8), 41234);
         assert!(text.contains("if [ ! -s /etc/mobius/desktop.env ]"));
         assert!(text.contains("SECRET_KEY=$(openssl rand -hex 32)"));
+    }
+
+    #[test]
+    fn the_secret_key_is_never_traced_into_the_boot_log() {
+        let text = definition(Size::default_for(8), 41234);
+        let made = text.find("SECRET_KEY=$(openssl").unwrap();
+        let off = text[..made].rfind("set +x").expect("tracing is turned off before the key is made");
+        // Nothing turns it back on in between.
+        assert!(!text[off..made].contains("set -x") && !text[off..made].contains("set -eux"));
     }
 
     #[test]

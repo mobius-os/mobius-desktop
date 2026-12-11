@@ -73,21 +73,41 @@ impl Store {
 
     /// Saves `value` under `key`; None forgets it.
     pub fn set<T: Serialize>(&mut self, key: &str, value: Option<T>) {
+        self.put(key, value);
+        let _ = self.write();
+    }
+
+    /// Like `set`, for what must not be lost: when the settings file can't be
+    /// written, nothing changes, in memory either, and the reason is returned.
+    pub fn try_set<T: Serialize>(&mut self, key: &str, value: Option<T>) -> Result<(), String> {
+        let before = self.settings.get(key).cloned();
+        self.put(key, value);
+        self.write().map_err(|error| {
+            match before {
+                Some(before) => self.settings.insert(key.to_string(), before),
+                None => self.settings.remove(key),
+            };
+            format!("Couldn't save the app's settings: {error}")
+        })
+    }
+
+    fn put<T: Serialize>(&mut self, key: &str, value: Option<T>) {
         match value.and_then(|value| serde_json::to_value(value).ok()) {
             Some(Value::Null) | None => self.settings.remove(key),
             Some(value) => self.settings.insert(key.to_string(), value),
         };
-        self.write();
     }
 
-    fn write(&self) {
-        let Some(dir) = self.settings_file.parent() else { return };
-        let _ = fs::create_dir_all(dir);
+    fn write(&self) -> std::io::Result<()> {
+        let Some(dir) = self.settings_file.parent() else { return Ok(()) };
+        fs::create_dir_all(dir)?;
         let temp = self.settings_file.with_extension(format!("{}.tmp", std::process::id()));
         let text = serde_json::to_string_pretty(&self.settings).unwrap_or_default();
-        if write_private(&temp, &text).is_ok() {
-            let _ = fs::rename(&temp, &self.settings_file);
+        let written = write_private(&temp, &text).and_then(|()| fs::rename(&temp, &self.settings_file));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
         }
+        written
     }
 
     /// Reads the saved token once at startup; afterwards it is `token()`.
@@ -113,7 +133,7 @@ impl Store {
         for key in ["account", "lastWorkspace", "workspaces"] {
             self.settings.remove(key);
         }
-        self.write();
+        let _ = self.write();
     }
 }
 
@@ -187,6 +207,24 @@ mod tests {
         let again = Store::new(dir.clone(), Box::new(vault));
         assert_eq!(again.get::<String>("lastWorkspace"), None);
         assert!(again.get::<Value>("windowBounds").is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_must_not_be_lost_is_only_kept_once_it_is_on_disk() {
+        let dir = temp_dir("unwritable");
+        // A file where the settings folder should be: nothing can be written.
+        fs::write(&dir, "").unwrap();
+        let mut store = Store::new(dir.join("inner"), Box::new(Memory::default()));
+        assert!(store.try_set("localWorkspaces", Some(vec!["a"])).is_err());
+        assert_eq!(store.get::<Vec<String>>("localWorkspaces"), None);
+        let _ = fs::remove_file(&dir);
+
+        let dir = temp_dir("writable");
+        let mut store = Store::new(dir.clone(), Box::new(Memory::default()));
+        store.try_set("localWorkspaces", Some(vec!["a"])).unwrap();
+        let again = Store::new(dir.clone(), Box::new(Memory::default()));
+        assert_eq!(again.get::<Vec<String>>("localWorkspaces"), Some(vec!["a".to_string()]));
         let _ = fs::remove_dir_all(dir);
     }
 

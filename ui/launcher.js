@@ -59,6 +59,8 @@ function render(state) {
 
   $('local').hidden = !state.localAvailable && local.length === 0
   $('new-local').hidden = !state.localAvailable
+  $('local-error').hidden = !state.localError
+  $('local-error').textContent = state.localError || ''
   $('local-list').replaceChildren(...local.map(localRow))
 }
 
@@ -85,6 +87,7 @@ function localRow(workspace) {
   detail.textContent = workspace.detail || workspace.url.replace(/^http:\/\//, '').replace(/\/$/, '')
   info.append(title, detail)
   if (workspace.setupCode) info.append(setupCode(workspace))
+  else if (workspace.setupUnknown) info.append(setupUnknown(workspace))
   const status = document.createElement('span')
   status.className = `status ${workspace.status}`
   status.textContent = LOCAL_STATUS[workspace.status] || ''
@@ -146,6 +149,31 @@ function setupCode(workspace) {
   hint.className = 'hint'
   hint.textContent = 'Open the workspace and enter this code to create your account. It works once.'
   box.append(line, hint)
+  return box
+}
+
+// Möbius didn't say whether the workspace has its owner, or its code couldn't
+// be read: it doesn't open by itself until that is known.
+function setupUnknown(workspace) {
+  const box = document.createElement('div')
+  box.className = 'setup-code'
+  const line = document.createElement('div')
+  line.className = 'setup-code-line'
+  const text = document.createElement('span')
+  text.textContent = "Couldn't check whether this workspace has its account yet."
+  const retry = document.createElement('button')
+  retry.type = 'button'
+  retry.className = 'ghost small'
+  retry.textContent = 'Check again'
+  retry.addEventListener('click', (event) => {
+    event.stopPropagation()
+    window.desktop.local(workspace.id, 'check-setup')
+    retry.textContent = 'Checking…'
+    retry.disabled = true
+  })
+  retry.addEventListener('keydown', (event) => event.stopPropagation())
+  line.append(text, retry)
+  box.append(line)
   return box
 }
 
