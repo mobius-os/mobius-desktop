@@ -9,7 +9,8 @@
 //! For now a local workspace is reachable on this computer only, at
 //! http://127.0.0.1:<port>, and signs people in itself. Möbius creates its
 //! owner only with the one-time setup code it saves in its data folder, so
-//! until then the start screen shows that code (`setup_code`). Reaching it from
+//! until then the start screen shows that code (`Setup`), and a workspace
+//! opens by itself only once Möbius says it has its owner. Reaching it from
 //! a phone comes with its mobius.you address.
 
 pub mod lima;
@@ -61,6 +62,39 @@ pub struct LocalView {
     /// The one-time code Möbius asks for to create the workspace's owner,
     /// while it has none.
     pub setup_code: Option<String>,
+    /// Whether it couldn't be told if the workspace has its owner yet, or its
+    /// setup code couldn't be read: the start screen offers to check again.
+    pub setup_unknown: bool,
+}
+
+/// What the app knows of a running workspace's owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Setup {
+    /// Möbius said it has its owner. It keeps one, so this stays.
+    Done,
+    /// Möbius waits for its owner, who needs this one-time code.
+    Code(String),
+    /// Möbius didn't answer, or its code couldn't be read.
+    Unknown,
+}
+
+impl Setup {
+    /// Whether asking again needs the setup code read: Möbius waits for its
+    /// owner and the code isn't known yet.
+    fn needs_code(before: Option<&Setup>, answer: Option<bool>) -> bool {
+        answer == Some(true) && !matches!(before, Some(Setup::Done | Setup::Code(_)))
+    }
+
+    /// What is known after asking Möbius again: `answer` is whether it waits
+    /// for its owner (None: no answer), `code` the setup code if it was read.
+    fn next(before: Option<&Setup>, answer: Option<bool>, code: Option<String>) -> Setup {
+        match (before, answer) {
+            (Some(Setup::Done), _) | (_, Some(false)) => Setup::Done,
+            (Some(Setup::Code(code)), _) => Setup::Code(code.clone()),
+            (_, Some(true)) => code.map_or(Setup::Unknown, Setup::Code),
+            (_, None) => Setup::Unknown,
+        }
+    }
 }
 
 /// Something under way for one workspace, or how its last attempt failed.
@@ -75,8 +109,8 @@ pub struct Hosting {
     lima: Option<Lima>,
     phases: Mutex<HashMap<String, Phase>>,
     machines: Mutex<HashMap<String, Machine>>,
-    /// Setup codes of the workspaces that have no owner yet, by workspace id.
-    setup_codes: Mutex<HashMap<String, String>>,
+    /// What is known of each running workspace's owner, by workspace id.
+    setup: Mutex<HashMap<String, Setup>>,
     /// Why the last New workspace couldn't begin, until the next one.
     create_failed: Mutex<Option<String>>,
     /// How many times Stop or Delete began for each workspace: an open
@@ -107,7 +141,7 @@ impl Hosting {
             lima,
             phases: Mutex::default(),
             machines: Mutex::default(),
-            setup_codes: Mutex::default(),
+            setup: Mutex::default(),
             create_failed: Mutex::default(),
             stops: Mutex::default(),
             installing: Mutex::default(),
@@ -126,8 +160,8 @@ impl Hosting {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn setup_codes(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.setup_codes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn setup(&self) -> std::sync::MutexGuard<'_, HashMap<String, Setup>> {
+        self.setup.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn create_failed(&self) -> std::sync::MutexGuard<'_, Option<String>> {
@@ -161,10 +195,11 @@ impl Hosting {
         (stops == ticket.stops).then_some(installing)
     }
 
-    /// Whether `id` may open by itself once Möbius answers: not while the
-    /// start screen shows its setup code, which has to be seen first.
+    /// Whether `id` may open by itself once Möbius answers: only once Möbius
+    /// said it has its owner. Otherwise the start screen shows its setup code,
+    /// which has to be seen first, or offers to check again.
     fn opens_when_ready(&self, id: &str) -> bool {
-        !self.setup_codes().contains_key(id)
+        self.setup().get(id) == Some(&Setup::Done)
     }
 
     /// Marks `id` busy unless something is already under way for it.
@@ -256,14 +291,18 @@ pub fn views(app: &AppHandle) -> Vec<LocalView> {
     let hosting = hosting(app);
     let phases = hosting.phases().clone();
     let machines = hosting.machines().clone();
-    let codes = hosting.setup_codes().clone();
+    let setup = hosting.setup().clone();
     registry(app)
         .into_iter()
         .map(|item| {
             let mut shown = view(&item, phases.get(&item.id), machines.get(&item.machine));
             // Only while Möbius is up to ask for it.
             if shown.status == "running" {
-                shown.setup_code = codes.get(&item.id).cloned();
+                match setup.get(&item.id) {
+                    Some(Setup::Code(code)) => shown.setup_code = Some(code.clone()),
+                    Some(Setup::Unknown) => shown.setup_unknown = true,
+                    Some(Setup::Done) | None => {}
+                }
             }
             shown
         })
@@ -279,7 +318,7 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         (None, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
         (None, None) => ("failed", Some("Its Linux machine is missing.".into())),
     };
-    LocalView { id: item.id.clone(), name: item.name.clone(), url: item.url(), status, detail, setup_code: None }
+    LocalView { id: item.id.clone(), name: item.name.clone(), url: item.url(), status, detail, setup_code: None, setup_unknown: false }
 }
 
 /// The id of the workspace this computer hosts at `url`, if any.
@@ -315,13 +354,11 @@ async fn refresh(app: &AppHandle) {
         let machines = hosting(app).machines().clone();
         registry(app).into_iter().filter(|item| machines.get(&item.machine) == Some(&Machine::Running)).collect()
     };
-    let mut any = false;
     for item in &running {
-        any |= update_setup_code(app, item).await;
+        update_setup(app, item).await;
     }
-    if any {
-        changed(app);
-    }
+    // Always, so the start screen's Check again hears back.
+    changed(app);
 }
 
 /// Whether Möbius in the workspace still waits for its owner; None when it
@@ -342,28 +379,24 @@ async fn needs_owner(port: u16) -> Option<bool> {
     Some(!status.configured)
 }
 
-/// Reads the workspace's setup code while it has no owner and forgets it once
-/// it has one. Returns whether what the start screen shows changed.
-async fn update_setup_code(app: &AppHandle, item: &LocalWorkspace) -> bool {
-    match needs_owner(item.port).await {
-        Some(false) => hosting(app).setup_codes().remove(&item.id).is_some(),
-        Some(true) if !hosting(app).setup_codes().contains_key(&item.id) => {
-            let machine_name = item.machine.clone();
-            // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
-            let read = blocking_value(app, move |lima| {
-                lima.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
-            })
-            .await;
-            match read.ok().and_then(|text| setup_code(&text)) {
-                Some(code) => {
-                    hosting(app).setup_codes().insert(item.id.clone(), code);
-                    true
-                }
-                None => false,
-            }
-        }
-        _ => false,
-    }
+/// Asks Möbius whether the workspace has its owner, and reads its setup code
+/// while it hasn't.
+async fn update_setup(app: &AppHandle, item: &LocalWorkspace) {
+    let answer = needs_owner(item.port).await;
+    let before = hosting(app).setup().get(&item.id).cloned();
+    let code = if Setup::needs_code(before.as_ref(), answer) {
+        let machine_name = item.machine.clone();
+        // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
+        let read = blocking_value(app, move |lima| {
+            lima.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
+        })
+        .await;
+        read.ok().and_then(|text| setup_code(&text))
+    } else {
+        None
+    };
+    let now = Setup::next(before.as_ref(), answer, code);
+    hosting(app).setup().insert(item.id.clone(), now);
 }
 
 /// The code as Möbius saved it (XXXX-XXXX-XXXX-XXXX), or None for anything else.
@@ -378,7 +411,7 @@ fn setup_code(text: &str) -> Option<String> {
 /// Puts a workspace's setup code on the Mac's clipboard.
 pub fn copy_setup_code(app: &AppHandle, id: &str) {
     use std::io::Write;
-    let Some(code) = hosting(app).setup_codes().get(id).cloned() else { return };
+    let Some(Setup::Code(code)) = hosting(app).setup().get(id).cloned() else { return };
     let copied = std::process::Command::new("/usr/bin/pbcopy")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -620,7 +653,7 @@ async fn delete(app: &AppHandle, id: &str) {
         })
     });
     if result.is_ok() {
-        hosting(app).setup_codes().remove(id);
+        hosting(app).setup().remove(id);
     }
     hosting(app).end(id, result);
     refresh(app).await;
@@ -704,14 +737,38 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_waits_while_its_setup_code_is_shown() {
+    fn a_workspace_opens_by_itself_only_once_it_has_its_owner() {
         let hosting = Hosting::with(None);
-        assert!(hosting.opens_when_ready("a"));
-        hosting.setup_codes().insert("a".into(), "ABCD-EF23-GHJK-4567".into());
+        // Not asked yet, Möbius didn't answer, or its code is shown.
         assert!(!hosting.opens_when_ready("a"));
-        assert!(hosting.opens_when_ready("b"));
-        hosting.setup_codes().remove("a");
+        hosting.setup().insert("a".into(), Setup::Unknown);
+        assert!(!hosting.opens_when_ready("a"));
+        hosting.setup().insert("a".into(), Setup::Code("ABCD-EF23-GHJK-4567".into()));
+        assert!(!hosting.opens_when_ready("a"));
+        hosting.setup().insert("a".into(), Setup::Done);
         assert!(hosting.opens_when_ready("a"));
+        assert!(!hosting.opens_when_ready("b"));
+    }
+
+    #[test]
+    fn an_owner_is_known_only_from_mobiuss_own_answer() {
+        let code = || Some("ABCD-EF23-GHJK-4567".to_string());
+        // No answer, or the code couldn't be read: unknown, not "has its owner".
+        assert_eq!(Setup::next(None, None, None), Setup::Unknown);
+        assert_eq!(Setup::next(None, Some(true), None), Setup::Unknown);
+        assert_eq!(Setup::next(None, Some(true), code()), Setup::Code(code().unwrap()));
+        assert_eq!(Setup::next(Some(&Setup::Unknown), Some(false), None), Setup::Done);
+        // A code once read stays until Möbius says it has its owner.
+        let shown = Setup::Code(code().unwrap());
+        assert_eq!(Setup::next(Some(&shown), None, None), shown);
+        assert_eq!(Setup::next(Some(&shown), Some(false), None), Setup::Done);
+        // Möbius keeps its owner: a later timeout doesn't hide that.
+        assert_eq!(Setup::next(Some(&Setup::Done), None, None), Setup::Done);
+        // The code is read only while it's needed and missing.
+        assert!(Setup::needs_code(None, Some(true)));
+        assert!(Setup::needs_code(Some(&Setup::Unknown), Some(true)));
+        assert!(!Setup::needs_code(Some(&shown), Some(true)));
+        assert!(!Setup::needs_code(None, None));
     }
 
     #[test]
