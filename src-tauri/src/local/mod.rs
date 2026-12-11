@@ -108,7 +108,7 @@ pub struct Hosting {
     /// None where the app can't host workspaces (see `hosting_lima`).
     lima: Option<Lima>,
     phases: Mutex<HashMap<String, Phase>>,
-    machines: Mutex<HashMap<String, Machine>>,
+    machines: Mutex<Inventory>,
     /// What is known of each running workspace's owner, by workspace id.
     setup: Mutex<HashMap<String, Setup>>,
     /// Why the last New workspace couldn't begin, until the next one.
@@ -121,6 +121,48 @@ pub struct Hosting {
     /// and Delete to cancel opens. Never taken on the main thread, which
     /// installs the view while it is held.
     installing: Mutex<()>,
+}
+
+/// What Lima said about the machines, kept in order: a look at Lima that began
+/// before a newer look, or before the app's own Start or Stop, never replaces
+/// what that newer one said (looks can fail or finish out of order).
+#[derive(Debug, Default)]
+struct Inventory {
+    machines: HashMap<String, Machine>,
+    /// The last number given to a look or a change of the app's own.
+    issued: u64,
+    /// The number of what `machines` holds.
+    kept: u64,
+}
+
+impl Inventory {
+    /// A number for a look at Lima about to begin.
+    fn look(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued
+    }
+
+    /// Lima's list from look `number`, unless something newer is already kept.
+    fn keep_list(&mut self, number: u64, machines: HashMap<String, Machine>) -> bool {
+        if number <= self.kept {
+            return false;
+        }
+        self.machines = machines;
+        self.kept = number;
+        true
+    }
+
+    /// What the app itself just did to a machine (it started or stopped):
+    /// newer than any look already under way.
+    fn keep_change(&mut self, name: &str, machine: Machine) {
+        self.issued += 1;
+        self.kept = self.issued;
+        self.machines.insert(name.to_string(), machine);
+    }
+
+    fn get(&self, name: &str) -> Option<Machine> {
+        self.machines.get(name).copied()
+    }
 }
 
 /// An open promised by Start, Create or a click, good until Stop or Delete
@@ -156,7 +198,7 @@ impl Hosting {
         self.phases.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn machines(&self) -> std::sync::MutexGuard<'_, HashMap<String, Machine>> {
+    fn machines(&self) -> std::sync::MutexGuard<'_, Inventory> {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -214,6 +256,16 @@ impl Hosting {
     /// which has to be seen first, or offers to check again.
     fn opens_when_ready(&self, id: &str) -> bool {
         self.setup().get(id) == Some(&Setup::Done)
+    }
+
+    /// How a click on Open may go now: None while something is under way for
+    /// the workspace (a Stop, say: the start screen may not show it yet),
+    /// otherwise whether its machine is running, as last kept.
+    fn admit_open(&self, id: &str, machine: &str) -> Option<bool> {
+        if matches!(self.phases().get(id), Some(Phase::Busy { .. })) {
+            return None;
+        }
+        Some(self.machines().get(machine) == Some(Machine::Running))
     }
 
     /// Marks `id` busy unless something is already under way for it.
@@ -304,7 +356,7 @@ pub fn create_failed(app: &AppHandle) -> Option<String> {
 pub fn views(app: &AppHandle) -> Vec<LocalView> {
     let hosting = hosting(app);
     let phases = hosting.phases().clone();
-    let machines = hosting.machines().clone();
+    let machines = hosting.machines().machines.clone();
     let setup = hosting.setup().clone();
     registry(app)
         .into_iter()
@@ -368,12 +420,14 @@ pub fn spawn_refresh(app: &AppHandle) {
 
 async fn refresh(app: &AppHandle) {
     let Some(lima) = hosting(app).lima.clone() else { return };
+    let look = hosting(app).machines().look();
     if let Ok(Ok(machines)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
-        *hosting(app).machines() = machines;
-        changed(app);
+        if hosting(app).machines().keep_list(look, machines) {
+            changed(app);
+        }
     }
     let running: Vec<LocalWorkspace> = {
-        let machines = hosting(app).machines().clone();
+        let machines = hosting(app).machines().machines.clone();
         registry(app).into_iter().filter(|item| machines.get(&item.machine) == Some(&Machine::Running)).collect()
     };
     for item in &running {
@@ -525,6 +579,9 @@ async fn create(app: &AppHandle, name: String) {
         changed(app);
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if result.is_ok() {
+            hosting(app).machines().keep_change(&item.machine, Machine::Running);
+        }
     }
     if result.is_ok() {
         hosting(app).step(&id, "creating", "Downloading Möbius. The first time takes several minutes…");
@@ -561,7 +618,7 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let Some(item) = find(app, id) else { return };
     // What Lima says now, not at the last look: a running machine isn't started again.
     refresh(app).await;
-    let running = hosting(app).machines().get(&item.machine) == Some(&Machine::Running);
+    let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
     }
@@ -571,6 +628,9 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     if !running {
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if result.is_ok() {
+            hosting(app).machines().keep_change(&item.machine, Machine::Running);
+        }
     }
     if result.is_ok() {
         result = wait_ready(item.port, READY_WITHIN).await;
@@ -587,11 +647,13 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
 /// Opens a local workspace, starting it first when it isn't running.
 pub fn open(app: &AppHandle, id: &str) {
     let Some(item) = find(app, id) else { return };
-    let running = hosting(app).machines().get(&item.machine) == Some(&Machine::Running);
-    if running {
-        app::spawn_open_local_workspace(app, item.url(), hosting(app).ticket(id));
-    } else {
-        spawn_start(app, id.to_string(), true);
+    // Taken first: a Stop or Delete that begins after it cancels it; one that
+    // began before is still under way, or has kept its result, below.
+    let ticket = hosting(app).ticket(id);
+    match hosting(app).admit_open(id, &item.machine) {
+        Some(true) => app::spawn_open_local_workspace(app, item.url(), ticket),
+        Some(false) => spawn_start(app, id.to_string(), true),
+        None => {}
     }
 }
 
@@ -611,6 +673,11 @@ async fn stop(app: &AppHandle, id: &str) {
     changed(app);
     let machine_name = item.machine.clone();
     let result = blocking(app, move |lima| lima.stop(&machine_name)).await;
+    // Kept before the row stops being busy, so no older or failed look at
+    // Lima can show it running again.
+    if result.is_ok() {
+        hosting(app).machines().keep_change(&item.machine, Machine::Stopped);
+    }
     hosting(app).end(id, result);
     refresh(app).await;
 }
@@ -800,6 +867,47 @@ mod tests {
         assert_eq!(setup_code("cat: /data/setup-code: No such file or directory"), None);
         assert_eq!(setup_code("abcd-ef23-ghjk-4567"), None);
         assert_eq!(setup_code("ABCD-EF23-GHJK"), None);
+    }
+
+    #[test]
+    fn a_look_at_lima_from_before_stop_doesnt_bring_it_back() {
+        let mut inventory = Inventory::default();
+        let running = HashMap::from([("m-1".to_string(), Machine::Running)]);
+        let first = inventory.look();
+        assert!(inventory.keep_list(first, running.clone()));
+
+        // A refresh (the window got focus) begins, then Stop finishes.
+        let before_stop = inventory.look();
+        inventory.keep_change("m-1", Machine::Stopped);
+        // Stop's own refresh fails: nothing is kept, Stopped stays.
+        let _failed = inventory.look();
+        assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
+        // The earlier refresh then succeeds, late: it's dropped.
+        assert!(!inventory.keep_list(before_stop, running.clone()));
+        assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
+
+        // A look begun after Stop counts.
+        let stopped = HashMap::from([("m-1".to_string(), Machine::Stopped)]);
+        let after = inventory.look();
+        let later = inventory.look();
+        assert!(inventory.keep_list(later, stopped));
+        // Two looks finishing out of order: the older one doesn't win either.
+        assert!(!inventory.keep_list(after, running));
+        assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
+    }
+
+    #[test]
+    fn open_follows_what_stop_kept_not_the_rows_on_screen() {
+        let hosting = Hosting::with(None);
+        hosting.machines().keep_change("m-a", Machine::Running);
+        assert_eq!(hosting.admit_open("a", "m-a"), Some(true));
+        // While Stop is under way, a click opens nothing.
+        assert!(hosting.begin("a", "stopping", "Stopping…"));
+        assert_eq!(hosting.admit_open("a", "m-a"), None);
+        // Once it's done, Open starts the machine again instead of showing it stopped.
+        hosting.machines().keep_change("m-a", Machine::Stopped);
+        hosting.end("a", Ok(()));
+        assert_eq!(hosting.admit_open("a", "m-a"), Some(false));
     }
 
     #[test]
