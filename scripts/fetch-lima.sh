@@ -3,7 +3,9 @@
 # release, checked against its published checksum, with limactl signed for
 # Apple's virtualization (Lima runs each local workspace's Linux machine; see
 # src-tauri/src/local/). Tauri runs this before every Mac build and `npm start`
-# (tauri.macos.conf.json); it does nothing when the right version is there.
+# (tauri.macos.conf.json), and waits for it: the build copies these files next
+# to the app (beside the executable under `npm start`, where the app looks in
+# development). It does nothing when the right version is there.
 #
 # APPLE_SIGNING_IDENTITY signs limactl with that identity (a Developer ID for
 # releases); without it, limactl is signed ad hoc, which runs on this Mac.
