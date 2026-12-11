@@ -499,6 +499,10 @@ fn workspace_view(
         .initialization_script(bridge_script(origin, native::dictation::available()))
         .background_color(BLACK)
         .devtools(true)
+        // Files dropped on the page reach it as the web's own drop events, as
+        // in a browser (attaching to a message); Tauri would keep them itself.
+        // A drop the page ignores doesn't navigate: `file:` is refused below.
+        .disable_drag_drop_handler()
         // The page's own rule is applied here on Windows, and when its
         // response arrives elsewhere (platform::guard_main_frame).
         .on_navigation(
