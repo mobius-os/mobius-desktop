@@ -58,7 +58,9 @@ function render(state) {
   list.replaceChildren(...state.workspaces.map(row))
 
   $('local').hidden = !state.localAvailable && local.length === 0
-  $('new-local').hidden = !state.localAvailable
+  // An open form stays authoritative: a refresh must not offer New workspace
+  // again, which would reset the sizes being chosen.
+  $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
   $('local-error').hidden = !state.localError
   $('local-error').textContent = state.localError || ''
   $('local-list').replaceChildren(...local.map(localRow))
@@ -233,6 +235,8 @@ function prepareResource(id, rangeId, bound, unitRange) {
 }
 
 function openNewLocal() {
+  // Sizes are seeded only when a closed form opens, never over a draft.
+  if (!$('new-local-form').hidden) return
   if (sizeBounds) {
     prepareResource('new-local-cpus', 'new-local-cpus-range',
       { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, false)
