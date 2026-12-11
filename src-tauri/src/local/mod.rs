@@ -104,6 +104,12 @@ impl Hosting {
         self.setup_codes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether `id` may open by itself once Möbius answers: not while the
+    /// start screen shows its setup code, which has to be seen first.
+    fn opens_when_ready(&self, id: &str) -> bool {
+        !self.setup_codes().contains_key(id)
+    }
+
     /// Marks `id` busy unless something is already under way for it.
     fn begin(&self, id: &str, status: &'static str, detail: &str) -> bool {
         let mut phases = self.phases();
@@ -379,8 +385,7 @@ async fn create(app: &AppHandle, name: String) {
     let ready = result.is_ok();
     hosting(app).end(&id, result);
     refresh(app).await;
-    let code_shown = hosting(app).setup_codes().contains_key(&id);
-    if ready && !code_shown {
+    if ready && hosting(app).opens_when_ready(&id) {
         app::spawn_open_workspace(app, item.url());
     }
 }
@@ -396,7 +401,8 @@ fn clean_name(name: &str) -> String {
     }
 }
 
-/// Starts a stopped workspace, then opens it if `open`.
+/// Starts a stopped workspace, then opens it if `open`, unless its setup code
+/// has to be seen first.
 pub fn spawn_start(app: &AppHandle, id: String, open: bool) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move { start(&app, &id, open).await });
@@ -422,7 +428,8 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let ready = result.is_ok();
     hosting(app).end(id, result);
     refresh(app).await;
-    if ready && open {
+    // Also the last workspace, reopened at launch.
+    if ready && open && hosting(app).opens_when_ready(id) {
         app::spawn_open_workspace(app, item.url());
     }
 }
@@ -553,6 +560,17 @@ mod tests {
         hosting.end("a", Err("broke".into()));
         // A failed attempt doesn't block a retry.
         assert!(hosting.begin("a", "starting", "Starting…"));
+    }
+
+    #[test]
+    fn a_workspace_waits_while_its_setup_code_is_shown() {
+        let hosting = Hosting::with(None);
+        assert!(hosting.opens_when_ready("a"));
+        hosting.setup_codes().insert("a".into(), "ABCD-EF23-GHJK-4567".into());
+        assert!(!hosting.opens_when_ready("a"));
+        assert!(hosting.opens_when_ready("b"));
+        hosting.setup_codes().remove("a");
+        assert!(hosting.opens_when_ready("a"));
     }
 
     #[test]
