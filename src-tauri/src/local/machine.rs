@@ -98,6 +98,15 @@ mod tests {
     }
 
     #[test]
+    fn the_secret_key_is_never_traced_into_the_boot_log() {
+        let text = definition(Size::default_for(8), 41234);
+        let made = text.find("SECRET_KEY=$(openssl").unwrap();
+        let off = text[..made].rfind("set +x").expect("tracing is turned off before the key is made");
+        // Nothing turns it back on in between.
+        assert!(!text[off..made].contains("set -x") && !text[off..made].contains("set -eux"));
+    }
+
+    #[test]
     fn the_machine_takes_at_most_half_the_processors() {
         assert_eq!(Size::default_for(16).cpus, 4);
         assert_eq!(Size::default_for(6).cpus, 3);

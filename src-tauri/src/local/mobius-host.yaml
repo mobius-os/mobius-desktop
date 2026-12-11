@@ -71,9 +71,11 @@ provision:
       apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
     fi
 
-    # This workspace's settings, once.
+    # This workspace's settings, once. Not traced: the trace (in the boot
+    # log) would print the secret key.
     install -d -m 0700 /etc/mobius
     if [ ! -s /etc/mobius/desktop.env ]; then
+      set +x
       umask 077
       {
         echo "SECRET_KEY=$(openssl rand -hex 32)"
@@ -81,6 +83,7 @@ provision:
         echo "MOBIUS_IMAGE_PLATFORM=__IMAGE_PLATFORM__"
       } > /etc/mobius/desktop.env.new
       mv /etc/mobius/desktop.env.new /etc/mobius/desktop.env
+      set -x
     fi
 
     cat > /etc/mobius/compose.yml <<'COMPOSE'
