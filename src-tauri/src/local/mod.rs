@@ -133,10 +133,13 @@ impl Hosting {
     }
 }
 
-/// Apple silicon Macs, with the app's own Lima. Development builds can point
-/// MOBIUS_LIMACTL at another limactl.
+/// Lima's Apple virtualization (vmType vz) and Rosetta for Linux need macOS 13.
+const MACOS_MIN: u32 = 13;
+
+/// Apple silicon Macs on macOS 13 or later, with the app's own Lima.
+/// Development builds can point MOBIUS_LIMACTL at another limactl.
 fn hosting_lima(app: &AppHandle) -> Option<Lima> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || macos_major()? < MACOS_MIN {
         return None;
     }
     let bundled = app.path().resource_dir().ok().map(|dir| dir.join("lima/bin/limactl"));
@@ -147,6 +150,16 @@ fn hosting_lima(app: &AppHandle) -> Option<Lima> {
     }?;
     let home = app.path().home_dir().ok()?.join(".mobius-desktop/lima");
     limactl.is_file().then(|| Lima::new(limactl, home))
+}
+
+/// The Mac's major version (13 for macOS 13.6), as `sw_vers` reports it.
+fn macos_major() -> Option<u32> {
+    let output = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
+    major_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn major_version(text: &str) -> Option<u32> {
+    text.trim().split('.').next()?.parse().ok()
 }
 
 fn hosting(app: &AppHandle) -> tauri::State<'_, Hosting> {
@@ -580,6 +593,14 @@ mod tests {
         assert_eq!(setup_code("cat: /data/setup-code: No such file or directory"), None);
         assert_eq!(setup_code("abcd-ef23-ghjk-4567"), None);
         assert_eq!(setup_code("ABCD-EF23-GHJK"), None);
+    }
+
+    #[test]
+    fn hosting_needs_macos_13() {
+        assert_eq!(major_version("13.6.1\n"), Some(13));
+        assert_eq!(major_version("26.1"), Some(26));
+        assert!(major_version("12.7.6").unwrap() < MACOS_MIN);
+        assert_eq!(major_version(""), None);
     }
 
     #[test]
