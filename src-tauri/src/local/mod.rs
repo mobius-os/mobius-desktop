@@ -195,6 +195,20 @@ impl Hosting {
         (stops == ticket.stops).then_some(installing)
     }
 
+    /// Records what one check learned, against what is known now rather than
+    /// when the check began: checks overlap (refresh, Check again, Start), and
+    /// one that waited on reading the code mustn't undo a newer answer.
+    /// Nothing is kept for a workspace that no longer `exists` (Delete removes
+    /// its entry after forgetting it, so asking under the lock leaves none).
+    fn settle_setup(&self, id: &str, answer: Option<bool>, code: Option<String>, exists: impl FnOnce() -> bool) {
+        let mut setup = self.setup();
+        if !exists() {
+            return;
+        }
+        let now = Setup::next(setup.get(id), answer, code);
+        setup.insert(id.to_string(), now);
+    }
+
     /// Whether `id` may open by itself once Möbius answers: only once Möbius
     /// said it has its owner. Otherwise the start screen shows its setup code,
     /// which has to be seen first, or offers to check again.
@@ -403,8 +417,7 @@ async fn update_setup(app: &AppHandle, item: &LocalWorkspace) {
     } else {
         None
     };
-    let now = Setup::next(before.as_ref(), answer, code);
-    hosting(app).setup().insert(item.id.clone(), now);
+    hosting(app).settle_setup(&item.id, answer, code, || find(app, &item.id).is_some());
 }
 
 /// The code as Möbius saved it (XXXX-XXXX-XXXX-XXXX), or None for anything else.
@@ -787,6 +800,31 @@ mod tests {
         assert_eq!(setup_code("cat: /data/setup-code: No such file or directory"), None);
         assert_eq!(setup_code("abcd-ef23-ghjk-4567"), None);
         assert_eq!(setup_code("ABCD-EF23-GHJK"), None);
+    }
+
+    #[test]
+    fn a_late_code_read_doesnt_undo_a_newer_owner() {
+        let hosting = Hosting::with(None);
+        let code = || Some("ABCD-EF23-GHJK-4567".to_string());
+        // A check sees no owner yet and starts reading the code…
+        assert!(Setup::needs_code(hosting.setup().get("a"), Some(true)));
+        // …meanwhile another check hears the owner now exists…
+        hosting.settle_setup("a", Some(false), None, || true);
+        // …then the first one finishes, with the code or without it.
+        hosting.settle_setup("a", Some(true), code(), || true);
+        assert_eq!(hosting.setup().get("a"), Some(&Setup::Done));
+        hosting.settle_setup("a", Some(true), None, || true);
+        assert_eq!(hosting.setup().get("a"), Some(&Setup::Done));
+        assert!(hosting.opens_when_ready("a"));
+
+        // A code another check already read is kept, not reset to unknown.
+        hosting.settle_setup("b", Some(true), code(), || true);
+        hosting.settle_setup("b", None, None, || true);
+        assert_eq!(hosting.setup().get("b"), Some(&Setup::Code(code().unwrap())));
+
+        // A check that ends after Delete keeps nothing.
+        hosting.settle_setup("c", Some(true), code(), || false);
+        assert_eq!(hosting.setup().get("c"), None);
     }
 
     #[test]
