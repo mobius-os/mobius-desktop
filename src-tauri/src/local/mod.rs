@@ -344,14 +344,21 @@ fn new_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Creates a workspace on this computer and opens it once Möbius answers,
-/// unless its setup code has to be copied first: then the start screen shows it.
-pub fn spawn_create(app: &AppHandle, name: String) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move { create(&app, name).await });
+/// The sizes a new local workspace may take on this computer, and the one the
+/// start screen proposes (ui/launcher.js shows these as the form's limits).
+pub fn size_bounds() -> machine::SizeBounds {
+    machine::SizeBounds::for_host()
 }
 
-async fn create(app: &AppHandle, name: String) {
+/// Creates a workspace on this computer at the chosen `size` and opens it once
+/// Möbius answers, unless its setup code has to be copied first: then the start
+/// screen shows it.
+pub fn spawn_create(app: &AppHandle, name: String, size: Size) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { create(&app, name, size).await });
+}
+
+async fn create(app: &AppHandle, name: String, size: Size) {
     if !hosting(app).available() {
         return;
     }
@@ -360,7 +367,8 @@ async fn create(app: &AppHandle, name: String) {
     let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
     let Some(port) = machine::free_port(&taken) else { return };
     let id = new_id();
-    let size = Size::default_for(std::thread::available_parallelism().map_or(4, usize::from));
+    // Never beyond what this computer can give, whatever the start screen sent.
+    let size = size.clamped(&machine::SizeBounds::for_host());
     let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
     // Remembered first, so a workspace that fails halfway can still be seen and deleted.
     list.push(item.clone());

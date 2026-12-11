@@ -20,8 +20,12 @@ const LOCAL_STATUS = {
 }
 const BUSY = new Set(['creating', 'starting', 'stopping', 'deleting'])
 
+// The sizes a new local workspace may take on this computer, from the app.
+let sizeBounds = null
+
 function render(state) {
   if (!state) return
+  if (state.localSizes) sizeBounds = state.localSizes
   const signedIn = state.screen === 'workspaces'
   $('start').hidden = signedIn
   $('workspaces').hidden = !signedIn
@@ -188,20 +192,57 @@ $('other-account').addEventListener('click', () => window.desktop.signIn(true))
 $('cancel').addEventListener('click', () => window.desktop.cancelSignIn())
 $('sign-out').addEventListener('click', () => window.desktop.signOut())
 $('website').addEventListener('click', () => window.desktop.openWebsite())
-$('new-local').addEventListener('click', () => {
+// Sets one size input to its preset and the limits this computer allows, and
+// shows the range beside it.
+function prepareResource(id, rangeId, bound, unitRange) {
+  const input = $(id)
+  if (!bound) return
+  input.min = bound.min
+  input.max = bound.max
+  input.value = bound.default
+  const text = `${bound.min}–${bound.max}`
+  $(rangeId).textContent = unitRange ? ` (${text})` : text
+}
+
+function openNewLocal() {
+  if (sizeBounds) {
+    prepareResource('new-local-cpus', 'new-local-cpus-range',
+      { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, false)
+    prepareResource('new-local-memory', 'new-local-memory-range',
+      { min: sizeBounds.min.memoryGib, max: sizeBounds.max.memoryGib, default: sizeBounds.default.memoryGib }, true)
+    prepareResource('new-local-disk', 'new-local-disk-range',
+      { min: sizeBounds.min.diskGib, max: sizeBounds.max.diskGib, default: sizeBounds.default.diskGib }, true)
+  }
   $('new-local-form').hidden = false
   $('new-local').hidden = true
   $('new-local-name').select()
-})
-$('new-local-cancel').addEventListener('click', () => {
+}
+
+function closeNewLocal() {
   $('new-local-form').hidden = true
   $('new-local').hidden = false
-})
+}
+
+// Keeps a size input a whole number within its limits.
+function heldNumber(input, fallback) {
+  const min = Number(input.min)
+  const max = Number(input.max)
+  const value = Math.round(Number(input.value))
+  if (!Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, value))
+}
+
+$('new-local').addEventListener('click', openNewLocal)
+$('new-local-cancel').addEventListener('click', closeNewLocal)
 $('new-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
-  window.desktop.createLocal($('new-local-name').value)
-  $('new-local-form').hidden = true
-  $('new-local').hidden = false
+  const d = sizeBounds ? sizeBounds.default : { cpus: 2, memoryGib: 6, diskGib: 64 }
+  window.desktop.createLocal($('new-local-name').value, {
+    cpus: heldNumber($('new-local-cpus'), d.cpus),
+    memoryGib: heldNumber($('new-local-memory'), d.memoryGib),
+    diskGib: heldNumber($('new-local-disk'), d.diskGib),
+  })
+  closeNewLocal()
 })
 window.addEventListener('focus', () => {
   if (!$('workspaces').hidden) window.desktop.refresh()
