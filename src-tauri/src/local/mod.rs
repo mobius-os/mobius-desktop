@@ -7,9 +7,10 @@
 //! running. Machines keep running when the app quits, like a cloud workspace.
 //!
 //! For now a local workspace is reachable on this computer only, at
-//! http://127.0.0.1:<port>, and signs people in itself (the first visit
-//! creates its owner). Reaching it from a phone comes with its mobius.you
-//! address.
+//! http://127.0.0.1:<port>, and signs people in itself. Möbius creates its
+//! owner only with the one-time setup code it saves in its data folder, so
+//! until then the start screen shows that code (`setup_code`). Reaching it from
+//! a phone comes with its mobius.you address.
 
 pub mod lima;
 pub mod machine;
@@ -57,6 +58,9 @@ pub struct LocalView {
     /// "creating" | "starting" | "running" | "stopping" | "stopped" | "deleting" | "failed"
     pub status: &'static str,
     pub detail: Option<String>,
+    /// The one-time code Möbius asks for to create the workspace's owner,
+    /// while it has none.
+    pub setup_code: Option<String>,
 }
 
 /// Something under way for one workspace, or how its last attempt failed.
@@ -71,11 +75,17 @@ pub struct Hosting {
     lima: Option<Lima>,
     phases: Mutex<HashMap<String, Phase>>,
     machines: Mutex<HashMap<String, Machine>>,
+    /// Setup codes of the workspaces that have no owner yet, by workspace id.
+    setup_codes: Mutex<HashMap<String, String>>,
 }
 
 impl Hosting {
     pub fn new(app: &AppHandle) -> Self {
-        Self { lima: hosting_lima(app), phases: Mutex::default(), machines: Mutex::default() }
+        Self::with(hosting_lima(app))
+    }
+
+    fn with(lima: Option<Lima>) -> Self {
+        Self { lima, phases: Mutex::default(), machines: Mutex::default(), setup_codes: Mutex::default() }
     }
 
     pub fn available(&self) -> bool {
@@ -88,6 +98,10 @@ impl Hosting {
 
     fn machines(&self) -> std::sync::MutexGuard<'_, HashMap<String, Machine>> {
         self.machines.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn setup_codes(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.setup_codes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Marks `id` busy unless something is already under way for it.
@@ -150,7 +164,18 @@ pub fn views(app: &AppHandle) -> Vec<LocalView> {
     let hosting = hosting(app);
     let phases = hosting.phases().clone();
     let machines = hosting.machines().clone();
-    registry(app).into_iter().map(|item| view(&item, phases.get(&item.id), machines.get(&item.machine))).collect()
+    let codes = hosting.setup_codes().clone();
+    registry(app)
+        .into_iter()
+        .map(|item| {
+            let mut shown = view(&item, phases.get(&item.id), machines.get(&item.machine));
+            // Only while Möbius is up to ask for it.
+            if shown.status == "running" {
+                shown.setup_code = codes.get(&item.id).cloned();
+            }
+            shown
+        })
+        .collect()
 }
 
 fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>) -> LocalView {
@@ -162,7 +187,7 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         (None, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
         (None, None) => ("failed", Some("Its Linux machine is missing.".into())),
     };
-    LocalView { id: item.id.clone(), name: item.name.clone(), url: item.url(), status, detail }
+    LocalView { id: item.id.clone(), name: item.name.clone(), url: item.url(), status, detail, setup_code: None }
 }
 
 /// The id of the workspace this computer hosts at `url`, if any.
@@ -194,9 +219,94 @@ async fn refresh(app: &AppHandle) {
         *hosting(app).machines() = machines;
         changed(app);
     }
+    let running: Vec<LocalWorkspace> = {
+        let machines = hosting(app).machines().clone();
+        registry(app).into_iter().filter(|item| machines.get(&item.machine) == Some(&Machine::Running)).collect()
+    };
+    let mut any = false;
+    for item in &running {
+        any |= update_setup_code(app, item).await;
+    }
+    if any {
+        changed(app);
+    }
+}
+
+/// Whether Möbius in the workspace still waits for its owner; None when it
+/// doesn't answer.
+async fn needs_owner(port: u16) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Status {
+        configured: bool,
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let url = format!("{}/api/auth/setup/status", machine::local_origin(port));
+    let response = client.get(url).send().await.ok()?;
+    let status: Status = response.error_for_status().ok()?.json().await.ok()?;
+    Some(!status.configured)
+}
+
+/// Reads the workspace's setup code while it has no owner and forgets it once
+/// it has one. Returns whether what the start screen shows changed.
+async fn update_setup_code(app: &AppHandle, item: &LocalWorkspace) -> bool {
+    match needs_owner(item.port).await {
+        Some(false) => hosting(app).setup_codes().remove(&item.id).is_some(),
+        Some(true) if !hosting(app).setup_codes().contains_key(&item.id) => {
+            let machine_name = item.machine.clone();
+            // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
+            let read = blocking_value(app, move |lima| {
+                lima.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
+            })
+            .await;
+            match read.ok().and_then(|text| setup_code(&text)) {
+                Some(code) => {
+                    hosting(app).setup_codes().insert(item.id.clone(), code);
+                    true
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The code as Möbius saved it (XXXX-XXXX-XXXX-XXXX), or None for anything else.
+fn setup_code(text: &str) -> Option<String> {
+    let code = text.trim();
+    let groups: Vec<&str> = code.split('-').collect();
+    let shaped = groups.len() == 4
+        && groups.iter().all(|group| group.len() == 4 && group.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit()));
+    shaped.then(|| code.to_string())
+}
+
+/// Puts a workspace's setup code on the Mac's clipboard.
+pub fn copy_setup_code(app: &AppHandle, id: &str) {
+    use std::io::Write;
+    let Some(code) = hosting(app).setup_codes().get(id).cloned() else { return };
+    let copied = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(code.as_bytes()))?;
+            child.wait()
+        });
+    if let Err(error) = copied {
+        eprintln!("Couldn't copy the setup code: {error}");
+    }
 }
 
 async fn blocking(app: &AppHandle, call: impl FnOnce(&Lima) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    blocking_value(app, call).await
+}
+
+async fn blocking_value<T: Send + 'static>(
+    app: &AppHandle,
+    call: impl FnOnce(&Lima) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let lima = hosting(app).lima.clone().ok_or("This computer can't host workspaces.")?;
     tauri::async_runtime::spawn_blocking(move || call(&lima))
         .await
@@ -228,7 +338,8 @@ fn new_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Creates a workspace on this computer and opens it once Möbius answers.
+/// Creates a workspace on this computer and opens it once Möbius answers,
+/// unless its setup code has to be copied first: then the start screen shows it.
 pub fn spawn_create(app: &AppHandle, name: String) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move { create(&app, name).await });
@@ -268,7 +379,8 @@ async fn create(app: &AppHandle, name: String) {
     let ready = result.is_ok();
     hosting(app).end(&id, result);
     refresh(app).await;
-    if ready {
+    let code_shown = hosting(app).setup_codes().contains_key(&id);
+    if ready && !code_shown {
         app::spawn_open_workspace(app, item.url());
     }
 }
@@ -391,6 +503,7 @@ async fn delete(app: &AppHandle, id: &str) {
     if result.is_ok() {
         let list: Vec<LocalWorkspace> = registry(app).into_iter().filter(|other| other.id != id).collect();
         save_registry(app, &list);
+        hosting(app).setup_codes().remove(id);
     }
     hosting(app).end(id, result);
     refresh(app).await;
@@ -433,13 +546,22 @@ mod tests {
 
     #[test]
     fn only_one_thing_at_a_time_happens_to_a_workspace() {
-        let hosting = Hosting { lima: None, phases: Mutex::default(), machines: Mutex::default() };
+        let hosting = Hosting::with(None);
         assert!(hosting.begin("a", "starting", "Starting…"));
         assert!(!hosting.begin("a", "stopping", "Stopping…"));
         assert!(hosting.begin("b", "stopping", "Stopping…"));
         hosting.end("a", Err("broke".into()));
         // A failed attempt doesn't block a retry.
         assert!(hosting.begin("a", "starting", "Starting…"));
+    }
+
+    #[test]
+    fn only_a_code_shaped_like_mobiuss_is_shown() {
+        assert_eq!(setup_code("ABCD-EF23-GHJK-4567\n").as_deref(), Some("ABCD-EF23-GHJK-4567"));
+        assert_eq!(setup_code(""), None);
+        assert_eq!(setup_code("cat: /data/setup-code: No such file or directory"), None);
+        assert_eq!(setup_code("abcd-ef23-ghjk-4567"), None);
+        assert_eq!(setup_code("ABCD-EF23-GHJK"), None);
     }
 
     #[test]

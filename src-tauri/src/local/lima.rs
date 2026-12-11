@@ -79,6 +79,14 @@ impl Lima {
         self.run(&["delete", "--force", name]).map(|_| ())
     }
 
+    /// Runs a command as root inside a running machine and returns what it printed.
+    pub fn as_root(&self, name: &str, command: &[&str]) -> Result<String, String> {
+        // --workdir: the Mac's current folder isn't shared with the machine.
+        let mut args = vec!["shell", "--workdir", "/", name, "sudo"];
+        args.extend_from_slice(command);
+        self.run(&args)
+    }
+
     /// Every machine of the app's, by name.
     pub fn machines(&self) -> Result<HashMap<String, Machine>, String> {
         self.run(&["list", "--json"]).map(|text| parse_list(&text))

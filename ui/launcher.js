@@ -80,6 +80,7 @@ function localRow(workspace) {
   detail.className = !workspace.detail ? 'url' : workspace.status === 'failed' ? 'url detail failed-detail' : 'url detail'
   detail.textContent = workspace.detail || workspace.url.replace(/^http:\/\//, '').replace(/\/$/, '')
   info.append(title, detail)
+  if (workspace.setupCode) info.append(setupCode(workspace))
   const status = document.createElement('span')
   status.className = `status ${workspace.status}`
   status.textContent = LOCAL_STATUS[workspace.status] || ''
@@ -113,6 +114,35 @@ function localRow(workspace) {
     })
   }
   return item
+}
+
+// Möbius creates the workspace's owner only with this one-time code.
+function setupCode(workspace) {
+  const box = document.createElement('div')
+  box.className = 'setup-code'
+  const line = document.createElement('div')
+  line.className = 'setup-code-line'
+  const label = document.createElement('span')
+  label.textContent = 'Setup code'
+  const code = document.createElement('code')
+  code.textContent = workspace.setupCode
+  code.addEventListener('click', (event) => event.stopPropagation())
+  const copy = document.createElement('button')
+  copy.type = 'button'
+  copy.className = 'ghost small'
+  copy.textContent = 'Copy'
+  copy.addEventListener('click', (event) => {
+    event.stopPropagation()
+    window.desktop.local(workspace.id, 'copy-setup-code')
+    copy.textContent = 'Copied'
+  })
+  copy.addEventListener('keydown', (event) => event.stopPropagation())
+  line.append(label, code, copy)
+  const hint = document.createElement('p')
+  hint.className = 'hint'
+  hint.textContent = 'Open the workspace and enter this code to create your account. It works once.'
+  box.append(line, hint)
+  return box
 }
 
 function row(workspace) {

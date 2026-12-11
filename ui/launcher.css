@@ -134,6 +134,21 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .status.running { color: #7bd88f; }
 .url.detail { white-space: normal; }
 .failed-detail { color: var(--danger); }
+.setup-code { margin-top: 10px; }
+.setup-code-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 14px; color: var(--dim); }
+.setup-code code {
+  font: 600 15px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: #000;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  user-select: all;
+  -webkit-user-select: all;
+  cursor: text;
+}
+.setup-code .hint { margin-top: 6px; }
 
 .loading, .empty { color: var(--dim); text-align: center; padding: 48px 0; }
 .empty p { color: #fff; font-size: 18px; margin: 0 0 20px; }

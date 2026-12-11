@@ -72,6 +72,7 @@ fn launcher_local(webview: Webview, app: AppHandle, id: String, action: String) 
         "start" => local::spawn_start(&app, id, false),
         "stop" => local::spawn_stop(&app, id),
         "delete" => local::confirm_delete(&app, id),
+        "copy-setup-code" => local::copy_setup_code(&app, &id),
         _ => {}
     }
 }
