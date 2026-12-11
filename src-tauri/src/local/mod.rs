@@ -383,6 +383,8 @@ async fn delete(app: &AppHandle, id: &str) {
     }
     close_if_open(app, &item);
     changed(app);
+    // What Lima says now: a machine missed by an older look would be left behind.
+    refresh(app).await;
     let machine_name = item.machine.clone();
     let exists = hosting(app).machines().contains_key(&item.machine);
     let result = if exists { blocking(app, move |lima| lima.delete(&machine_name)).await } else { Ok(()) };

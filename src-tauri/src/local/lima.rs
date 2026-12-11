@@ -55,10 +55,9 @@ impl Lima {
 
     /// Makes the machine (downloads Debian the first time) without starting it.
     pub fn create(&self, name: &str, definition: &str) -> Result<(), String> {
-        let file = self.home.join(format!("{name}.yaml"));
-        std::fs::create_dir_all(&self.home)
-            .and_then(|_| std::fs::write(&file, definition))
-            .map_err(|error| format!("Couldn't save the machine's settings: {error}"))?;
+        // Outside LIMA_HOME: Lima takes every entry there for a machine.
+        let file = std::env::temp_dir().join(format!("mobius-{name}.yaml"));
+        std::fs::write(&file, definition).map_err(|error| format!("Couldn't save the machine's settings: {error}"))?;
         let path = file.to_string_lossy().into_owned();
         let result = self.run(&["create", "--tty=false", "--name", name, &path]).map(|_| ());
         let _ = std::fs::remove_file(&file);
