@@ -27,7 +27,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     account::{self, Account, AccountError, AccountService, Pkce, Workspace, AUTH_CALLBACK_SCHEME},
     links::{self, Target},
-    menu, native, platform,
+    local, menu, native, platform,
     store::{Keychain, Store},
 };
 
@@ -57,6 +57,10 @@ pub struct LauncherState {
     pub error_message: Option<String>,
     pub account: Option<Account>,
     pub workspaces: Vec<Workspace>,
+    /// Whether this computer can host workspaces (local/mod.rs).
+    pub local_available: bool,
+    /// The workspaces this computer hosts; filled in when published.
+    pub local: Vec<local::LocalView>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,9 +204,14 @@ pub fn start(app: &AppHandle) {
     };
     if desktop(app).lock().state.screen == "workspaces" {
         if let Some(last) = last {
-            spawn_open_workspace(app, last);
+            match local::id_for(app, &last) {
+                // It may have been stopped meanwhile: open starts it first.
+                Some(id) => local::open(app, &id),
+                None => spawn_open_workspace(app, last),
+            }
         }
         spawn_refresh(app);
+        local::spawn_refresh(app);
     }
     publish(app);
     for link in links {
@@ -350,7 +359,10 @@ fn bridge_script(origin: &str, can_dictate: bool) -> String {
 }
 
 pub async fn open_workspace(app: &AppHandle, url: String) {
-    let Some(origin) = account::workspace_origin(&url) else { return };
+    // A workspace this computer hosts is plain http on its loopback, and
+    // signs people in itself: mobius.you has no hand-off for it.
+    let hosted_here = local::origin_of(app, &url);
+    let Some(origin) = account::workspace_origin(&url).or(hosted_here.clone()) else { return };
     let Some(window) = main_window(app) else { return };
     let token = desktop(app).lock().store.token();
     let Some(token) = token else { return signed_out(app, None) };
@@ -413,6 +425,10 @@ pub async fn open_workspace(app: &AppHandle, url: String) {
     let _ = view.set_focus();
     menu::rebuild(app);
 
+    if hosted_here.is_some() {
+        platform::load_with_headers(&view, url, BTreeMap::new());
+        return;
+    }
     let account = desktop(app).account.clone();
     let first = match account.web_session(&token, &url).await {
         Ok(session) => session,
@@ -942,7 +958,11 @@ pub fn zoom(app: &AppHandle, change: Option<f64>) {
 // ---- talking to the start screen ----
 
 pub fn publish(app: &AppHandle) {
-    let state = desktop(app).lock().state.clone();
+    let mut state = desktop(app).lock().state.clone();
+    if state.screen == "workspaces" {
+        state.local_available = app.state::<local::Hosting>().available();
+        state.local = local::views(app);
+    }
     let _ = app.emit_to(LAUNCHER, "state", state);
 }
 

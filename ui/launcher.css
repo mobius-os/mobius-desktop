@@ -106,5 +106,34 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .status.failed { color: var(--danger); }
 .chevron { color: var(--dim); font-size: 20px; }
 
+/* On this computer */
+.local { margin-top: 40px; }
+.section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 14px; flex-wrap: wrap; }
+.section-head h2 { margin: 0; font-size: 20px; }
+.new-local { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; margin-bottom: 10px; }
+.new-local label { display: block; font-size: 14px; color: var(--dim); margin-bottom: 8px; }
+.new-local-row { display: flex; gap: 10px; align-items: center; }
+.new-local input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  color: #fff;
+  background: #000;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.new-local input:focus-visible { outline: 2px solid var(--lavender); outline-offset: 1px; }
+.hint { color: var(--dim); font-size: 13px; line-height: 1.5; margin: 10px 0 0; }
+.primary.small { min-width: 0; padding: 10px 20px; }
+.ghost.small { padding: 6px 12px; font-size: 13px; }
+.actions { display: flex; gap: 8px; }
+.local-badge { background: #2a2a31; }
+.list li.busy { cursor: default; }
+.status.creating, .status.stopping, .status.deleting { color: #ffc857; }
+.status.running { color: #7bd88f; }
+.url.detail { white-space: normal; }
+.failed-detail { color: var(--danger); }
+
 .loading, .empty { color: var(--dim); text-align: center; padding: 48px 0; }
 .empty p { color: #fff; font-size: 18px; margin: 0 0 20px; }

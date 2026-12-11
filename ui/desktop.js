@@ -11,6 +11,8 @@
     refresh: () => invoke('launcher_refresh'),
     signOut: () => invoke('launcher_sign_out'),
     openWebsite: () => invoke('launcher_open_website'),
+    createLocal: (name) => invoke('launcher_create_local', { name: String(name) }),
+    local: (id, action) => invoke('launcher_local', { id: String(id), action: String(action) }),
     onState: (listener) => invoke('plugin:event|listen', {
       event: 'state',
       target: { kind: 'Any' },

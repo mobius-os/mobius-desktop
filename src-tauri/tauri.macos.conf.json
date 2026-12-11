@@ -1,6 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeDevCommand": "sh scripts/fetch-lima.sh",
+    "beforeBuildCommand": "sh scripts/fetch-lima.sh"
+  },
   "bundle": {
+    "resources": {
+      "resources/lima/": "lima/"
+    },
     "macOS": {
       "minimumSystemVersion": "11.0",
       "signingIdentity": "-",

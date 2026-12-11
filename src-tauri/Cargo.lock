@@ -2358,6 +2358,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tokio",
  "url",
  "webkit2gtk",
  "webview2-com",

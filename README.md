@@ -41,6 +41,24 @@ Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
   (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
   interface, compiled by `build.rs` on a Mac.
 
+## Workspaces on this computer (Apple silicon Macs)
+
+Besides the workspaces of the account, the list has an **On this computer** section: New
+workspace runs Möbius on this Mac, in its own private Linux machine. It is the same Möbius
+container a server runs, inside a Debian machine that [Lima](https://lima-vm.io) runs with
+the Mac's own virtualization. Nothing has to be installed: the app ships Lima
+(`scripts/fetch-lima.sh`, run before every Mac build).
+
+- `src-tauri/src/local/`: `mobius-host.yaml` is the machine (Docker Engine, Möbius as a
+  systemd service, Rosetta for the amd64 image), `machine.rs` sizes and fills it in,
+  `lima.rs` runs `limactl`, `mod.rs` is create, start, stop and delete for the start screen.
+- The machine shares no folders with the Mac and only the workspace's port is reachable, on
+  the Mac's loopback (`http://127.0.0.1:<port>`). Its secret key is made inside it.
+- Machines live in `~/.mobius-desktop/lima` (a short path: macOS limits socket paths) and keep
+  running when the app quits. Delete removes the machine and everything in the workspace.
+- For now the workspace is reachable from this Mac only and signs people in itself; a
+  mobius.you address (phone, webhooks) is next.
+
 ## Limits (0.2.3)
 
 - Signs in as the `mobius-desktop` client with its own return link

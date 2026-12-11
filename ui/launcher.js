@@ -9,6 +9,16 @@ const ERRORS = {
   expired: 'You were signed out. Please sign in again.',
 }
 const STATUS = { starting: 'Starting', stopped: 'Stopped', failed: 'Failed' }
+const LOCAL_STATUS = {
+  creating: 'Setting up',
+  starting: 'Starting',
+  running: 'Running',
+  stopping: 'Stopping',
+  stopped: 'Stopped',
+  deleting: 'Deleting',
+  failed: "Didn't work",
+}
+const BUSY = new Set(['creating', 'starting', 'stopping', 'deleting'])
 
 function render(state) {
   if (!state) return
@@ -36,11 +46,73 @@ function render(state) {
   $('email').textContent = state.account?.email || ''
   $('list-error').hidden = !message
   $('list-error').textContent = message || ''
+  const local = state.local || []
   $('loading').hidden = !state.busy
-  $('empty').hidden = state.busy || !!message || state.workspaces.length > 0
+  $('empty').hidden = state.busy || !!message || state.workspaces.length > 0 || local.length > 0
 
   const list = $('list')
   list.replaceChildren(...state.workspaces.map(row))
+
+  $('local').hidden = !state.localAvailable && local.length === 0
+  $('new-local').hidden = !state.localAvailable
+  $('local-list').replaceChildren(...local.map(localRow))
+}
+
+function localRow(workspace) {
+  const busy = BUSY.has(workspace.status)
+  const item = document.createElement('li')
+  item.className = 'local-item'
+  if (!busy) {
+    item.tabIndex = 0
+    item.setAttribute('role', 'button')
+  } else {
+    item.classList.add('busy')
+  }
+  const badge = document.createElement('span')
+  badge.className = 'badge local-badge'
+  badge.textContent = (workspace.name.trim()[0] || 'M').toUpperCase()
+  const info = document.createElement('div')
+  info.className = 'info'
+  const title = document.createElement('div')
+  title.className = 'title'
+  title.textContent = workspace.name
+  const detail = document.createElement('div')
+  detail.className = !workspace.detail ? 'url' : workspace.status === 'failed' ? 'url detail failed-detail' : 'url detail'
+  detail.textContent = workspace.detail || workspace.url.replace(/^http:\/\//, '').replace(/\/$/, '')
+  info.append(title, detail)
+  const status = document.createElement('span')
+  status.className = `status ${workspace.status}`
+  status.textContent = LOCAL_STATUS[workspace.status] || ''
+  item.append(badge, info, status)
+
+  if (!busy) {
+    const actions = document.createElement('div')
+    actions.className = 'actions'
+    const action = (label, name) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'ghost small'
+      button.textContent = label
+      button.addEventListener('click', (event) => {
+        event.stopPropagation()
+        window.desktop.local(workspace.id, name)
+      })
+      actions.append(button)
+    }
+    if (workspace.status === 'running') action('Stop', 'stop')
+    else action('Start', 'start')
+    action('Delete', 'delete')
+    item.append(actions)
+    const open = () => window.desktop.local(workspace.id, 'open')
+    item.addEventListener('click', open)
+    item.addEventListener('keydown', (event) => {
+      if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault()
+        open()
+      }
+    })
+  }
+  return item
 }
 
 function row(workspace) {
@@ -86,6 +158,21 @@ $('other-account').addEventListener('click', () => window.desktop.signIn(true))
 $('cancel').addEventListener('click', () => window.desktop.cancelSignIn())
 $('sign-out').addEventListener('click', () => window.desktop.signOut())
 $('website').addEventListener('click', () => window.desktop.openWebsite())
+$('new-local').addEventListener('click', () => {
+  $('new-local-form').hidden = false
+  $('new-local').hidden = true
+  $('new-local-name').select()
+})
+$('new-local-cancel').addEventListener('click', () => {
+  $('new-local-form').hidden = true
+  $('new-local').hidden = false
+})
+$('new-local-form').addEventListener('submit', (event) => {
+  event.preventDefault()
+  window.desktop.createLocal($('new-local-name').value)
+  $('new-local-form').hidden = true
+  $('new-local').hidden = false
+})
 window.addEventListener('focus', () => {
   if (!$('workspaces').hidden) window.desktop.refresh()
 })
