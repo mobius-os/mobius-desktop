@@ -151,7 +151,11 @@ pub fn run() {
         // One running copy, which receives the sign-in link.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| app::show_window(app)))
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_opener::init())
+        // Opens pages in the computer's browser for the app's own Rust code only.
+        // Its script for every page would catch links that open a new tab, then
+        // ask for a command no page may use, and the click did nothing: such
+        // links go through each view's on_new_window instead (app.rs).
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             launcher_state,
