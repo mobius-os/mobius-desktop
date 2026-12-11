@@ -184,7 +184,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let limactl = dir.join("limactl");
-        std::fs::write(&limactl, format!("#!/bin/sh\nprintf '%s' '{list}'\necho 'level=fatal msg=\"no\"' >&2\nexit {code}\n")).unwrap();
+        std::fs::write(
+            &limactl,
+            format!("#!/bin/sh\nprintf '%s' '{list}'\necho 'level=fatal msg=\"no\"' >&2\nexit {code}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
         Lima::new(limactl, dir.join("home"))
     }

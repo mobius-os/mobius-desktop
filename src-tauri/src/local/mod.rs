@@ -318,7 +318,15 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         (None, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
         (None, None) => ("failed", Some("Its Linux machine is missing.".into())),
     };
-    LocalView { id: item.id.clone(), name: item.name.clone(), url: item.url(), status, detail, setup_code: None, setup_unknown: false }
+    LocalView {
+        id: item.id.clone(),
+        name: item.name.clone(),
+        url: item.url(),
+        status,
+        detail,
+        setup_code: None,
+        setup_unknown: false,
+    }
 }
 
 /// The id of the workspace this computer hosts at `url`, if any.
@@ -486,7 +494,8 @@ async fn create(app: &AppHandle, name: String) {
         list.push(item.clone());
         Ok(item)
     });
-    *hosting(app).create_failed() = reserved.as_ref().err().map(|reason| format!("The workspace wasn't created. {reason}"));
+    *hosting(app).create_failed() =
+        reserved.as_ref().err().map(|reason| format!("The workspace wasn't created. {reason}"));
     if let Ok(item) = &reserved {
         hosting(app).begin(&item.id, "creating", "Preparing a private Linux machine…");
     }
