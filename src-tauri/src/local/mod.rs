@@ -513,8 +513,45 @@ async fn blocking_value<T: Send + 'static>(
         .map_err(|_| "The app stopped while working on the workspace.".to_string())?
 }
 
+/// Lines on the app's output (the terminal under `npm start`) for one start or
+/// creation of a workspace, each with the seconds since it began.
+struct Progress {
+    label: String,
+    since: std::time::Instant,
+}
+
+impl Progress {
+    fn begin(item: &LocalWorkspace, what: impl std::fmt::Display) -> Self {
+        let progress = Self { label: format!("{} ({})", item.name, item.machine), since: std::time::Instant::now() };
+        progress.note(what);
+        progress
+    }
+
+    fn note(&self, what: impl std::fmt::Display) {
+        eprintln!("[local {}] +{:.1}s {what}", self.label, self.since.elapsed().as_secs_f64());
+    }
+
+    fn end(&self, result: &Result<(), String>) {
+        match result {
+            Ok(()) => self.note("Möbius is ready"),
+            Err(error) => self.note(format_args!("failed: {error}")),
+        }
+    }
+}
+
+/// What one look at Möbius's /api/ready found, in a few words.
+fn readiness(answer: &Result<reqwest::StatusCode, reqwest::Error>) -> String {
+    match answer {
+        Ok(status) if status.is_success() => "Möbius answers".into(),
+        Ok(status) => format!("Möbius answers {status}, not ready yet"),
+        Err(error) if error.is_connect() => "nothing answers on its port yet".into(),
+        Err(error) if error.is_timeout() => "no answer within 5 s".into(),
+        Err(error) => format!("can't reach Möbius: {error}"),
+    }
+}
+
 /// Waits until Möbius in the machine answers.
-async fn wait_ready(port: u16, within: Duration) -> Result<(), String> {
+async fn wait_ready(port: u16, within: Duration, progress: &Progress) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
@@ -522,8 +559,16 @@ async fn wait_ready(port: u16, within: Duration) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let url = format!("{}/api/ready", machine::local_origin(port));
     let deadline = std::time::Instant::now() + within;
+    // Said when it changes, not every few seconds.
+    let mut last = String::new();
     while std::time::Instant::now() < deadline {
-        if client.get(&url).send().await.is_ok_and(|response| response.status().is_success()) {
+        let answer = client.get(&url).send().await.map(|response| response.status());
+        let found = readiness(&answer);
+        if found != last {
+            progress.note(&found);
+            last = found;
+        }
+        if answer.is_ok_and(|status| status.is_success()) {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -578,11 +623,17 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     let Ok(item) = reserved else { return };
     let (id, port) = (item.id.clone(), item.port);
     let ticket = hosting(app).ticket(&id);
+    let Size { cpus, memory_gib, disk_gib } = size;
+    let progress = Progress::begin(
+        &item,
+        format_args!("creating: {cpus} CPUs, {memory_gib} GiB memory, {disk_gib} GiB disk, port {port}"),
+    );
 
     let definition = machine::definition(size, port);
     let machine_name = item.machine.clone();
     let mut result = blocking(app, move |lima| lima.create(&machine_name, &definition)).await;
     if result.is_ok() {
+        progress.note("machine created; starting it and installing Docker");
         hosting(app).step(&id, "creating", "Starting the machine and installing Docker…");
         changed(app);
         let machine_name = item.machine.clone();
@@ -592,10 +643,12 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         }
     }
     if result.is_ok() {
+        progress.note("machine started; waiting for Möbius (downloading it the first time)");
         hosting(app).step(&id, "creating", "Downloading Möbius. The first time takes several minutes…");
         changed(app);
-        result = wait_ready(port, FIRST_READY_WITHIN).await;
+        result = wait_ready(port, FIRST_READY_WITHIN, &progress).await;
     }
+    progress.end(&result);
     let ready = result.is_ok();
     hosting(app).end(&id, result);
     refresh(app).await;
@@ -632,17 +685,24 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     }
     let ticket = hosting(app).ticket(id);
     changed(app);
+    let progress = Progress::begin(&item, "starting");
     let mut result = Ok(());
-    if !running {
+    if running {
+        progress.note("machine already running");
+    } else {
+        progress.note("starting the machine");
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
         if result.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
+            progress.note("machine started");
         }
     }
     if result.is_ok() {
-        result = wait_ready(item.port, READY_WITHIN).await;
+        progress.note(format_args!("waiting for Möbius on port {}", item.port));
+        result = wait_ready(item.port, READY_WITHIN, &progress).await;
     }
+    progress.end(&result);
     let ready = result.is_ok();
     hosting(app).end(id, result);
     refresh(app).await;
@@ -866,6 +926,15 @@ mod tests {
         assert!(Setup::needs_code(Some(&Setup::Unknown), Some(true)));
         assert!(!Setup::needs_code(Some(&shown), Some(true)));
         assert!(!Setup::needs_code(None, None));
+    }
+
+    #[test]
+    fn readiness_says_what_mobius_answered() {
+        assert_eq!(readiness(&Ok(reqwest::StatusCode::OK)), "Möbius answers");
+        assert_eq!(
+            readiness(&Ok(reqwest::StatusCode::SERVICE_UNAVAILABLE)),
+            "Möbius answers 503 Service Unavailable, not ready yet"
+        );
     }
 
     #[test]
