@@ -40,6 +40,14 @@ impl Size {
             disk_gib: self.disk_gib.clamp(bounds.min.disk_gib, bounds.max.disk_gib),
         }
     }
+
+    /// A new size for a workspace that is `current` now: held within `bounds`
+    /// like a new one, but its disk never smaller than it is, since a disk
+    /// can grow and not shrink.
+    pub fn resized_from(self, current: Size, bounds: &SizeBounds) -> Self {
+        let size = self.clamped(bounds);
+        Size { disk_gib: size.disk_gib.max(current.disk_gib), ..size }
+    }
 }
 
 /// How small and how large a local workspace may be on this computer, and the
@@ -212,6 +220,19 @@ mod tests {
         assert_eq!(too_small.clamped(&bounds), bounds.min);
         let fine = Size { cpus: 6, memory_gib: 8, disk_gib: 100 };
         assert_eq!(fine.clamped(&bounds), fine);
+    }
+
+    #[test]
+    fn a_resized_disk_never_shrinks() {
+        let bounds = SizeBounds::from_host(8, 16);
+        let current = Size { cpus: 4, memory_gib: 6, disk_gib: 100 };
+        let smaller = Size { cpus: 2, memory_gib: 4, disk_gib: 32 };
+        assert_eq!(smaller.resized_from(current, &bounds), Size { cpus: 2, memory_gib: 4, disk_gib: 100 });
+        let larger = Size { cpus: 64, memory_gib: 999, disk_gib: 200 };
+        assert_eq!(larger.resized_from(current, &bounds), Size { cpus: 8, memory_gib: 12, disk_gib: 200 });
+        // A disk already beyond today's limit is kept, not cut down.
+        let huge = Size { disk_gib: 300, ..current };
+        assert_eq!(current.resized_from(huge, &bounds).disk_gib, 300);
     }
 
     #[test]

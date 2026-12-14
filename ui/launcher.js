@@ -13,15 +13,18 @@ const LOCAL_STATUS = {
   creating: 'Setting up',
   starting: 'Starting',
   running: 'Running',
+  resizing: 'Resizing',
   stopping: 'Stopping',
   stopped: 'Stopped',
   deleting: 'Deleting',
   failed: "Didn't work",
 }
-const BUSY = new Set(['creating', 'starting', 'stopping', 'deleting'])
+const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'])
 
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
+// The local workspace the Resize form is open for, if any.
+let resizing = null
 
 function render(state) {
   if (!state) return
@@ -64,6 +67,7 @@ function render(state) {
   $('local-error').hidden = !state.localError
   $('local-error').textContent = state.localError || ''
   $('local-list').replaceChildren(...local.map(localRow))
+  updateResize(local)
 }
 
 function localRow(workspace) {
@@ -111,6 +115,17 @@ function localRow(workspace) {
     }
     if (workspace.status === 'running') action('Stop', 'stop')
     else action('Start', 'start')
+    if (workspace.size) {
+      const resize = document.createElement('button')
+      resize.type = 'button'
+      resize.className = 'ghost small'
+      resize.textContent = 'Resize'
+      resize.addEventListener('click', (event) => {
+        event.stopPropagation()
+        openResize(workspace)
+      })
+      actions.append(resize)
+    }
     action('Delete', 'delete')
     item.append(actions)
     const open = () => window.desktop.local(workspace.id, 'open')
@@ -254,6 +269,7 @@ function prepareResource(id, bound, unit) {
 function openNewLocal() {
   // Sizes are seeded only when a closed form opens, never over a draft.
   if (!$('new-local-form').hidden) return
+  closeResize()
   if (sizeBounds) {
     prepareResource('new-local-cpus',
       { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, '')
@@ -270,6 +286,50 @@ function openNewLocal() {
 function closeNewLocal() {
   $('new-local-form').hidden = true
   $('new-local').hidden = false
+}
+
+// Opens the Resize form at the workspace's present size. The limits are this
+// computer's, widened to take in its present size, and the disk can't go below
+// what it is: a disk grows but doesn't shrink.
+function openResize(workspace) {
+  if (resizing === workspace.id) return
+  closeNewLocal()
+  resizing = workspace.id
+  const now = workspace.size
+  const b = sizeBounds || { min: { cpus: 2, memoryGib: 4, diskGib: 16 }, max: now }
+  const bound = (key, low) => ({
+    min: Math.min(low, now[key]),
+    max: Math.max(b.max[key], now[key]),
+    default: now[key],
+  })
+  prepareResource('resize-local-cpus', bound('cpus', b.min.cpus), '')
+  prepareResource('resize-local-memory', bound('memoryGib', b.min.memoryGib), ' GB')
+  prepareResource('resize-local-disk', bound('diskGib', now.diskGib), ' GB')
+  $('resize-local-title').textContent = `Resize “${workspace.name}”`
+  $('resize-local-form').hidden = false
+  updateResize([workspace])
+  $('resize-local-cpus').focus()
+}
+
+function closeResize() {
+  resizing = null
+  $('resize-local-form').hidden = true
+}
+
+// Keeps the open Resize form true to its workspace: it says whether saving
+// restarts it, and closes when the workspace is gone or something is under way.
+function updateResize(local) {
+  if (resizing === null) return
+  const workspace = local.find((item) => item.id === resizing)
+  if (!workspace || BUSY.has(workspace.status)) {
+    closeResize()
+    return
+  }
+  const running = workspace.status === 'running'
+  $('resize-local-save').textContent = running ? 'Save and restart' : 'Save'
+  $('resize-local-hint').textContent = running
+    ? 'Saving stops this workspace, changes its size and starts it again, which takes a minute or two. Its chats, apps and files stay. The disk can grow but not shrink.'
+    : 'The new size is used from its next start. Its chats, apps and files stay. The disk can grow but not shrink.'
 }
 
 // Keeps a size input a whole number within its limits.
@@ -292,6 +352,17 @@ $('new-local-form').addEventListener('submit', (event) => {
     diskGib: heldNumber($('new-local-disk'), d.diskGib),
   })
   closeNewLocal()
+})
+$('resize-local-cancel').addEventListener('click', closeResize)
+$('resize-local-form').addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (resizing === null) return
+  window.desktop.resizeLocal(resizing, {
+    cpus: heldNumber($('resize-local-cpus'), Number($('resize-local-cpus').value)),
+    memoryGib: heldNumber($('resize-local-memory'), Number($('resize-local-memory').value)),
+    diskGib: heldNumber($('resize-local-disk'), Number($('resize-local-disk').value)),
+  })
+  closeResize()
 })
 window.addEventListener('focus', () => {
   if (!$('workspaces').hidden) window.desktop.refresh()

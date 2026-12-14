@@ -70,6 +70,13 @@ impl Lima {
         self.run(&["start", "--tty=false", name]).map(|_| ())
     }
 
+    /// Gives a stopped machine a new size, used from its next start. Lima
+    /// refuses to change a running machine; its disk grows on that start.
+    pub fn resize(&self, name: &str, cpus: u32, memory_gib: u32, disk_gib: u32) -> Result<(), String> {
+        let (cpus, memory, disk) = (cpus.to_string(), memory_gib.to_string(), disk_gib.to_string());
+        self.run(&["edit", "--tty=false", "--cpus", &cpus, "--memory", &memory, "--disk", &disk, name]).map(|_| ())
+    }
+
     pub fn stop(&self, name: &str) -> Result<(), String> {
         self.run(&["stop", name]).map(|_| ())
     }

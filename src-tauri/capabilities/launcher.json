@@ -14,6 +14,7 @@
     "allow-launcher-sign-out",
     "allow-launcher-open-website",
     "allow-launcher-create-local",
+    "allow-launcher-resize-local",
     "allow-launcher-local"
   ]
 }

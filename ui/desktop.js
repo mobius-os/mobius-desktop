@@ -17,6 +17,12 @@
       memoryGib: Number(size.memoryGib),
       diskGib: Number(size.diskGib),
     }),
+    resizeLocal: (id, size) => invoke('launcher_resize_local', {
+      id: String(id),
+      cpus: Number(size.cpus),
+      memoryGib: Number(size.memoryGib),
+      diskGib: Number(size.diskGib),
+    }),
     local: (id, action) => invoke('launcher_local', { id: String(id), action: String(action) }),
     onState: (listener) => invoke('plugin:event|listen', {
       event: 'state',

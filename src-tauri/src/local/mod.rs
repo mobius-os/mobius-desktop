@@ -56,7 +56,7 @@ pub struct LocalView {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// "creating" | "starting" | "running" | "stopping" | "stopped" | "deleting" | "failed"
+    /// "creating" | "starting" | "running" | "resizing" | "stopping" | "stopped" | "deleting" | "failed"
     pub status: &'static str,
     pub detail: Option<String>,
     /// The one-time code Möbius asks for to create the workspace's owner,
@@ -65,6 +65,8 @@ pub struct LocalView {
     /// Whether it couldn't be told if the workspace has its owner yet, or its
     /// setup code couldn't be read: the start screen offers to check again.
     pub setup_unknown: bool,
+    /// Its processors, memory and disk, which Resize starts from.
+    pub size: Size,
 }
 
 /// What the app knows of a running workspace's owner.
@@ -392,6 +394,7 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         detail,
         setup_code: None,
         setup_unknown: false,
+        size: item.size,
     }
 }
 
@@ -750,7 +753,8 @@ async fn stop(app: &AppHandle, id: &str) {
     refresh(app).await;
 }
 
-fn close_if_open(app: &AppHandle, item: &LocalWorkspace) {
+/// Closes the workspace if it is the one open in the window, and says whether it was.
+fn close_if_open(app: &AppHandle, item: &LocalWorkspace) -> bool {
     let open_here = desktop(app)
         .lock()
         .current
@@ -758,6 +762,98 @@ fn close_if_open(app: &AppHandle, item: &LocalWorkspace) {
         .is_some_and(|current| current.origin == machine::local_origin(item.port));
     if open_here {
         app::close_workspace(app);
+    }
+    open_here
+}
+
+pub fn spawn_resize(app: &AppHandle, id: String, size: Size) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { resize(&app, &id, size).await });
+}
+
+/// Gives a workspace new processors, memory and disk. Lima changes only a
+/// stopped machine, so a running workspace is stopped, resized and started
+/// again, and opened again if it was open here. Its data stays, and its disk
+/// only grows. A running workspace is started again even when the change
+/// fails, so a refused size never leaves it stopped.
+async fn resize(app: &AppHandle, id: &str, size: Size) {
+    let Some(item) = find(app, id) else { return };
+    let size = size.resized_from(item.size, &machine::SizeBounds::for_host());
+    if size == item.size {
+        return;
+    }
+    // What Lima says now: only a running machine is stopped and started again.
+    refresh(app).await;
+    let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
+    let first = if running { "Stopping to change its size…" } else { "Changing its size…" };
+    if !hosting(app).begin(id, "resizing", first) {
+        return;
+    }
+    hosting(app).cancel_opens(id);
+    let was_open = close_if_open(app, &item);
+    // Taken after the cancel above, so only a later Stop or Delete cancels it.
+    let ticket = hosting(app).ticket(id);
+    changed(app);
+    let Size { cpus, memory_gib, disk_gib } = size;
+    let progress =
+        Progress::begin(&item, format_args!("resizing to {cpus} CPUs, {memory_gib} GiB memory, {disk_gib} GiB disk"));
+
+    let mut stopped = !running;
+    if running {
+        let machine_name = item.machine.clone();
+        let result = blocking(app, move |lima| lima.stop(&machine_name)).await;
+        if let Err(reason) = result {
+            progress.end(&Err(reason.clone()));
+            hosting(app).end(id, Err(format!("Its size wasn't changed: it couldn't be stopped. {reason}")));
+            refresh(app).await;
+            return;
+        }
+        hosting(app).machines().keep_change(&item.machine, Machine::Stopped);
+        progress.note("machine stopped");
+        stopped = true;
+    }
+
+    hosting(app).step(id, "resizing", "Changing its size…");
+    changed(app);
+    let machine_name = item.machine.clone();
+    let mut resized = blocking(app, move |lima| lima.resize(&machine_name, cpus, memory_gib, disk_gib)).await;
+    if resized.is_ok() {
+        // Remembered once Lima has it, so the start screen offers it next time.
+        resized = update_registry(app, |list| {
+            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                entry.size = size;
+            }
+            Ok(())
+        });
+    }
+    let mut result = resized.map_err(|reason| format!("Its size wasn't changed. {reason}"));
+    match &result {
+        Ok(()) => progress.note("size changed"),
+        Err(reason) => progress.note(reason),
+    }
+
+    if running && stopped {
+        let detail = if result.is_ok() { "Starting with its new size…" } else { "Starting it again…" };
+        hosting(app).step(id, "resizing", detail);
+        changed(app);
+        let machine_name = item.machine.clone();
+        let mut started = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if started.is_ok() {
+            hosting(app).machines().keep_change(&item.machine, Machine::Running);
+            progress.note(format_args!("machine started; waiting for Möbius on port {}", item.port));
+            started = wait_ready(item.port, READY_WITHIN, &progress).await;
+        }
+        // The size's own failure says more than the restart's.
+        if result.is_ok() {
+            result = started;
+        }
+    }
+    progress.end(&result);
+    let ready = running && result.is_ok();
+    hosting(app).end(id, result);
+    refresh(app).await;
+    if ready && was_open && hosting(app).opens_when_ready(id) {
+        app::spawn_open_local_workspace(app, item.url(), ticket);
     }
 }
 
