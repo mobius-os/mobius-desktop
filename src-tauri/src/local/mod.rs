@@ -816,7 +816,7 @@ async fn resize(app: &AppHandle, id: &str, wanted: Size) {
         return;
     }
     let Some(current) = current else {
-        hosting(app).end(id, Err("Its size wasn't changed: Lima didn't say how big it is now.".into()));
+        hosting(app).end_with_notice(id, "Its size wasn't changed: Lima didn't say how big it is now.".into());
         changed(app);
         return;
     };

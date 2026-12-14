@@ -53,6 +53,10 @@ impl Lima {
         let output = Command::new(&self.limactl)
             .args(args)
             .env("LIMA_HOME", &self.home)
+            // Never the app's own folder: a refused `edit` saves its rejected
+            // settings there (lima.REJECTED.yaml), which is `/` when the app is
+            // opened from the Finder and the source folder under `tauri dev`.
+            .current_dir(std::env::temp_dir())
             // With no terminal limactl never waits for an answer (create and
             // start are also told --tty=false).
             .stdin(Stdio::null())
@@ -87,7 +91,9 @@ impl Lima {
     /// that start. With --tty=false it never starts the machine itself.
     pub fn resize(&self, name: &str, size: Size) -> Result<(), String> {
         let (cpus, memory, disk) = (size.cpus.to_string(), size.memory_gib.to_string(), size.disk_gib.to_string());
-        self.run(&["edit", "--tty=false", "--cpus", &cpus, "--memory", &memory, "--disk", &disk, name]).map(|_| ())
+        self.run(&["edit", "--tty=false", "--cpus", &cpus, "--memory", &memory, "--disk", &disk, name])
+            .map(|_| ())
+            .map_err(|message| refusal_reason(&message).to_string())
     }
 
     pub fn stop(&self, name: &str) -> Result<(), String> {
@@ -164,6 +170,13 @@ pub fn parse_list(text: &str) -> Result<Listing, String> {
         listing.machines.insert(item.name, machine);
     }
     Ok(listing)
+}
+
+/// Why Lima refused new settings, without its note about the copy it saved
+/// ("the YAML is invalid, saved the buffer as `lima.REJECTED.yaml`: <why>").
+fn refusal_reason(message: &str) -> &str {
+    const SAVED: &str = "lima.REJECTED.yaml`: ";
+    message.find(SAVED).map_or(message, |at| &message[at + SAVED.len()..])
 }
 
 /// The reason in limactl's log (`level=fatal msg="…"`), or its last line.
@@ -267,6 +280,33 @@ mod tests {
         for lima in [listed, failed, garbled] {
             let _ = std::fs::remove_dir_all(lima.home.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn a_refused_size_says_only_why() {
+        assert_eq!(
+            refusal_reason(
+                "the YAML is invalid, saved the buffer as `lima.REJECTED.yaml`: field `disk`: shrinking the disk (100GiB --> 64GiB) is not supported"
+            ),
+            "field `disk`: shrinking the disk (100GiB --> 64GiB) is not supported"
+        );
+        assert_eq!(refusal_reason("cannot edit a running instance"), "cannot edit a running instance");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lima_runs_in_a_scratch_folder_not_the_apps() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-lima-test-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limactl = dir.join("limactl");
+        std::fs::write(&limactl, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lima = Lima::new(limactl, dir.join("home"));
+        let folder = lima.run(&["edit"]).unwrap();
+        assert_eq!(std::fs::canonicalize(folder.trim()).unwrap(), std::fs::canonicalize(std::env::temp_dir()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
