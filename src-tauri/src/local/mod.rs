@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::app::{self, desktop};
-use lima::{Lima, Machine};
+use lima::{Lima, Listing, Machine};
 use machine::Size;
 
 const REGISTRY: &str = "localWorkspaces";
@@ -31,7 +31,8 @@ const FIRST_READY_WITHIN: Duration = Duration::from_secs(60 * 60);
 const READY_WITHIN: Duration = Duration::from_secs(10 * 60);
 const NAME_MAX: usize = 60;
 
-/// A workspace this computer hosts, as remembered between launches.
+/// A workspace this computer hosts, as remembered between launches. Its size
+/// isn't kept here: Lima's settings for its machine are the one record of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalWorkspace {
@@ -40,7 +41,6 @@ pub struct LocalWorkspace {
     /// Lima's name for its machine.
     pub machine: String,
     pub port: u16,
-    pub size: Size,
 }
 
 impl LocalWorkspace {
@@ -65,8 +65,9 @@ pub struct LocalView {
     /// Whether it couldn't be told if the workspace has its owner yet, or its
     /// setup code couldn't be read: the start screen offers to check again.
     pub setup_unknown: bool,
-    /// Its processors, memory and disk, which Resize starts from.
-    pub size: Size,
+    /// Its processors, memory and disk as Lima's settings give them, which
+    /// Resize starts from; None while Lima hasn't said (Resize isn't offered).
+    pub size: Option<Size>,
 }
 
 /// What the app knows of a running workspace's owner.
@@ -99,11 +100,18 @@ impl Setup {
     }
 }
 
-/// Something under way for one workspace, or how its last attempt failed.
+/// Something under way for one workspace, or how its last attempt ended when
+/// that has to be said. Kept until the next attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
-    Busy { status: &'static str, detail: String },
+    Busy {
+        status: &'static str,
+        detail: String,
+    },
     Failed(String),
+    /// It ended with the workspace as it was, but not as asked (a size Lima
+    /// refused): said under its name while its status follows Lima.
+    Notice(String),
 }
 
 pub struct Hosting {
@@ -131,9 +139,11 @@ pub struct Hosting {
 #[derive(Debug, Default)]
 struct Inventory {
     machines: HashMap<String, Machine>,
+    /// Each machine's size, as its settings gave it at the last look kept.
+    sizes: HashMap<String, Size>,
     /// The last number given to a look or a change of the app's own.
     issued: u64,
-    /// The number of what `machines` holds.
+    /// The number of what `machines` and `sizes` hold.
     kept: u64,
 }
 
@@ -145,11 +155,12 @@ impl Inventory {
     }
 
     /// Lima's list from look `number`, unless something newer is already kept.
-    fn keep_list(&mut self, number: u64, machines: HashMap<String, Machine>) -> bool {
+    fn keep_list(&mut self, number: u64, listing: Listing) -> bool {
         if number <= self.kept {
             return false;
         }
-        self.machines = machines;
+        self.machines = listing.machines;
+        self.sizes = listing.sizes;
         self.kept = number;
         true
     }
@@ -164,6 +175,10 @@ impl Inventory {
 
     fn get(&self, name: &str) -> Option<Machine> {
         self.machines.get(name).copied()
+    }
+
+    fn size(&self, name: &str) -> Option<Size> {
+        self.sizes.get(name).copied()
     }
 }
 
@@ -291,6 +306,12 @@ impl Hosting {
             Err(reason) => phases.insert(id.to_string(), Phase::Failed(reason)),
         };
     }
+
+    /// Ends what was under way with the workspace as it was, saying why it
+    /// isn't as asked.
+    fn end_with_notice(&self, id: &str, notice: String) {
+        self.phases().insert(id.to_string(), Phase::Notice(notice));
+    }
 }
 
 /// Lima's Apple virtualization (vmType vz) and Rosetta for Linux need macOS 13.
@@ -358,12 +379,16 @@ pub fn create_failed(app: &AppHandle) -> Option<String> {
 pub fn views(app: &AppHandle) -> Vec<LocalView> {
     let hosting = hosting(app);
     let phases = hosting.phases().clone();
-    let machines = hosting.machines().machines.clone();
+    let (machines, sizes) = {
+        let inventory = hosting.machines();
+        (inventory.machines.clone(), inventory.sizes.clone())
+    };
     let setup = hosting.setup().clone();
     registry(app)
         .into_iter()
         .map(|item| {
-            let mut shown = view(&item, phases.get(&item.id), machines.get(&item.machine));
+            let mut shown =
+                view(&item, phases.get(&item.id), machines.get(&item.machine), sizes.get(&item.machine).copied());
             // Only while Möbius is up to ask for it.
             if shown.status == "running" {
                 match setup.get(&item.id) {
@@ -377,14 +402,18 @@ pub fn views(app: &AppHandle) -> Vec<LocalView> {
         .collect()
 }
 
-fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>) -> LocalView {
+fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>, size: Option<Size>) -> LocalView {
+    let notice = match phase {
+        Some(Phase::Notice(notice)) => Some(notice.clone()),
+        _ => None,
+    };
     let (status, detail) = match (phase, machine) {
         (Some(Phase::Busy { status, detail }), _) => (*status, Some(detail.clone())),
         (Some(Phase::Failed(reason)), _) => ("failed", Some(reason.clone())),
-        (None, Some(Machine::Running)) => ("running", None),
-        (None, Some(Machine::Stopped)) => ("stopped", None),
-        (None, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
-        (None, None) => ("failed", Some("Its Linux machine is missing.".into())),
+        (_, Some(Machine::Running)) => ("running", notice),
+        (_, Some(Machine::Stopped)) => ("stopped", notice),
+        (_, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
+        (_, None) => ("failed", Some("Its Linux machine is missing.".into())),
     };
     LocalView {
         id: item.id.clone(),
@@ -394,7 +423,7 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         detail,
         setup_code: None,
         setup_unknown: false,
-        size: item.size,
+        size,
     }
 }
 
@@ -424,8 +453,8 @@ pub fn spawn_refresh(app: &AppHandle) {
 async fn refresh(app: &AppHandle) {
     let Some(lima) = hosting(app).lima.clone() else { return };
     let look = hosting(app).machines().look();
-    if let Ok(Ok(machines)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
-        if hosting(app).machines().keep_list(look, machines) {
+    if let Ok(Ok(listing)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
+        if hosting(app).machines().keep_list(look, listing) {
             changed(app);
         }
     }
@@ -613,7 +642,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
         let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
         let id = new_id();
-        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port };
         list.push(item.clone());
         Ok(item)
     });
@@ -753,8 +782,7 @@ async fn stop(app: &AppHandle, id: &str) {
     refresh(app).await;
 }
 
-/// Closes the workspace if it is the one open in the window, and says whether it was.
-fn close_if_open(app: &AppHandle, item: &LocalWorkspace) -> bool {
+fn close_if_open(app: &AppHandle, item: &LocalWorkspace) {
     let open_here = desktop(app)
         .lock()
         .current
@@ -763,7 +791,6 @@ fn close_if_open(app: &AppHandle, item: &LocalWorkspace) -> bool {
     if open_here {
         app::close_workspace(app);
     }
-    open_here
 }
 
 pub fn spawn_resize(app: &AppHandle, id: String, size: Size) {
@@ -773,36 +800,43 @@ pub fn spawn_resize(app: &AppHandle, id: String, size: Size) {
 
 /// Gives a workspace new processors, memory and disk. Lima changes only a
 /// stopped machine, so a running workspace is stopped, resized and started
-/// again, and opened again if it was open here. Its data stays, and its disk
-/// only grows. A running workspace is started again even when the change
-/// fails, so a refused size never leaves it stopped.
-async fn resize(app: &AppHandle, id: &str, size: Size) {
+/// again. Its data stays, and its disk only grows. A size Lima refuses leaves
+/// the workspace as it was, running again if it was running, and says so.
+async fn resize(app: &AppHandle, id: &str, wanted: Size) {
     let Some(item) = find(app, id) else { return };
-    let size = size.resized_from(item.size, &machine::SizeBounds::for_host());
-    if size == item.size {
-        return;
-    }
-    // What Lima says now: only a running machine is stopped and started again.
+    // What Lima says now: whether it runs, and how big its settings make it.
     refresh(app).await;
-    let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
+    let (running, current) = {
+        let hosting = hosting(app);
+        let inventory = hosting.machines();
+        (inventory.get(&item.machine) == Some(Machine::Running), inventory.size(&item.machine))
+    };
     let first = if running { "Stopping to change its size…" } else { "Changing its size…" };
     if !hosting(app).begin(id, "resizing", first) {
         return;
     }
+    let Some(current) = current else {
+        hosting(app).end(id, Err("Its size wasn't changed: Lima didn't say how big it is now.".into()));
+        changed(app);
+        return;
+    };
+    let size = wanted.resized_from(current, &machine::SizeBounds::for_host());
+    if size == current {
+        hosting(app).end(id, Ok(()));
+        changed(app);
+        return;
+    }
+    // An open promised earlier must not show the workspace while it stops.
     hosting(app).cancel_opens(id);
-    let was_open = close_if_open(app, &item);
-    // Taken after the cancel above, so only a later Stop or Delete cancels it.
-    let ticket = hosting(app).ticket(id);
+    close_if_open(app, &item);
     changed(app);
     let Size { cpus, memory_gib, disk_gib } = size;
     let progress =
         Progress::begin(&item, format_args!("resizing to {cpus} CPUs, {memory_gib} GiB memory, {disk_gib} GiB disk"));
 
-    let mut stopped = !running;
     if running {
         let machine_name = item.machine.clone();
-        let result = blocking(app, move |lima| lima.stop(&machine_name)).await;
-        if let Err(reason) = result {
+        if let Err(reason) = blocking(app, move |lima| lima.stop(&machine_name)).await {
             progress.end(&Err(reason.clone()));
             hosting(app).end(id, Err(format!("Its size wasn't changed: it couldn't be stopped. {reason}")));
             refresh(app).await;
@@ -810,51 +844,40 @@ async fn resize(app: &AppHandle, id: &str, size: Size) {
         }
         hosting(app).machines().keep_change(&item.machine, Machine::Stopped);
         progress.note("machine stopped");
-        stopped = true;
+        hosting(app).step(id, "resizing", "Changing its size…");
+        changed(app);
     }
 
-    hosting(app).step(id, "resizing", "Changing its size…");
-    changed(app);
     let machine_name = item.machine.clone();
-    let mut resized = blocking(app, move |lima| lima.resize(&machine_name, cpus, memory_gib, disk_gib)).await;
-    if resized.is_ok() {
-        // Remembered once Lima has it, so the start screen offers it next time.
-        resized = update_registry(app, |list| {
-            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
-                entry.size = size;
-            }
-            Ok(())
-        });
+    let refused = blocking(app, move |lima| lima.resize(&machine_name, size)).await.err();
+    match &refused {
+        None => progress.note("size changed"),
+        Some(reason) => progress.note(format_args!("size refused: {reason}")),
     }
-    let mut result = resized.map_err(|reason| format!("Its size wasn't changed. {reason}"));
-    match &result {
-        Ok(()) => progress.note("size changed"),
-        Err(reason) => progress.note(reason),
-    }
+    let refused = refused.map(|reason| format!("Its size wasn't changed. {reason}"));
 
-    if running && stopped {
-        let detail = if result.is_ok() { "Starting with its new size…" } else { "Starting it again…" };
+    let mut started = Ok(());
+    if running {
+        let detail = if refused.is_none() { "Starting with its new size…" } else { "Starting it again…" };
         hosting(app).step(id, "resizing", detail);
         changed(app);
         let machine_name = item.machine.clone();
-        let mut started = blocking(app, move |lima| lima.start(&machine_name)).await;
+        started = blocking(app, move |lima| lima.start(&machine_name)).await;
         if started.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
             progress.note(format_args!("machine started; waiting for Möbius on port {}", item.port));
             started = wait_ready(item.port, READY_WITHIN, &progress).await;
         }
-        // The size's own failure says more than the restart's.
-        if result.is_ok() {
-            result = started;
+        progress.end(&started);
+    }
+    match (refused, started) {
+        (None, started) => hosting(app).end(id, started),
+        (Some(refused), Ok(())) => hosting(app).end_with_notice(id, refused),
+        (Some(refused), Err(reason)) => {
+            hosting(app).end(id, Err(format!("{refused} It didn't start again either: {reason}")))
         }
     }
-    progress.end(&result);
-    let ready = running && result.is_ok();
-    hosting(app).end(id, result);
     refresh(app).await;
-    if ready && was_open && hosting(app).opens_when_ready(id) {
-        app::spawn_open_local_workspace(app, item.url(), ticket);
-    }
 }
 
 /// Asks first: deleting removes everything in the workspace from this computer.
@@ -917,32 +940,58 @@ mod tests {
     use super::*;
 
     fn item() -> LocalWorkspace {
-        LocalWorkspace {
-            id: "1a2b3c4d".into(),
-            name: "My Mac".into(),
-            machine: "m-1a2b3c4d".into(),
-            port: 41234,
-            size: Size::default_for(8),
-        }
+        LocalWorkspace { id: "1a2b3c4d".into(), name: "My Mac".into(), machine: "m-1a2b3c4d".into(), port: 41234 }
     }
 
     #[test]
     fn work_under_way_shows_over_what_lima_last_said() {
         let busy = Phase::Busy { status: "stopping", detail: "Stopping…".into() };
-        let shown = view(&item(), Some(&busy), Some(&Machine::Running));
+        let shown = view(&item(), Some(&busy), Some(&Machine::Running), None);
         assert_eq!((shown.status, shown.detail.as_deref()), ("stopping", Some("Stopping…")));
     }
 
     #[test]
     fn a_failed_attempt_keeps_its_reason_until_the_next_one() {
         let failed = Phase::Failed("no space left".into());
-        let shown = view(&item(), Some(&failed), Some(&Machine::Stopped));
+        let shown = view(&item(), Some(&failed), Some(&Machine::Stopped), None);
         assert_eq!((shown.status, shown.detail.as_deref()), ("failed", Some("no space left")));
     }
 
     #[test]
+    fn a_refused_size_is_said_while_the_status_follows_lima() {
+        let notice = Phase::Notice("Its size wasn't changed. no".into());
+        let running = view(&item(), Some(&notice), Some(&Machine::Running), None);
+        assert_eq!((running.status, running.detail.as_deref()), ("running", Some("Its size wasn't changed. no")));
+        let stopped = view(&item(), Some(&notice), Some(&Machine::Stopped), None);
+        assert_eq!(stopped.status, "stopped");
+        // A machine that is gone or damaged still says so.
+        assert_eq!(view(&item(), Some(&notice), None, None).status, "failed");
+        // Nothing is under way: the next attempt can begin.
+        let hosting = Hosting::with(None);
+        hosting.end_with_notice("a", "Its size wasn't changed.".into());
+        assert!(hosting.begin("a", "resizing", "Changing its size…"));
+    }
+
+    #[test]
+    fn the_size_shown_is_limas() {
+        let size = Size { cpus: 4, memory_gib: 6, disk_gib: 100 };
+        assert_eq!(view(&item(), None, Some(&Machine::Stopped), Some(size)).size, Some(size));
+        assert_eq!(view(&item(), None, Some(&Machine::Stopped), None).size, None);
+        let mut inventory = Inventory::default();
+        let look = inventory.look();
+        let listing = Listing {
+            machines: HashMap::from([("m-1".to_string(), Machine::Stopped)]),
+            sizes: HashMap::from([("m-1".to_string(), size)]),
+        };
+        assert!(inventory.keep_list(look, listing));
+        // The app's own Start doesn't forget it.
+        inventory.keep_change("m-1", Machine::Running);
+        assert_eq!(inventory.size("m-1"), Some(size));
+    }
+
+    #[test]
     fn a_workspace_whose_machine_is_gone_can_still_be_seen() {
-        let shown = view(&item(), None, None);
+        let shown = view(&item(), None, None, None);
         assert_eq!(shown.status, "failed");
         assert_eq!(shown.url, "http://127.0.0.1:41234/");
     }
@@ -1045,7 +1094,9 @@ mod tests {
     #[test]
     fn a_look_at_lima_from_before_stop_doesnt_bring_it_back() {
         let mut inventory = Inventory::default();
-        let running = HashMap::from([("m-1".to_string(), Machine::Running)]);
+        let listing =
+            |machine| Listing { machines: HashMap::from([("m-1".to_string(), machine)]), ..Default::default() };
+        let running = listing(Machine::Running);
         let first = inventory.look();
         assert!(inventory.keep_list(first, running.clone()));
 
@@ -1060,7 +1111,7 @@ mod tests {
         assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
 
         // A look begun after Stop counts.
-        let stopped = HashMap::from([("m-1".to_string(), Machine::Stopped)]);
+        let stopped = listing(Machine::Stopped);
         let after = inventory.look();
         let later = inventory.look();
         assert!(inventory.keep_list(later, stopped));

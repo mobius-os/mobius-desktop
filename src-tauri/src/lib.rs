@@ -63,8 +63,8 @@ fn launcher_create_local(webview: Webview, app: AppHandle, name: String, cpus: u
 }
 
 /// Gives a workspace hosted on this computer a new size, chosen on the start
-/// screen. Like a new one's, it is held within what this computer can give,
-/// and its disk never shrinks (local::resize).
+/// screen. It is held within what this computer can give or the workspace
+/// already has, and its disk never shrinks (local::resize).
 #[tauri::command]
 fn launcher_resize_local(webview: Webview, app: AppHandle, id: String, cpus: u32, memory_gib: u32, disk_gib: u32) {
     if from_launcher(&webview) && app.state::<local::Hosting>().available() {

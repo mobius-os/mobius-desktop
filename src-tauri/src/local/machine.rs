@@ -41,12 +41,10 @@ impl Size {
         }
     }
 
-    /// A new size for a workspace that is `current` now: held within `bounds`
-    /// like a new one, but its disk never smaller than it is, since a disk
-    /// can grow and not shrink.
+    /// A new size for a workspace that is `current` now, held within what
+    /// Resize allows it (SizeBounds::for_resize).
     pub fn resized_from(self, current: Size, bounds: &SizeBounds) -> Self {
-        let size = self.clamped(bounds);
-        Size { disk_gib: size.disk_gib.max(current.disk_gib), ..size }
+        self.clamped(&bounds.for_resize(current))
     }
 }
 
@@ -86,6 +84,25 @@ impl SizeBounds {
         let max = Size { cpus: max_cpus, memory_gib: max_memory, disk_gib: MAX_DISK_GIB };
         let default = Size::default_for(host_cpus as usize).clamped(&SizeBounds { min, max, default: min });
         SizeBounds { min, max, default }
+    }
+
+    /// What Resize allows a workspace that is `current` now: this computer's
+    /// limits, widened to take in what it already has, so keeping a value is
+    /// always allowed; and never a smaller disk, since a disk grows but can't
+    /// shrink. The start screen's Resize form shows the same limits
+    /// (openResize in ui/launcher.js).
+    pub fn for_resize(&self, current: Size) -> SizeBounds {
+        let min = Size {
+            cpus: self.min.cpus.min(current.cpus),
+            memory_gib: self.min.memory_gib.min(current.memory_gib),
+            disk_gib: current.disk_gib,
+        };
+        let max = Size {
+            cpus: self.max.cpus.max(current.cpus),
+            memory_gib: self.max.memory_gib.max(current.memory_gib),
+            disk_gib: self.max.disk_gib.max(current.disk_gib),
+        };
+        SizeBounds { min, max, default: current }
     }
 }
 
@@ -228,11 +245,28 @@ mod tests {
         let current = Size { cpus: 4, memory_gib: 6, disk_gib: 100 };
         let smaller = Size { cpus: 2, memory_gib: 4, disk_gib: 32 };
         assert_eq!(smaller.resized_from(current, &bounds), Size { cpus: 2, memory_gib: 4, disk_gib: 100 });
-        let larger = Size { cpus: 64, memory_gib: 999, disk_gib: 200 };
-        assert_eq!(larger.resized_from(current, &bounds), Size { cpus: 8, memory_gib: 12, disk_gib: 200 });
+        let larger = Size { cpus: 64, memory_gib: 999, disk_gib: 999 };
+        assert_eq!(larger.resized_from(current, &bounds), Size { cpus: 8, memory_gib: 12, disk_gib: 256 });
+    }
+
+    #[test]
+    fn resize_keeps_what_a_workspace_already_has_beyond_todays_limits() {
+        // Made when the limits were wider (or changed outside the app).
+        let bounds = SizeBounds::from_host(8, 16);
+        let current = Size { cpus: 10, memory_gib: 14, disk_gib: 200 };
+        // Only the disk changes: processors and memory stay as they are.
+        let disk_only = Size { disk_gib: 250, ..current };
+        assert_eq!(disk_only.resized_from(current, &bounds), disk_only);
+        // They can go down, but not up past what it has.
+        let more = Size { cpus: 12, memory_gib: 15, disk_gib: 200 };
+        assert_eq!(more.resized_from(current, &bounds), current);
+        let allowed = bounds.for_resize(current);
+        assert_eq!(allowed.min, Size { cpus: 2, memory_gib: 4, disk_gib: 200 });
+        assert_eq!(allowed.max, Size { cpus: 10, memory_gib: 14, disk_gib: 256 });
         // A disk already beyond today's limit is kept, not cut down.
         let huge = Size { disk_gib: 300, ..current };
-        assert_eq!(current.resized_from(huge, &bounds).disk_gib, 300);
+        assert_eq!(huge.resized_from(huge, &bounds).disk_gib, 300);
+        assert_eq!(allowed.default, current);
     }
 
     #[test]

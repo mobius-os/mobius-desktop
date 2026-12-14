@@ -23,7 +23,7 @@ const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'
 
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
-// The local workspace the Resize form is open for, if any.
+// The local workspace the Resize form is open for ({ id, size }), if any.
 let resizing = null
 
 function render(state) {
@@ -115,6 +115,7 @@ function localRow(workspace) {
     }
     if (workspace.status === 'running') action('Stop', 'stop')
     else action('Start', 'start')
+    // Only once Lima has said how big it is: Resize starts from that.
     if (workspace.size) {
       const resize = document.createElement('button')
       resize.type = 'button'
@@ -290,12 +291,13 @@ function closeNewLocal() {
 
 // Opens the Resize form at the workspace's present size. The limits are this
 // computer's, widened to take in its present size, and the disk can't go below
-// what it is: a disk grows but doesn't shrink.
+// what it is: a disk grows but doesn't shrink. The app holds a size to the same
+// limits (SizeBounds::for_resize in src-tauri/src/local/machine.rs).
 function openResize(workspace) {
-  if (resizing === workspace.id) return
+  if (resizing && resizing.id === workspace.id) return
   closeNewLocal()
-  resizing = workspace.id
   const now = workspace.size
+  resizing = { id: workspace.id, size: now }
   const b = sizeBounds || { min: { cpus: 2, memoryGib: 4, diskGib: 16 }, max: now }
   const bound = (key, low) => ({
     min: Math.min(low, now[key]),
@@ -320,7 +322,7 @@ function closeResize() {
 // restarts it, and closes when the workspace is gone or something is under way.
 function updateResize(local) {
   if (resizing === null) return
-  const workspace = local.find((item) => item.id === resizing)
+  const workspace = local.find((item) => item.id === resizing.id)
   if (!workspace || BUSY.has(workspace.status)) {
     closeResize()
     return
@@ -357,10 +359,11 @@ $('resize-local-cancel').addEventListener('click', closeResize)
 $('resize-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
   if (resizing === null) return
-  window.desktop.resizeLocal(resizing, {
-    cpus: heldNumber($('resize-local-cpus'), Number($('resize-local-cpus').value)),
-    memoryGib: heldNumber($('resize-local-memory'), Number($('resize-local-memory').value)),
-    diskGib: heldNumber($('resize-local-disk'), Number($('resize-local-disk').value)),
+  const now = resizing.size
+  window.desktop.resizeLocal(resizing.id, {
+    cpus: heldNumber($('resize-local-cpus'), now.cpus),
+    memoryGib: heldNumber($('resize-local-memory'), now.memoryGib),
+    diskGib: heldNumber($('resize-local-disk'), now.diskGib),
   })
   closeResize()
 })
