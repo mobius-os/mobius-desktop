@@ -131,7 +131,18 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .resource.disk { flex-basis: 100%; }
 .resource-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .resource-head label { margin-bottom: 0; }
-.resource-head output { font-size: 16px; font-weight: 600; color: #fff; font-variant-numeric: tabular-nums; }
+.resource-entry { display: flex; align-items: baseline; gap: 6px; font-size: 16px; font-weight: 600; color: #fff; }
+.new-local .resource-entry input {
+  flex: none;
+  width: 6ch;
+  padding: 4px 8px;
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield;
+}
+.resource-entry input::-webkit-inner-spin-button,
+.resource-entry input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .resource input[type=range] {
   -webkit-appearance: none;
   appearance: none;

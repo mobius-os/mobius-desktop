@@ -222,21 +222,33 @@ $('other-account').addEventListener('click', () => window.desktop.signIn(true))
 $('cancel').addEventListener('click', () => window.desktop.cancelSignIn())
 $('sign-out').addEventListener('click', () => window.desktop.signOut())
 $('website').addEventListener('click', () => window.desktop.openWebsite())
-// Sets one size slider to its preset and the limits this computer allows, shows
-// the live value above it, and marks the ends of its scale. `unit` is appended
-// to each shown number (e.g. ' GB').
+// Sets one size slider to its preset and the limits this computer allows, and
+// marks the ends of its scale. The number field above the slider shows its
+// value and takes an exact one: a wide range has more whole values than a drag
+// can land on. `unit` is appended to each end of the scale (e.g. ' GB').
 function prepareResource(id, bound, unit) {
   const input = $(id)
+  const entry = $(`${id}-value`)
   if (!bound) return
   const suffix = unit || ''
-  const show = () => { $(`${id}-value`).textContent = `${input.value}${suffix}` }
-  input.min = bound.min
-  input.max = bound.max
+  for (const field of [input, entry]) {
+    field.min = bound.min
+    field.max = bound.max
+  }
   input.value = bound.default
+  entry.value = input.value
   $(`${id}-min`).textContent = `${bound.min}${suffix}`
   $(`${id}-max`).textContent = `${bound.max}${suffix}`
-  input.oninput = show
-  show()
+  input.oninput = () => { entry.value = input.value }
+  // The slider follows each valid value as it is typed. A value outside the
+  // limits is left for the form's own check to point out on Create, so a size
+  // is never changed unseen; a cleared field gets the slider's value back.
+  entry.oninput = () => {
+    if (entry.value !== '' && entry.checkValidity()) input.value = entry.value
+  }
+  entry.onchange = () => {
+    if (entry.value === '') entry.value = input.value
+  }
 }
 
 function openNewLocal() {
