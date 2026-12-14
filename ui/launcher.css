@@ -206,6 +206,9 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
   .local-item .info { flex: 1 1 calc(100% - 56px); }
   .local-item .status { margin-left: 56px; }
   .local-item .actions { margin-left: auto; }
+  /* The title takes its own row, so "Save and restart" never squeezes it. */
+  .resize-local-title { flex-basis: 100%; }
+  .resize-local-head { justify-content: flex-end; row-gap: 12px; }
 }
 
 .loading, .empty { color: var(--dim); text-align: center; padding: 48px 0; }

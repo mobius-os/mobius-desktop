@@ -168,6 +168,13 @@ enum Phase {
         detail: String,
     },
     Failed(String),
+    /// A failure kept from an earlier attempt (`failure`, a start whose Möbius
+    /// didn't answer, say), and why a later one changed nothing (`notice`):
+    /// both are said, and Start still retries.
+    FailedThen {
+        failure: String,
+        notice: String,
+    },
     /// It ended with the workspace as it was, but not as asked (a size Lima
     /// refused): said under its name while its status follows Lima.
     Notice(String),
@@ -374,11 +381,14 @@ impl Hosting {
     }
 
     /// Ends an attempt that changed nothing. How the last one ended stays: a
-    /// start that failed keeps its reason and its Start. Otherwise `notice`,
-    /// if any, says why nothing changed.
+    /// start that failed keeps its reason and its Start. `notice`, if any, says
+    /// why nothing changed, beside that failure or on its own; it replaces an
+    /// earlier attempt's notice.
     fn end_unchanged(&self, id: &str, before: Option<Phase>, notice: Option<String>) {
         let after = match (before, notice) {
-            (Some(Phase::Failed(reason)), _) => Some(Phase::Failed(reason)),
+            (Some(Phase::Failed(failure) | Phase::FailedThen { failure, .. }), Some(notice)) => {
+                Some(Phase::FailedThen { failure, notice })
+            }
             (_, Some(notice)) => Some(Phase::Notice(notice)),
             (before, None) => before,
         };
@@ -504,6 +514,7 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>,
     let (status, detail) = match (phase, machine) {
         (Some(Phase::Busy { status, detail }), _) => (*status, Some(detail.clone())),
         (Some(Phase::Failed(reason)), _) => ("failed", Some(reason.clone())),
+        (Some(Phase::FailedThen { failure, notice }), _) => ("failed", Some(format!("{failure} {notice}"))),
         (_, Some(Machine::Running)) => ("running", notice),
         (_, Some(Machine::Stopped)) => ("stopped", notice),
         (_, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
@@ -1188,9 +1199,6 @@ mod tests {
         assert!(hosting.begin_from("a", "resizing", "Checking its size…").is_none());
         hosting.end_unchanged("a", before.clone(), None);
         assert_eq!(hosting.phases().get("a"), Some(&timed_out));
-        // Also when it says why nothing changed.
-        hosting.end_unchanged("a", before, Some("Its size wasn't changed.".into()));
-        assert_eq!(hosting.phases().get("a"), Some(&timed_out));
         // Otherwise the row says why, or stays as it was.
         let before = hosting.begin_from("b", "resizing", "Checking its size…").unwrap();
         hosting.end_unchanged("b", before, Some("Its size wasn't changed.".into()));
@@ -1198,6 +1206,35 @@ mod tests {
         let before = hosting.begin_from("c", "resizing", "Checking its size…").unwrap();
         hosting.end_unchanged("c", before, None);
         assert_eq!(hosting.phases().get("c"), None);
+    }
+
+    #[test]
+    fn a_refused_resize_is_said_beside_a_failed_start() {
+        let hosting = Hosting::with(None);
+        let timed_out = "Möbius didn't start in time.";
+        hosting.phases().insert("a".into(), Phase::Failed(timed_out.into()));
+        // The fresh list failed, or the size moved: both are said, and the
+        // row still reads "Didn't work" with its Start.
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("a", before, Some("Its size wasn't changed: Lima didn't say how big it is now.".into()));
+        let shown = view(&item(), hosting.phases().get("a"), Some(&Machine::Running), None);
+        assert_eq!(shown.status, "failed");
+        assert_eq!(
+            shown.detail.as_deref(),
+            Some("Möbius didn't start in time. Its size wasn't changed: Lima didn't say how big it is now.")
+        );
+        // The next refusal replaces that notice; the failure stays once.
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("a", before, Some("Open Resize again.".into()));
+        let shown = view(&item(), hosting.phases().get("a"), Some(&Machine::Running), None);
+        assert_eq!(shown.detail.as_deref(), Some("Möbius didn't start in time. Open Resize again."));
+        // A Resize with nothing to change keeps both as they are.
+        let kept = hosting.phases().get("a").cloned();
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("a", before, None);
+        assert_eq!(hosting.phases().get("a").cloned(), kept);
+        // A new attempt (Start) begins over it as over any failure.
+        assert!(hosting.begin("a", "starting", "Starting…"));
     }
 
     #[test]
