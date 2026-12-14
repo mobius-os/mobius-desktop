@@ -29,6 +29,78 @@ impl Size {
         let cpus = (available_cpus / 2).clamp(2, 4) as u32;
         Size { cpus, memory_gib: 6, disk_gib: 64 }
     }
+
+    /// The same size held within `bounds`, so a value the start screen sent can
+    /// never ask for more than this computer can give (or less than Möbius
+    /// needs). Each dimension is clamped on its own.
+    pub fn clamped(self, bounds: &SizeBounds) -> Self {
+        Size {
+            cpus: self.cpus.clamp(bounds.min.cpus, bounds.max.cpus),
+            memory_gib: self.memory_gib.clamp(bounds.min.memory_gib, bounds.max.memory_gib),
+            disk_gib: self.disk_gib.clamp(bounds.min.disk_gib, bounds.max.disk_gib),
+        }
+    }
+}
+
+/// How small and how large a local workspace may be on this computer, and the
+/// size it starts proposing. The start screen (ui/launcher.js) shows these as
+/// the limits and the preset of the "New workspace" form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeBounds {
+    pub min: Size,
+    pub max: Size,
+    pub default: Size,
+}
+
+/// Smallest Möbius is comfortable in.
+const MIN_CPUS: u32 = 2;
+const MIN_MEMORY_GIB: u32 = 4;
+const MIN_DISK_GIB: u32 = 16;
+/// The disk only grows as it fills, up to its size, so a generous ceiling costs
+/// nothing until it's used.
+const MAX_DISK_GIB: u32 = 256;
+/// Left for the computer itself, so a full-size machine never starves macOS.
+const MEMORY_HEADROOM_GIB: u32 = 4;
+
+impl SizeBounds {
+    /// The limits this computer allows and the size to propose, from how many
+    /// processors and how much memory it has.
+    pub fn for_host() -> Self {
+        Self::from_host(host_cpus(), host_memory_gib())
+    }
+
+    /// Split out so it can be checked without a real computer.
+    fn from_host(host_cpus: u32, host_memory_gib: u32) -> Self {
+        let max_cpus = host_cpus.max(MIN_CPUS);
+        let max_memory = host_memory_gib.saturating_sub(MEMORY_HEADROOM_GIB).max(MIN_MEMORY_GIB);
+        let min = Size { cpus: MIN_CPUS, memory_gib: MIN_MEMORY_GIB, disk_gib: MIN_DISK_GIB };
+        let max = Size { cpus: max_cpus, memory_gib: max_memory, disk_gib: MAX_DISK_GIB };
+        let default = Size::default_for(host_cpus as usize).clamped(&SizeBounds { min, max, default: min });
+        SizeBounds { min, max, default }
+    }
+}
+
+/// How many processors this computer has for a machine to use.
+pub fn host_cpus() -> u32 {
+    std::thread::available_parallelism().map_or(4, |n| usize::from(n) as u32).max(MIN_CPUS)
+}
+
+/// How much memory this computer has, in whole GiB. Falls back to 8 when it
+/// can't be read, which only affects the limit the form offers.
+pub fn host_memory_gib() -> u32 {
+    host_memory_bytes().map_or(8, |bytes| (bytes / (1024 * 1024 * 1024)) as u32).max(MIN_MEMORY_GIB)
+}
+
+#[cfg(target_os = "macos")]
+fn host_memory_bytes() -> Option<u64> {
+    let output = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+    std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_memory_bytes() -> Option<u64> {
+    None
 }
 
 /// The workspace's address on this computer. Only this computer can reach it.
@@ -111,6 +183,35 @@ mod tests {
         assert_eq!(Size::default_for(16).cpus, 4);
         assert_eq!(Size::default_for(6).cpus, 3);
         assert_eq!(Size::default_for(2).cpus, 2);
+    }
+
+    #[test]
+    fn bounds_leave_room_for_the_computer_and_never_drop_below_the_minimum() {
+        let roomy = SizeBounds::from_host(16, 32);
+        assert_eq!(roomy.min, Size { cpus: 2, memory_gib: 4, disk_gib: 16 });
+        assert_eq!(roomy.max.cpus, 16);
+        assert_eq!(roomy.max.memory_gib, 28); // 32 GiB, less 4 for macOS.
+        assert_eq!(roomy.max.disk_gib, 256);
+        assert_eq!(roomy.default, Size { cpus: 4, memory_gib: 6, disk_gib: 64 });
+
+        // A small computer still gets a usable, non-empty range.
+        let small = SizeBounds::from_host(2, 8);
+        assert_eq!(small.max.cpus, 2);
+        assert_eq!(small.max.memory_gib, 4);
+        assert!(small.min.memory_gib <= small.max.memory_gib);
+        // The proposed default is held inside the range it offers.
+        assert_eq!(small.default, small.default.clamped(&small));
+    }
+
+    #[test]
+    fn a_chosen_size_is_held_inside_the_bounds() {
+        let bounds = SizeBounds::from_host(8, 16);
+        let too_big = Size { cpus: 64, memory_gib: 999, disk_gib: 9999 };
+        assert_eq!(too_big.clamped(&bounds), bounds.max);
+        let too_small = Size { cpus: 1, memory_gib: 1, disk_gib: 1 };
+        assert_eq!(too_small.clamped(&bounds), bounds.min);
+        let fine = Size { cpus: 6, memory_gib: 8, disk_gib: 100 };
+        assert_eq!(fine.clamped(&bounds), fine);
     }
 
     #[test]

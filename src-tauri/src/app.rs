@@ -59,6 +59,9 @@ pub struct LauncherState {
     pub workspaces: Vec<Workspace>,
     /// Whether this computer can host workspaces (local/mod.rs).
     pub local_available: bool,
+    /// The sizes a new local workspace may take, and the one to propose; set
+    /// when this computer can host. Filled in when published.
+    pub local_sizes: Option<local::machine::SizeBounds>,
     /// The workspaces this computer hosts; filled in when published.
     pub local: Vec<local::LocalView>,
     /// Why the last New workspace couldn't begin; filled in when published.
@@ -993,6 +996,9 @@ pub fn publish(app: &AppHandle) {
     let mut state = desktop(app).lock().state.clone();
     if state.screen == "workspaces" {
         state.local_available = app.state::<local::Hosting>().available();
+        if state.local_available {
+            state.local_sizes = Some(local::size_bounds());
+        }
         state.local = local::views(app);
         state.local_error = local::create_failed(app);
     }

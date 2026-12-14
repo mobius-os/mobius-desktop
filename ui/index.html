@@ -57,7 +57,24 @@
           <button class="primary small" type="submit">Create</button>
           <button id="new-local-cancel" class="link" type="button">Cancel</button>
         </div>
-        <p class="hint">It uses up to 6 GB of memory while running and keeps its data on this computer. The first start downloads Linux and Möbius, which takes several minutes.</p>
+        <div class="resources">
+          <div class="resource">
+            <label for="new-local-cpus">Processors</label>
+            <input id="new-local-cpus" type="number" step="1" inputmode="numeric" autocomplete="off" required>
+            <span class="resource-unit" id="new-local-cpus-range"></span>
+          </div>
+          <div class="resource">
+            <label for="new-local-memory">Memory</label>
+            <input id="new-local-memory" type="number" step="1" inputmode="numeric" autocomplete="off" required>
+            <span class="resource-unit">GB<span id="new-local-memory-range"></span></span>
+          </div>
+          <div class="resource">
+            <label for="new-local-disk">Disk</label>
+            <input id="new-local-disk" type="number" step="1" inputmode="numeric" autocomplete="off" required>
+            <span class="resource-unit">GB<span id="new-local-disk-range"></span></span>
+          </div>
+        </div>
+        <p class="hint">The machine may use this much memory and these processors while running; the disk only grows as it fills, up to its size. Its data stays on this computer. The first start downloads Linux and Möbius, which takes several minutes.</p>
       </form>
       <p id="local-error" class="error local-error" role="alert" hidden></p>
       <ul id="local-list" class="list"></ul>
