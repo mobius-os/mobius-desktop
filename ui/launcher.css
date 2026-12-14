@@ -126,6 +126,9 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .new-local input:focus-visible { outline: 2px solid var(--lavender); outline-offset: 1px; }
 .resources { display: flex; gap: 18px; margin-top: 16px; flex-wrap: wrap; }
 .resource { flex: 1; min-width: 150px; }
+/* Disk spans the full width so dragging can reach each of its ~241 one-GB
+   choices; the narrower processor and memory sliders share the row above. */
+.resource.disk { flex-basis: 100%; }
 .resource-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .resource-head label { margin-bottom: 0; }
 .resource-head output { font-size: 16px; font-weight: 600; color: #fff; font-variant-numeric: tabular-nums; }
@@ -136,7 +139,7 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
   height: 4px;
   padding: 0;
   margin: 0;
-  background: var(--line);
+  background: var(--dim);
   border: none;
   border-radius: 999px;
   cursor: pointer;
