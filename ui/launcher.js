@@ -24,12 +24,9 @@ const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
 // The local workspace the Resize form is open for, if any: { id, size } with
-// the size it opened at, whether saving restarts it as the form says, and
-// whether that changed during a press still under way (`stale`, below).
+// the size it opened at, and whether saving restarts it, as the form said
+// when it opened.
 let resizing = null
-// Whether a press in the Resize form is under way: a pointer or Space/Enter
-// went down there and hasn't come up yet.
-let pressing = false
 
 function render(state) {
   if (!state) return
@@ -302,7 +299,12 @@ function openResize(workspace) {
   if (resizing && resizing.id === workspace.id) return
   closeNewLocal()
   const now = workspace.size
-  resizing = { id: workspace.id, size: now, restart: false, stale: false }
+  // Whether saving restarts it is settled here, with the label that says so,
+  // and stays for as long as the form is open: no refresh can turn a press on
+  // "Save" into a restart. If the machine starts meanwhile, the app refuses
+  // and the row says to open Resize again (local::plan_resize).
+  const restart = workspace.running === true
+  resizing = { id: workspace.id, size: now, restart }
   const b = sizeBounds || { min: { cpus: 2, memoryGib: 4, diskGib: 16 }, max: now }
   const bound = (key, low) => ({
     min: Math.min(low, now[key]),
@@ -313,6 +315,12 @@ function openResize(workspace) {
   prepareResource('resize-local-memory', bound('memoryGib', b.min.memoryGib), ' GB')
   prepareResource('resize-local-disk', bound('diskGib', now.diskGib), ' GB')
   $('resize-local-title').textContent = `Resize “${workspace.name}”`
+  // Its machine may run while the row says "Didn't work" (Möbius didn't answer
+  // a start), so this follows the machine, not the row's status.
+  $('resize-local-save').textContent = restart ? 'Save and restart' : 'Save'
+  $('resize-local-hint').textContent = restart
+    ? 'Saving stops this workspace, changes its size and starts it again, which takes a minute or two. Its chats, apps and files stay. The disk can grow but not shrink.'
+    : 'The new size is used from its next start. Its chats, apps and files stay. The disk can grow but not shrink.'
   $('resize-local-form').hidden = false
   updateResize([workspace])
   $('resize-local-cpus').focus()
@@ -323,25 +331,11 @@ function closeResize() {
   $('resize-local-form').hidden = true
 }
 
-// Keeps the open Resize form true to its workspace: it says whether saving
-// restarts it, and closes when the workspace is gone or something is under way.
-// Its machine may run while the row says "Didn't work" (Möbius didn't answer a
-// start), so this follows the machine. The app restarts only when it was said:
-// a press that began under the other label is dropped (the submit handler).
+// Closes the open Resize form when its workspace is gone or something is under way.
 function updateResize(local) {
   if (resizing === null) return
   const workspace = local.find((item) => item.id === resizing.id)
-  if (!workspace || BUSY.has(workspace.status)) {
-    closeResize()
-    return
-  }
-  const running = workspace.running === true
-  if (running !== resizing.restart && pressing) resizing.stale = true
-  resizing.restart = running
-  $('resize-local-save').textContent = running ? 'Save and restart' : 'Save'
-  $('resize-local-hint').textContent = running
-    ? 'Saving stops this workspace, changes its size and starts it again, which takes a minute or two. Its chats, apps and files stay. The disk can grow but not shrink.'
-    : 'The new size is used from its next start. Its chats, apps and files stay. The disk can grow but not shrink.'
+  if (!workspace || BUSY.has(workspace.status)) closeResize()
 }
 
 // Keeps a size input a whole number within its limits.
@@ -366,33 +360,9 @@ $('new-local-form').addEventListener('submit', (event) => {
   closeNewLocal()
 })
 $('resize-local-cancel').addEventListener('click', closeResize)
-// A press says yes only to the label it began under. One that was under way
-// when a refresh changed whether saving restarts is dropped: the form stays as
-// it is, now saying what saving does, and takes a fresh press.
-$('resize-local-form').addEventListener('pointerdown', () => {
-  pressing = true
-  if (resizing) resizing.stale = false
-})
-$('resize-local-form').addEventListener('keydown', (event) => {
-  if (event.repeat || (event.key !== ' ' && event.key !== 'Enter')) return
-  pressing = true
-  if (resizing) resizing.stale = false
-})
-// Ended anywhere, or by the window losing focus (its key-up goes elsewhere).
-// Not on a field's blur: pressing Save moves the focus to it.
-for (const name of ['pointerup', 'pointercancel', 'keyup']) {
-  window.addEventListener(name, () => { pressing = false }, true)
-}
-window.addEventListener('blur', (event) => {
-  if (event.target === window) pressing = false
-})
 $('resize-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
   if (resizing === null) return
-  if (resizing.stale) {
-    resizing.stale = false
-    return
-  }
   const now = resizing.size
   // The size it opened at goes too: the app changes nothing if the workspace
   // isn't that size any more, so values left alone never undo a newer size.
