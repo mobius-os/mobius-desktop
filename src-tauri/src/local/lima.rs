@@ -12,6 +12,8 @@ use std::{
 
 use serde::Deserialize;
 
+use super::machine::Size;
+
 /// What Lima reports about one machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Machine {
@@ -19,6 +21,16 @@ pub enum Machine {
     Stopped,
     /// Lima can't use it (a damaged or half-made machine).
     Broken,
+}
+
+/// What `limactl list` says about the app's machines, by name: whether each
+/// runs, and how big its settings make it. Lima's settings are the one record
+/// of a machine's size, so the app never keeps a copy that could disagree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub machines: HashMap<String, Machine>,
+    /// Missing for a machine whose settings Lima couldn't read.
+    pub sizes: HashMap<String, Size>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +53,10 @@ impl Lima {
         let output = Command::new(&self.limactl)
             .args(args)
             .env("LIMA_HOME", &self.home)
+            // Never the app's own folder: a refused `edit` saves its rejected
+            // settings there (lima.REJECTED.yaml), which is `/` when the app is
+            // opened from the Finder and the source folder under `tauri dev`.
+            .current_dir(std::env::temp_dir())
             // With no terminal limactl never waits for an answer (create and
             // start are also told --tty=false).
             .stdin(Stdio::null())
@@ -70,6 +86,16 @@ impl Lima {
         self.run(&["start", "--tty=false", name]).map(|_| ())
     }
 
+    /// Gives a stopped machine a new size, used from its next start. Lima
+    /// refuses to change a running machine or shrink a disk; the disk grows on
+    /// that start. With --tty=false it never starts the machine itself.
+    pub fn resize(&self, name: &str, size: Size) -> Result<(), String> {
+        let (cpus, memory, disk) = (size.cpus.to_string(), size.memory_gib.to_string(), size.disk_gib.to_string());
+        self.run(&["edit", "--tty=false", "--cpus", &cpus, "--memory", &memory, "--disk", &disk, name])
+            .map(|_| ())
+            .map_err(|message| refusal_reason(&message).to_string())
+    }
+
     pub fn stop(&self, name: &str) -> Result<(), String> {
         self.run(&["stop", name]).map(|_| ())
     }
@@ -88,7 +114,7 @@ impl Lima {
     }
 
     /// Every machine of the app's, by name.
-    pub fn machines(&self) -> Result<HashMap<String, Machine>, String> {
+    pub fn machines(&self) -> Result<Listing, String> {
         self.run(&["list", "--json"]).and_then(|text| parse_list(&text))
     }
 
@@ -96,7 +122,7 @@ impl Lima {
     /// is still there (Lima leaves out of its list a machine it can't read).
     /// An error when that can't be told.
     pub fn has(&self, name: &str) -> Result<bool, String> {
-        if self.machines()?.contains_key(name) {
+        if self.machines()?.machines.contains_key(name) {
             return Ok(true);
         }
         match std::fs::symlink_metadata(self.home.join(name)) {
@@ -110,25 +136,47 @@ impl Lima {
 /// `limactl list --json` prints one JSON object per machine, one per line
 /// (nothing when there are none). A line that isn't one makes the whole list
 /// unreadable: a machine missing from it must really be gone.
-pub fn parse_list(text: &str) -> Result<HashMap<String, Machine>, String> {
+pub fn parse_list(text: &str) -> Result<Listing, String> {
     #[derive(Deserialize)]
     struct Item {
         name: String,
         status: String,
+        /// From the machine's settings; left out (or 0) when Lima couldn't read them.
+        #[serde(default)]
+        cpus: u32,
+        /// Bytes.
+        #[serde(default)]
+        memory: u64,
+        /// Bytes.
+        #[serde(default)]
+        disk: u64,
     }
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let item = serde_json::from_str::<Item>(line)
-                .map_err(|_| "Lima's list of machines couldn't be read.".to_string())?;
-            let machine = match item.status.as_str() {
-                "Running" => Machine::Running,
-                "Stopped" => Machine::Stopped,
-                _ => Machine::Broken,
-            };
-            Ok((item.name, machine))
-        })
-        .collect()
+    let mut listing = Listing::default();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let item =
+            serde_json::from_str::<Item>(line).map_err(|_| "Lima's list of machines couldn't be read.".to_string())?;
+        let machine = match item.status.as_str() {
+            "Running" => Machine::Running,
+            "Stopped" => Machine::Stopped,
+            _ => Machine::Broken,
+        };
+        if item.cpus > 0 && item.memory > 0 && item.disk > 0 {
+            // The app gives whole GiB; anything else is rounded up, so a disk
+            // is never shown smaller than it is (Lima refuses to shrink one).
+            let gib = |bytes: u64| u32::try_from(bytes.div_ceil(1 << 30)).unwrap_or(u32::MAX);
+            let size = Size { cpus: item.cpus, memory_gib: gib(item.memory), disk_gib: gib(item.disk) };
+            listing.sizes.insert(item.name.clone(), size);
+        }
+        listing.machines.insert(item.name, machine);
+    }
+    Ok(listing)
+}
+
+/// Why Lima refused new settings, without its note about the copy it saved
+/// ("the YAML is invalid, saved the buffer as `lima.REJECTED.yaml`: <why>").
+fn refusal_reason(message: &str) -> &str {
+    const SAVED: &str = "lima.REJECTED.yaml`: ";
+    message.find(SAVED).map_or(message, |at| &message[at + SAVED.len()..])
 }
 
 /// The reason in limactl's log (`level=fatal msg="…"`), or its last line.
@@ -161,12 +209,32 @@ mod tests {
             r#"{"name":"m-000000","status":"Broken"}"#,
             "\n"
         );
-        let list = parse_list(text).unwrap();
+        let list = parse_list(text).unwrap().machines;
         assert_eq!(list.len(), 3);
         assert_eq!(list["m-1a2b3c"], Machine::Running);
         assert_eq!(list["m-4d5e6f"], Machine::Stopped);
         assert_eq!(list["m-000000"], Machine::Broken);
-        assert_eq!(parse_list("").unwrap().len(), 0);
+        assert_eq!(parse_list("").unwrap(), Listing::default());
+    }
+
+    #[test]
+    fn a_machines_size_is_read_from_limas_own_settings() {
+        let text = concat!(
+            // 6 GiB and 100 GiB, as Lima reports them: bytes.
+            r#"{"name":"m-1","status":"Stopped","cpus":4,"memory":6442450944,"disk":107374182400}"#,
+            "\n",
+            // Settings Lima couldn't read: no size, rather than a made-up one.
+            r#"{"name":"m-2","status":"Broken"}"#,
+            "\n",
+            // A disk of 64.5 GiB is offered as 65, never less than it is.
+            r#"{"name":"m-3","status":"Running","cpus":2,"memory":4294967296,"disk":69256347648}"#,
+            "\n"
+        );
+        let list = parse_list(text).unwrap();
+        assert_eq!(list.sizes["m-1"], Size { cpus: 4, memory_gib: 6, disk_gib: 100 });
+        assert!(!list.sizes.contains_key("m-2"));
+        assert_eq!(list.machines["m-2"], Machine::Broken);
+        assert_eq!(list.sizes["m-3"].disk_gib, 65);
     }
 
     #[test]
@@ -212,6 +280,33 @@ mod tests {
         for lima in [listed, failed, garbled] {
             let _ = std::fs::remove_dir_all(lima.home.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn a_refused_size_says_only_why() {
+        assert_eq!(
+            refusal_reason(
+                "the YAML is invalid, saved the buffer as `lima.REJECTED.yaml`: field `disk`: shrinking the disk (100GiB --> 64GiB) is not supported"
+            ),
+            "field `disk`: shrinking the disk (100GiB --> 64GiB) is not supported"
+        );
+        assert_eq!(refusal_reason("cannot edit a running instance"), "cannot edit a running instance");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lima_runs_in_a_scratch_folder_not_the_apps() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-lima-test-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limactl = dir.join("limactl");
+        std::fs::write(&limactl, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lima = Lima::new(limactl, dir.join("home"));
+        let folder = lima.run(&["edit"]).unwrap();
+        assert_eq!(std::fs::canonicalize(folder.trim()).unwrap(), std::fs::canonicalize(std::env::temp_dir()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

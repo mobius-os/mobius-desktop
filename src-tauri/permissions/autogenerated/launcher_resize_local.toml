@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launcher-resize-local"
+description = "Enables the launcher_resize_local command without any pre-configured scope."
+commands.allow = ["launcher_resize_local"]
+
+[[permission]]
+identifier = "deny-launcher-resize-local"
+description = "Denies the launcher_resize_local command without any pre-configured scope."
+commands.deny = ["launcher_resize_local"]

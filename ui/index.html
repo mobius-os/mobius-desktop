@@ -85,6 +85,40 @@
         </div>
         <p class="hint">The machine may use this much memory and these processors while running; the disk only grows as it fills, up to its size. Its data stays on this computer. The first start downloads Linux and Möbius, which takes several minutes.</p>
       </form>
+      <form id="resize-local-form" class="new-local resize-local" hidden aria-labelledby="resize-local-title">
+        <div class="new-local-row resize-local-head">
+          <h3 id="resize-local-title" class="resize-local-title">Resize</h3>
+          <button id="resize-local-save" class="primary small" type="submit">Save</button>
+          <button id="resize-local-cancel" class="link" type="button">Cancel</button>
+        </div>
+        <div class="resources">
+          <div class="resource">
+            <div class="resource-head">
+              <label for="resize-local-cpus">Processors</label>
+              <span class="resource-entry"><input id="resize-local-cpus-value" type="number" step="1" inputmode="numeric" autocomplete="off" aria-label="Processors, exact number"></span>
+            </div>
+            <input id="resize-local-cpus" type="range" step="1" autocomplete="off">
+            <div class="resource-scale"><span id="resize-local-cpus-min"></span><span id="resize-local-cpus-max"></span></div>
+          </div>
+          <div class="resource">
+            <div class="resource-head">
+              <label for="resize-local-memory">Memory</label>
+              <span class="resource-entry"><input id="resize-local-memory-value" type="number" step="1" inputmode="numeric" autocomplete="off" aria-label="Memory in GB"><span>GB</span></span>
+            </div>
+            <input id="resize-local-memory" type="range" step="1" autocomplete="off">
+            <div class="resource-scale"><span id="resize-local-memory-min"></span><span id="resize-local-memory-max"></span></div>
+          </div>
+          <div class="resource disk">
+            <div class="resource-head">
+              <label for="resize-local-disk">Disk</label>
+              <span class="resource-entry"><input id="resize-local-disk-value" type="number" step="1" inputmode="numeric" autocomplete="off" aria-label="Disk in GB"><span>GB</span></span>
+            </div>
+            <input id="resize-local-disk" type="range" step="1" autocomplete="off">
+            <div class="resource-scale"><span id="resize-local-disk-min"></span><span id="resize-local-disk-max"></span></div>
+          </div>
+        </div>
+        <p id="resize-local-hint" class="hint"></p>
+      </form>
       <p id="local-error" class="error local-error" role="alert" hidden></p>
       <ul id="local-list" class="list"></ul>
     </section>

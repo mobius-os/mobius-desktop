@@ -62,6 +62,25 @@ fn launcher_create_local(webview: Webview, app: AppHandle, name: String, cpus: u
     }
 }
 
+/// Gives a workspace hosted on this computer a new size, chosen on the start
+/// screen. It is held within what this computer can give or the workspace
+/// already has, and its disk never shrinks. It changes only while the
+/// workspace is still the size the form opened at (`from`), and a running one
+/// is restarted only when the form said so (`restart`; local::resize).
+#[tauri::command]
+fn launcher_resize_local(
+    webview: Webview,
+    app: AppHandle,
+    id: String,
+    size: local::machine::Size,
+    from: local::machine::Size,
+    restart: bool,
+) {
+    if from_launcher(&webview) && app.state::<local::Hosting>().available() {
+        local::spawn_resize(&app, id, local::ResizeRequest { size, from, restart });
+    }
+}
+
 /// Opens, starts, stops or deletes a workspace hosted on this computer.
 /// Delete asks first, in a dialog of the app's own.
 #[tauri::command]
@@ -169,6 +188,7 @@ pub fn run() {
             launcher_sign_out,
             launcher_open_website,
             launcher_create_local,
+            launcher_resize_local,
             launcher_local,
             native_sign_out,
             native_start_dictation,

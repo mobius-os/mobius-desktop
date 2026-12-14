@@ -13,15 +13,20 @@ const LOCAL_STATUS = {
   creating: 'Setting up',
   starting: 'Starting',
   running: 'Running',
+  resizing: 'Resizing',
   stopping: 'Stopping',
   stopped: 'Stopped',
   deleting: 'Deleting',
   failed: "Didn't work",
 }
-const BUSY = new Set(['creating', 'starting', 'stopping', 'deleting'])
+const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'])
 
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
+// The local workspace the Resize form is open for, if any: { id, size } with
+// the size it opened at, and whether saving restarts it, as the form said
+// when it opened.
+let resizing = null
 
 function render(state) {
   if (!state) return
@@ -64,6 +69,7 @@ function render(state) {
   $('local-error').hidden = !state.localError
   $('local-error').textContent = state.localError || ''
   $('local-list').replaceChildren(...local.map(localRow))
+  updateResize(local)
 }
 
 function localRow(workspace) {
@@ -111,6 +117,18 @@ function localRow(workspace) {
     }
     if (workspace.status === 'running') action('Stop', 'stop')
     else action('Start', 'start')
+    // Only once Lima has said how big it is: Resize starts from that.
+    if (workspace.size) {
+      const resize = document.createElement('button')
+      resize.type = 'button'
+      resize.className = 'ghost small'
+      resize.textContent = 'Resize'
+      resize.addEventListener('click', (event) => {
+        event.stopPropagation()
+        openResize(workspace)
+      })
+      actions.append(resize)
+    }
     action('Delete', 'delete')
     item.append(actions)
     const open = () => window.desktop.local(workspace.id, 'open')
@@ -254,6 +272,7 @@ function prepareResource(id, bound, unit) {
 function openNewLocal() {
   // Sizes are seeded only when a closed form opens, never over a draft.
   if (!$('new-local-form').hidden) return
+  closeResize()
   if (sizeBounds) {
     prepareResource('new-local-cpus',
       { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, '')
@@ -270,6 +289,53 @@ function openNewLocal() {
 function closeNewLocal() {
   $('new-local-form').hidden = true
   $('new-local').hidden = false
+}
+
+// Opens the Resize form at the workspace's present size. The limits are this
+// computer's, widened to take in its present size, and the disk can't go below
+// what it is: a disk grows but doesn't shrink. The app holds a size to the same
+// limits (SizeBounds::for_resize in src-tauri/src/local/machine.rs).
+function openResize(workspace) {
+  if (resizing && resizing.id === workspace.id) return
+  closeNewLocal()
+  const now = workspace.size
+  // Whether saving restarts it is settled here, with the label that says so,
+  // and stays for as long as the form is open: no refresh can turn a press on
+  // "Save" into a restart. If the machine starts meanwhile, the app refuses
+  // and the row says to open Resize again (local::plan_resize).
+  const restart = workspace.running === true
+  resizing = { id: workspace.id, size: now, restart }
+  const b = sizeBounds || { min: { cpus: 2, memoryGib: 4, diskGib: 16 }, max: now }
+  const bound = (key, low) => ({
+    min: Math.min(low, now[key]),
+    max: Math.max(b.max[key], now[key]),
+    default: now[key],
+  })
+  prepareResource('resize-local-cpus', bound('cpus', b.min.cpus), '')
+  prepareResource('resize-local-memory', bound('memoryGib', b.min.memoryGib), ' GB')
+  prepareResource('resize-local-disk', bound('diskGib', now.diskGib), ' GB')
+  $('resize-local-title').textContent = `Resize “${workspace.name}”`
+  // Its machine may run while the row says "Didn't work" (Möbius didn't answer
+  // a start), so this follows the machine, not the row's status.
+  $('resize-local-save').textContent = restart ? 'Save and restart' : 'Save'
+  $('resize-local-hint').textContent = restart
+    ? 'Saving stops this workspace, changes its size and starts it again, which takes a minute or two. Its chats, apps and files stay. The disk can grow but not shrink.'
+    : 'The new size is used from its next start. Its chats, apps and files stay. The disk can grow but not shrink.'
+  $('resize-local-form').hidden = false
+  updateResize([workspace])
+  $('resize-local-cpus').focus()
+}
+
+function closeResize() {
+  resizing = null
+  $('resize-local-form').hidden = true
+}
+
+// Closes the open Resize form when its workspace is gone or something is under way.
+function updateResize(local) {
+  if (resizing === null) return
+  const workspace = local.find((item) => item.id === resizing.id)
+  if (!workspace || BUSY.has(workspace.status)) closeResize()
 }
 
 // Keeps a size input a whole number within its limits.
@@ -292,6 +358,20 @@ $('new-local-form').addEventListener('submit', (event) => {
     diskGib: heldNumber($('new-local-disk'), d.diskGib),
   })
   closeNewLocal()
+})
+$('resize-local-cancel').addEventListener('click', closeResize)
+$('resize-local-form').addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (resizing === null) return
+  const now = resizing.size
+  // The size it opened at goes too: the app changes nothing if the workspace
+  // isn't that size any more, so values left alone never undo a newer size.
+  window.desktop.resizeLocal(resizing.id, {
+    cpus: heldNumber($('resize-local-cpus'), now.cpus),
+    memoryGib: heldNumber($('resize-local-memory'), now.memoryGib),
+    diskGib: heldNumber($('resize-local-disk'), now.diskGib),
+  }, now, resizing.restart)
+  closeResize()
 })
 window.addEventListener('focus', () => {
   if (!$('workspaces').hidden) window.desktop.refresh()

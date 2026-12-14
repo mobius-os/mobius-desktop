@@ -3,6 +3,11 @@
 ;(() => {
   const internals = window.__TAURI_INTERNALS__
   const invoke = (command, args) => internals.invoke(command, args)
+  const sizeArgument = (size) => ({
+    cpus: Number(size.cpus),
+    memoryGib: Number(size.memoryGib),
+    diskGib: Number(size.diskGib),
+  })
   window.desktop = Object.freeze({
     state: () => invoke('launcher_state'),
     signIn: (forceLogin = false) => invoke('launcher_sign_in', { forceLogin: forceLogin === true }),
@@ -16,6 +21,12 @@
       cpus: Number(size.cpus),
       memoryGib: Number(size.memoryGib),
       diskGib: Number(size.diskGib),
+    }),
+    resizeLocal: (id, size, from, restart) => invoke('launcher_resize_local', {
+      id: String(id),
+      size: sizeArgument(size),
+      from: sizeArgument(from),
+      restart: restart === true,
     }),
     local: (id, action) => invoke('launcher_local', { id: String(id), action: String(action) }),
     onState: (listener) => invoke('plugin:event|listen', {

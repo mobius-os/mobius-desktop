@@ -175,7 +175,7 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .local-item .title { overflow-wrap: anywhere; }
 .local-badge { background: #2a2a31; }
 .list li.busy { cursor: default; }
-.status.creating, .status.stopping, .status.deleting { color: #ffc857; }
+.status.creating, .status.resizing, .status.stopping, .status.deleting { color: #ffc857; }
 .status.running { color: #7bd88f; }
 .url.detail { white-space: normal; }
 .failed-detail { color: var(--danger); }
@@ -195,6 +195,8 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 }
 .setup-code .hint { margin-top: 6px; }
 .setup-code code { white-space: nowrap; }
+.resize-local-head { justify-content: space-between; flex-wrap: wrap; }
+.resize-local-title { flex: 1; margin: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 .local-error { text-align: left; max-width: none; margin: 0 0 10px; }
 
 /* Narrow windows (the app's is at least 380 px wide): the status and buttons
@@ -204,6 +206,9 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
   .local-item .info { flex: 1 1 calc(100% - 56px); }
   .local-item .status { margin-left: 56px; }
   .local-item .actions { margin-left: auto; }
+  /* The title takes its own row, so "Save and restart" never squeezes it. */
+  .resize-local-title { flex-basis: 100%; }
+  .resize-local-head { justify-content: flex-end; row-gap: 12px; }
 }
 
 .loading, .empty { color: var(--dim); text-align: center; padding: 48px 0; }

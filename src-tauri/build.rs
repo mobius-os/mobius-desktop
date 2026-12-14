@@ -44,6 +44,7 @@ fn main() {
         "launcher_sign_out",
         "launcher_open_website",
         "launcher_create_local",
+        "launcher_resize_local",
         "launcher_local",
         "native_sign_out",
         "native_start_dictation",

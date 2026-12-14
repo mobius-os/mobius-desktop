@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::app::{self, desktop};
-use lima::{Lima, Machine};
+use lima::{Lima, Listing, Machine};
 use machine::Size;
 
 const REGISTRY: &str = "localWorkspaces";
@@ -31,7 +31,8 @@ const FIRST_READY_WITHIN: Duration = Duration::from_secs(60 * 60);
 const READY_WITHIN: Duration = Duration::from_secs(10 * 60);
 const NAME_MAX: usize = 60;
 
-/// A workspace this computer hosts, as remembered between launches.
+/// A workspace this computer hosts, as remembered between launches. Its size
+/// isn't kept here: Lima's settings for its machine are the one record of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalWorkspace {
@@ -40,7 +41,6 @@ pub struct LocalWorkspace {
     /// Lima's name for its machine.
     pub machine: String,
     pub port: u16,
-    pub size: Size,
 }
 
 impl LocalWorkspace {
@@ -56,7 +56,7 @@ pub struct LocalView {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// "creating" | "starting" | "running" | "stopping" | "stopped" | "deleting" | "failed"
+    /// "creating" | "starting" | "running" | "resizing" | "stopping" | "stopped" | "deleting" | "failed"
     pub status: &'static str,
     pub detail: Option<String>,
     /// The one-time code Möbius asks for to create the workspace's owner,
@@ -65,6 +65,68 @@ pub struct LocalView {
     /// Whether it couldn't be told if the workspace has its owner yet, or its
     /// setup code couldn't be read: the start screen offers to check again.
     pub setup_unknown: bool,
+    /// Its processors, memory and disk as Lima's settings give them, which
+    /// Resize starts from; None while Lima hasn't said (Resize isn't offered).
+    pub size: Option<Size>,
+    /// Whether Lima last said its machine runs, whatever `status` shows (a
+    /// start whose Möbius didn't answer is "failed" on a running machine):
+    /// Resize says from this whether saving restarts it.
+    pub running: bool,
+}
+
+/// What Resize was saved with (ui/launcher.js).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct ResizeRequest {
+    /// The size chosen.
+    pub size: Size,
+    /// The size the form opened at: the change is made only while it still is,
+    /// so a value nobody touched never undoes a newer one.
+    pub from: Size,
+    /// Whether the form said "Save and restart": a running workspace is
+    /// stopped and started again only then.
+    pub restart: bool,
+}
+
+/// How a Resize goes, decided from what Lima said within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResizePlan {
+    /// Nothing to change: the workspace and its row stay as they were.
+    Keep,
+    /// Not changed, and why (said under its name).
+    Refuse(String),
+    /// Changed to `size`, stopped first and started again if `running`.
+    Change { size: Size, running: bool },
+}
+
+/// Decides a Resize from `listing`, Lima's list read within it (None when that
+/// read failed: an older look is never taken for the present size).
+fn plan_resize(
+    listing: Option<&Listing>,
+    machine: &str,
+    ask: &ResizeRequest,
+    bounds: &machine::SizeBounds,
+) -> ResizePlan {
+    let Some((listing, current)) = listing.and_then(|listing| Some((listing, *listing.sizes.get(machine)?))) else {
+        return ResizePlan::Refuse("Its size wasn't changed: Lima didn't say how big it is now.".into());
+    };
+    if current != ask.from {
+        return ResizePlan::Refuse(
+            "Its size wasn't changed: it changed after Resize was opened. Open Resize again to start from its present size."
+                .into(),
+        );
+    }
+    let size = ask.size.resized_from(current, bounds);
+    if size == current {
+        return ResizePlan::Keep;
+    }
+    let running = listing.machines.get(machine) == Some(&Machine::Running);
+    if running && !ask.restart {
+        return ResizePlan::Refuse(
+            "Its size wasn't changed: it's running now, so saving would restart it. Open Resize again to save and restart."
+                .into(),
+        );
+    }
+    ResizePlan::Change { size, running }
 }
 
 /// What the app knows of a running workspace's owner.
@@ -97,11 +159,25 @@ impl Setup {
     }
 }
 
-/// Something under way for one workspace, or how its last attempt failed.
+/// Something under way for one workspace, or how its last attempt ended when
+/// that has to be said. Kept until the next attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
-    Busy { status: &'static str, detail: String },
+    Busy {
+        status: &'static str,
+        detail: String,
+    },
     Failed(String),
+    /// A failure kept from an earlier attempt (`failure`, a start whose Möbius
+    /// didn't answer, say), and why a later one changed nothing (`notice`):
+    /// both are said, and Start still retries.
+    FailedThen {
+        failure: String,
+        notice: String,
+    },
+    /// It ended with the workspace as it was, but not as asked (a size Lima
+    /// refused): said under its name while its status follows Lima.
+    Notice(String),
 }
 
 pub struct Hosting {
@@ -129,9 +205,11 @@ pub struct Hosting {
 #[derive(Debug, Default)]
 struct Inventory {
     machines: HashMap<String, Machine>,
+    /// Each machine's size, as its settings gave it at the last look kept.
+    sizes: HashMap<String, Size>,
     /// The last number given to a look or a change of the app's own.
     issued: u64,
-    /// The number of what `machines` holds.
+    /// The number of what `machines` and `sizes` hold.
     kept: u64,
 }
 
@@ -143,11 +221,12 @@ impl Inventory {
     }
 
     /// Lima's list from look `number`, unless something newer is already kept.
-    fn keep_list(&mut self, number: u64, machines: HashMap<String, Machine>) -> bool {
+    fn keep_list(&mut self, number: u64, listing: Listing) -> bool {
         if number <= self.kept {
             return false;
         }
-        self.machines = machines;
+        self.machines = listing.machines;
+        self.sizes = listing.sizes;
         self.kept = number;
         true
     }
@@ -160,8 +239,25 @@ impl Inventory {
         self.machines.insert(name.to_string(), machine);
     }
 
+    /// The size the app itself just gave a machine, or None when an edit
+    /// failed and its size isn't known until Lima is asked again: newer than
+    /// any look already under way, so none of them brings back the old size.
+    fn keep_size(&mut self, name: &str, size: Option<Size>) {
+        self.issued += 1;
+        self.kept = self.issued;
+        match size {
+            Some(size) => self.sizes.insert(name.to_string(), size),
+            None => self.sizes.remove(name),
+        };
+    }
+
     fn get(&self, name: &str) -> Option<Machine> {
         self.machines.get(name).copied()
+    }
+
+    #[cfg(test)]
+    fn size(&self, name: &str) -> Option<Size> {
+        self.sizes.get(name).copied()
     }
 }
 
@@ -270,12 +366,37 @@ impl Hosting {
 
     /// Marks `id` busy unless something is already under way for it.
     fn begin(&self, id: &str, status: &'static str, detail: &str) -> bool {
+        self.begin_from(id, status, detail).is_some()
+    }
+
+    /// Like `begin`, also giving back how the last attempt ended (None when
+    /// nothing was kept), so one that changes nothing can leave it in place
+    /// (`end_unchanged`). None when something is already under way.
+    fn begin_from(&self, id: &str, status: &'static str, detail: &str) -> Option<Option<Phase>> {
         let mut phases = self.phases();
         if matches!(phases.get(id), Some(Phase::Busy { .. })) {
-            return false;
+            return None;
         }
-        phases.insert(id.to_string(), Phase::Busy { status, detail: detail.to_string() });
-        true
+        Some(phases.insert(id.to_string(), Phase::Busy { status, detail: detail.to_string() }))
+    }
+
+    /// Ends an attempt that changed nothing. How the last one ended stays: a
+    /// start that failed keeps its reason and its Start. `notice`, if any, says
+    /// why nothing changed, beside that failure or on its own; it replaces an
+    /// earlier attempt's notice.
+    fn end_unchanged(&self, id: &str, before: Option<Phase>, notice: Option<String>) {
+        let after = match (before, notice) {
+            (Some(Phase::Failed(failure) | Phase::FailedThen { failure, .. }), Some(notice)) => {
+                Some(Phase::FailedThen { failure, notice })
+            }
+            (_, Some(notice)) => Some(Phase::Notice(notice)),
+            (before, None) => before,
+        };
+        let mut phases = self.phases();
+        match after {
+            Some(phase) => phases.insert(id.to_string(), phase),
+            None => phases.remove(id),
+        };
     }
 
     fn step(&self, id: &str, status: &'static str, detail: &str) {
@@ -288,6 +409,12 @@ impl Hosting {
             Ok(()) => phases.remove(id),
             Err(reason) => phases.insert(id.to_string(), Phase::Failed(reason)),
         };
+    }
+
+    /// Ends what was under way with the workspace as it was, saying why it
+    /// isn't as asked.
+    fn end_with_notice(&self, id: &str, notice: String) {
+        self.phases().insert(id.to_string(), Phase::Notice(notice));
     }
 }
 
@@ -356,12 +483,16 @@ pub fn create_failed(app: &AppHandle) -> Option<String> {
 pub fn views(app: &AppHandle) -> Vec<LocalView> {
     let hosting = hosting(app);
     let phases = hosting.phases().clone();
-    let machines = hosting.machines().machines.clone();
+    let (machines, sizes) = {
+        let inventory = hosting.machines();
+        (inventory.machines.clone(), inventory.sizes.clone())
+    };
     let setup = hosting.setup().clone();
     registry(app)
         .into_iter()
         .map(|item| {
-            let mut shown = view(&item, phases.get(&item.id), machines.get(&item.machine));
+            let mut shown =
+                view(&item, phases.get(&item.id), machines.get(&item.machine), sizes.get(&item.machine).copied());
             // Only while Möbius is up to ask for it.
             if shown.status == "running" {
                 match setup.get(&item.id) {
@@ -375,14 +506,19 @@ pub fn views(app: &AppHandle) -> Vec<LocalView> {
         .collect()
 }
 
-fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>) -> LocalView {
+fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>, size: Option<Size>) -> LocalView {
+    let notice = match phase {
+        Some(Phase::Notice(notice)) => Some(notice.clone()),
+        _ => None,
+    };
     let (status, detail) = match (phase, machine) {
         (Some(Phase::Busy { status, detail }), _) => (*status, Some(detail.clone())),
         (Some(Phase::Failed(reason)), _) => ("failed", Some(reason.clone())),
-        (None, Some(Machine::Running)) => ("running", None),
-        (None, Some(Machine::Stopped)) => ("stopped", None),
-        (None, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
-        (None, None) => ("failed", Some("Its Linux machine is missing.".into())),
+        (Some(Phase::FailedThen { failure, notice }), _) => ("failed", Some(format!("{failure} {notice}"))),
+        (_, Some(Machine::Running)) => ("running", notice),
+        (_, Some(Machine::Stopped)) => ("stopped", notice),
+        (_, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
+        (_, None) => ("failed", Some("Its Linux machine is missing.".into())),
     };
     LocalView {
         id: item.id.clone(),
@@ -392,6 +528,8 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>)
         detail,
         setup_code: None,
         setup_unknown: false,
+        size,
+        running: machine == Some(&Machine::Running),
     }
 }
 
@@ -421,8 +559,8 @@ pub fn spawn_refresh(app: &AppHandle) {
 async fn refresh(app: &AppHandle) {
     let Some(lima) = hosting(app).lima.clone() else { return };
     let look = hosting(app).machines().look();
-    if let Ok(Ok(machines)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
-        if hosting(app).machines().keep_list(look, machines) {
+    if let Ok(Ok(listing)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
+        if hosting(app).machines().keep_list(look, listing) {
             changed(app);
         }
     }
@@ -610,7 +748,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
         let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
         let id = new_id();
-        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, size };
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port };
         list.push(item.clone());
         Ok(item)
     });
@@ -761,6 +899,103 @@ fn close_if_open(app: &AppHandle, item: &LocalWorkspace) {
     }
 }
 
+pub fn spawn_resize(app: &AppHandle, id: String, ask: ResizeRequest) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { resize(&app, &id, ask).await });
+}
+
+/// Gives a workspace new processors, memory and disk. Lima changes only a
+/// stopped machine, so a running workspace is stopped, resized and started
+/// again, and only when Resize said so ("Save and restart"). Its data stays,
+/// and its disk only grows. A size Lima refuses leaves the workspace as it
+/// was, running again if it was running, and says so. A Resize that changes
+/// nothing leaves the workspace and its row as they were.
+async fn resize(app: &AppHandle, id: &str, ask: ResizeRequest) {
+    let Some(item) = find(app, id) else { return };
+    if ask.size == ask.from {
+        return;
+    }
+    let Some(before) = hosting(app).begin_from(id, "resizing", "Checking its size…") else { return };
+    changed(app);
+    // What Lima says now, read within this attempt: whether it runs, and how
+    // big its settings make it. A failed read isn't taken for the present size.
+    let look = hosting(app).machines().look();
+    let listing = blocking_value(app, |lima| lima.machines()).await.ok();
+    if let Some(listing) = &listing {
+        hosting(app).machines().keep_list(look, listing.clone());
+    }
+    let (size, running) = match plan_resize(listing.as_ref(), &item.machine, &ask, &machine::SizeBounds::for_host()) {
+        ResizePlan::Change { size, running } => (size, running),
+        ResizePlan::Keep => {
+            hosting(app).end_unchanged(id, before, None);
+            changed(app);
+            return;
+        }
+        ResizePlan::Refuse(notice) => {
+            hosting(app).end_unchanged(id, before, Some(notice));
+            changed(app);
+            return;
+        }
+    };
+    let first = if running { "Stopping to change its size…" } else { "Changing its size…" };
+    hosting(app).step(id, "resizing", first);
+    // An open promised earlier must not show the workspace while it stops.
+    hosting(app).cancel_opens(id);
+    close_if_open(app, &item);
+    changed(app);
+    let Size { cpus, memory_gib, disk_gib } = size;
+    let progress =
+        Progress::begin(&item, format_args!("resizing to {cpus} CPUs, {memory_gib} GiB memory, {disk_gib} GiB disk"));
+
+    if running {
+        let machine_name = item.machine.clone();
+        if let Err(reason) = blocking(app, move |lima| lima.stop(&machine_name)).await {
+            progress.end(&Err(reason.clone()));
+            hosting(app).end(id, Err(format!("Its size wasn't changed: it couldn't be stopped. {reason}")));
+            refresh(app).await;
+            return;
+        }
+        hosting(app).machines().keep_change(&item.machine, Machine::Stopped);
+        progress.note("machine stopped");
+        hosting(app).step(id, "resizing", "Changing its size…");
+        changed(app);
+    }
+
+    let machine_name = item.machine.clone();
+    let refused = blocking(app, move |lima| lima.resize(&machine_name, size)).await.err();
+    // Its size from now on, even if the look below fails; unknown after a
+    // failed edit, until Lima is asked again (Resize isn't offered meanwhile).
+    hosting(app).machines().keep_size(&item.machine, refused.is_none().then_some(size));
+    match &refused {
+        None => progress.note("size changed"),
+        Some(reason) => progress.note(format_args!("size refused: {reason}")),
+    }
+    let refused = refused.map(|reason| format!("Its size wasn't changed. {reason}"));
+
+    let mut started = Ok(());
+    if running {
+        let detail = if refused.is_none() { "Starting with its new size…" } else { "Starting it again…" };
+        hosting(app).step(id, "resizing", detail);
+        changed(app);
+        let machine_name = item.machine.clone();
+        started = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if started.is_ok() {
+            hosting(app).machines().keep_change(&item.machine, Machine::Running);
+            progress.note(format_args!("machine started; waiting for Möbius on port {}", item.port));
+            started = wait_ready(item.port, READY_WITHIN, &progress).await;
+        }
+        progress.end(&started);
+    }
+    match (refused, started) {
+        (None, started) => hosting(app).end(id, started),
+        (Some(refused), Ok(())) => hosting(app).end_with_notice(id, refused),
+        (Some(refused), Err(reason)) => {
+            hosting(app).end(id, Err(format!("{refused} It didn't start again either: {reason}")))
+        }
+    }
+    refresh(app).await;
+}
+
 /// Asks first: deleting removes everything in the workspace from this computer.
 pub fn confirm_delete(app: &AppHandle, id: String) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -821,32 +1056,190 @@ mod tests {
     use super::*;
 
     fn item() -> LocalWorkspace {
-        LocalWorkspace {
-            id: "1a2b3c4d".into(),
-            name: "My Mac".into(),
-            machine: "m-1a2b3c4d".into(),
-            port: 41234,
-            size: Size::default_for(8),
-        }
+        LocalWorkspace { id: "1a2b3c4d".into(), name: "My Mac".into(), machine: "m-1a2b3c4d".into(), port: 41234 }
     }
 
     #[test]
     fn work_under_way_shows_over_what_lima_last_said() {
         let busy = Phase::Busy { status: "stopping", detail: "Stopping…".into() };
-        let shown = view(&item(), Some(&busy), Some(&Machine::Running));
+        let shown = view(&item(), Some(&busy), Some(&Machine::Running), None);
         assert_eq!((shown.status, shown.detail.as_deref()), ("stopping", Some("Stopping…")));
     }
 
     #[test]
     fn a_failed_attempt_keeps_its_reason_until_the_next_one() {
         let failed = Phase::Failed("no space left".into());
-        let shown = view(&item(), Some(&failed), Some(&Machine::Stopped));
+        let shown = view(&item(), Some(&failed), Some(&Machine::Stopped), None);
         assert_eq!((shown.status, shown.detail.as_deref()), ("failed", Some("no space left")));
     }
 
     #[test]
+    fn a_refused_size_is_said_while_the_status_follows_lima() {
+        let notice = Phase::Notice("Its size wasn't changed. no".into());
+        let running = view(&item(), Some(&notice), Some(&Machine::Running), None);
+        assert_eq!((running.status, running.detail.as_deref()), ("running", Some("Its size wasn't changed. no")));
+        let stopped = view(&item(), Some(&notice), Some(&Machine::Stopped), None);
+        assert_eq!(stopped.status, "stopped");
+        // A machine that is gone or damaged still says so.
+        assert_eq!(view(&item(), Some(&notice), None, None).status, "failed");
+        // Nothing is under way: the next attempt can begin.
+        let hosting = Hosting::with(None);
+        hosting.end_with_notice("a", "Its size wasn't changed.".into());
+        assert!(hosting.begin("a", "resizing", "Changing its size…"));
+    }
+
+    #[test]
+    fn the_size_shown_is_limas() {
+        let size = Size { cpus: 4, memory_gib: 6, disk_gib: 100 };
+        assert_eq!(view(&item(), None, Some(&Machine::Stopped), Some(size)).size, Some(size));
+        assert_eq!(view(&item(), None, Some(&Machine::Stopped), None).size, None);
+        let mut inventory = Inventory::default();
+        let look = inventory.look();
+        let listing = Listing {
+            machines: HashMap::from([("m-1".to_string(), Machine::Stopped)]),
+            sizes: HashMap::from([("m-1".to_string(), size)]),
+        };
+        assert!(inventory.keep_list(look, listing));
+        // The app's own Start doesn't forget it.
+        inventory.keep_change("m-1", Machine::Running);
+        assert_eq!(inventory.size("m-1"), Some(size));
+    }
+
+    fn bounds() -> machine::SizeBounds {
+        let min = Size { cpus: 2, memory_gib: 4, disk_gib: 16 };
+        machine::SizeBounds { min, max: Size { cpus: 8, memory_gib: 12, disk_gib: 256 }, default: min }
+    }
+
+    fn lima_says(machine: Machine, size: Size) -> Listing {
+        Listing {
+            machines: HashMap::from([("m-1".to_string(), machine)]),
+            sizes: HashMap::from([("m-1".to_string(), size)]),
+        }
+    }
+
+    #[test]
+    fn a_resize_never_puts_back_values_nobody_touched() {
+        let opened = Size { cpus: 4, memory_gib: 6, disk_gib: 64 };
+        // Only the disk was raised in a form opened at 4 / 6…
+        let ask = ResizeRequest { size: Size { disk_gib: 100, ..opened }, from: opened, restart: false };
+        // …while the workspace became 6 / 10 elsewhere: nothing is changed.
+        let newer = Size { cpus: 6, memory_gib: 10, disk_gib: 64 };
+        let plan = plan_resize(Some(&lima_says(Machine::Stopped, newer)), "m-1", &ask, &bounds());
+        assert!(matches!(plan, ResizePlan::Refuse(ref why) if why.contains("changed after Resize was opened")));
+        // A read that fails isn't taken for the size either.
+        let plan = plan_resize(None, "m-1", &ask, &bounds());
+        assert!(matches!(plan, ResizePlan::Refuse(ref why) if why.contains("didn't say how big")));
+        let unlisted = Listing { sizes: HashMap::new(), ..lima_says(Machine::Stopped, opened) };
+        assert!(matches!(plan_resize(Some(&unlisted), "m-1", &ask, &bounds()), ResizePlan::Refuse(_)));
+        // Still the size it opened at: changed.
+        let plan = plan_resize(Some(&lima_says(Machine::Stopped, opened)), "m-1", &ask, &bounds());
+        assert_eq!(plan, ResizePlan::Change { size: ask.size, running: false });
+    }
+
+    #[test]
+    fn a_size_known_after_an_edit_outlives_a_failed_or_older_look() {
+        let old = Size { cpus: 4, memory_gib: 6, disk_gib: 64 };
+        let new = Size { cpus: 6, memory_gib: 10, disk_gib: 100 };
+        let mut inventory = Inventory::default();
+        let first = inventory.look();
+        assert!(inventory.keep_list(first, lima_says(Machine::Stopped, old)));
+        // A refresh begins before the edit and ends after it.
+        let before_edit = inventory.look();
+        inventory.keep_size("m-1", Some(new));
+        // The look after the edit fails: the next Resize opens at the new size.
+        let _failed = inventory.look();
+        assert_eq!(inventory.size("m-1"), Some(new));
+        // The earlier look, still holding the old size, is dropped.
+        assert!(!inventory.keep_list(before_edit, lima_says(Machine::Stopped, old)));
+        assert_eq!(inventory.size("m-1"), Some(new));
+        // After a failed edit the size is unknown, so Resize isn't offered,
+        // until a look succeeds.
+        inventory.keep_size("m-1", None);
+        assert_eq!(inventory.size("m-1"), None);
+        assert_eq!(view(&item(), None, Some(&Machine::Stopped), inventory.size("m-1")).size, None);
+        let after = inventory.look();
+        assert!(inventory.keep_list(after, lima_says(Machine::Stopped, new)));
+        assert_eq!(inventory.size("m-1"), Some(new));
+    }
+
+    #[test]
+    fn a_running_workspace_restarts_only_when_the_form_said_so() {
+        let now = Size { cpus: 4, memory_gib: 6, disk_gib: 64 };
+        let bigger = Size { memory_gib: 8, ..now };
+        let save = ResizeRequest { size: bigger, from: now, restart: false };
+        // The form said "Save" (the row said "Didn't work", or it was stopped
+        // then), but Lima says it runs: it isn't stopped.
+        let plan = plan_resize(Some(&lima_says(Machine::Running, now)), "m-1", &save, &bounds());
+        assert!(matches!(plan, ResizePlan::Refuse(ref why) if why.contains("save and restart")));
+        let restart = ResizeRequest { restart: true, ..save };
+        let plan = plan_resize(Some(&lima_says(Machine::Running, now)), "m-1", &restart, &bounds());
+        assert_eq!(plan, ResizePlan::Change { size: bigger, running: true });
+        // A stopped one is never started by it.
+        let plan = plan_resize(Some(&lima_says(Machine::Stopped, now)), "m-1", &restart, &bounds());
+        assert_eq!(plan, ResizePlan::Change { size: bigger, running: false });
+        // Its row tells the form the machine runs, even when the start failed.
+        let failed = Phase::Failed("Möbius didn't start in time.".into());
+        let shown = view(&item(), Some(&failed), Some(&Machine::Running), Some(now));
+        assert_eq!((shown.status, shown.running), ("failed", true));
+        assert!(!view(&item(), None, Some(&Machine::Stopped), Some(now)).running);
+    }
+
+    #[test]
+    fn a_resize_that_changes_nothing_keeps_how_the_last_attempt_ended() {
+        let now = Size { cpus: 4, memory_gib: 6, disk_gib: 64 };
+        // Asked for the present size, or for a smaller disk, held back to it.
+        let same = ResizeRequest { size: Size { disk_gib: 32, ..now }, from: now, restart: false };
+        assert_eq!(plan_resize(Some(&lima_says(Machine::Running, now)), "m-1", &same, &bounds()), ResizePlan::Keep);
+
+        // A start whose Möbius didn't answer keeps its reason, and its Start.
+        let hosting = Hosting::with(None);
+        let timed_out = Phase::Failed("Möbius didn't start in time.".into());
+        hosting.phases().insert("a".into(), timed_out.clone());
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        assert!(hosting.begin_from("a", "resizing", "Checking its size…").is_none());
+        hosting.end_unchanged("a", before.clone(), None);
+        assert_eq!(hosting.phases().get("a"), Some(&timed_out));
+        // Otherwise the row says why, or stays as it was.
+        let before = hosting.begin_from("b", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("b", before, Some("Its size wasn't changed.".into()));
+        assert_eq!(hosting.phases().get("b"), Some(&Phase::Notice("Its size wasn't changed.".into())));
+        let before = hosting.begin_from("c", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("c", before, None);
+        assert_eq!(hosting.phases().get("c"), None);
+    }
+
+    #[test]
+    fn a_refused_resize_is_said_beside_a_failed_start() {
+        let hosting = Hosting::with(None);
+        let timed_out = "Möbius didn't start in time.";
+        hosting.phases().insert("a".into(), Phase::Failed(timed_out.into()));
+        // The fresh list failed, or the size moved: both are said, and the
+        // row still reads "Didn't work" with its Start.
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("a", before, Some("Its size wasn't changed: Lima didn't say how big it is now.".into()));
+        let shown = view(&item(), hosting.phases().get("a"), Some(&Machine::Running), None);
+        assert_eq!(shown.status, "failed");
+        assert_eq!(
+            shown.detail.as_deref(),
+            Some("Möbius didn't start in time. Its size wasn't changed: Lima didn't say how big it is now.")
+        );
+        // The next refusal replaces that notice; the failure stays once.
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("a", before, Some("Open Resize again.".into()));
+        let shown = view(&item(), hosting.phases().get("a"), Some(&Machine::Running), None);
+        assert_eq!(shown.detail.as_deref(), Some("Möbius didn't start in time. Open Resize again."));
+        // A Resize with nothing to change keeps both as they are.
+        let kept = hosting.phases().get("a").cloned();
+        let before = hosting.begin_from("a", "resizing", "Checking its size…").unwrap();
+        hosting.end_unchanged("a", before, None);
+        assert_eq!(hosting.phases().get("a").cloned(), kept);
+        // A new attempt (Start) begins over it as over any failure.
+        assert!(hosting.begin("a", "starting", "Starting…"));
+    }
+
+    #[test]
     fn a_workspace_whose_machine_is_gone_can_still_be_seen() {
-        let shown = view(&item(), None, None);
+        let shown = view(&item(), None, None, None);
         assert_eq!(shown.status, "failed");
         assert_eq!(shown.url, "http://127.0.0.1:41234/");
     }
@@ -949,7 +1342,9 @@ mod tests {
     #[test]
     fn a_look_at_lima_from_before_stop_doesnt_bring_it_back() {
         let mut inventory = Inventory::default();
-        let running = HashMap::from([("m-1".to_string(), Machine::Running)]);
+        let listing =
+            |machine| Listing { machines: HashMap::from([("m-1".to_string(), machine)]), ..Default::default() };
+        let running = listing(Machine::Running);
         let first = inventory.look();
         assert!(inventory.keep_list(first, running.clone()));
 
@@ -964,7 +1359,7 @@ mod tests {
         assert_eq!(inventory.get("m-1"), Some(Machine::Stopped));
 
         // A look begun after Stop counts.
-        let stopped = HashMap::from([("m-1".to_string(), Machine::Stopped)]);
+        let stopped = listing(Machine::Stopped);
         let after = inventory.look();
         let later = inventory.look();
         assert!(inventory.keep_list(later, stopped));
