@@ -222,28 +222,33 @@ $('other-account').addEventListener('click', () => window.desktop.signIn(true))
 $('cancel').addEventListener('click', () => window.desktop.cancelSignIn())
 $('sign-out').addEventListener('click', () => window.desktop.signOut())
 $('website').addEventListener('click', () => window.desktop.openWebsite())
-// Sets one size input to its preset and the limits this computer allows, and
-// shows the range beside it.
-function prepareResource(id, rangeId, bound, unitRange) {
+// Sets one size slider to its preset and the limits this computer allows, shows
+// the live value above it, and marks the ends of its scale. `unit` is appended
+// to each shown number (e.g. ' GB').
+function prepareResource(id, bound, unit) {
   const input = $(id)
   if (!bound) return
+  const suffix = unit || ''
+  const show = () => { $(`${id}-value`).textContent = `${input.value}${suffix}` }
   input.min = bound.min
   input.max = bound.max
   input.value = bound.default
-  const text = `${bound.min}–${bound.max}`
-  $(rangeId).textContent = unitRange ? ` (${text})` : text
+  $(`${id}-min`).textContent = `${bound.min}${suffix}`
+  $(`${id}-max`).textContent = `${bound.max}${suffix}`
+  input.oninput = show
+  show()
 }
 
 function openNewLocal() {
   // Sizes are seeded only when a closed form opens, never over a draft.
   if (!$('new-local-form').hidden) return
   if (sizeBounds) {
-    prepareResource('new-local-cpus', 'new-local-cpus-range',
-      { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, false)
-    prepareResource('new-local-memory', 'new-local-memory-range',
-      { min: sizeBounds.min.memoryGib, max: sizeBounds.max.memoryGib, default: sizeBounds.default.memoryGib }, true)
-    prepareResource('new-local-disk', 'new-local-disk-range',
-      { min: sizeBounds.min.diskGib, max: sizeBounds.max.diskGib, default: sizeBounds.default.diskGib }, true)
+    prepareResource('new-local-cpus',
+      { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, '')
+    prepareResource('new-local-memory',
+      { min: sizeBounds.min.memoryGib, max: sizeBounds.max.memoryGib, default: sizeBounds.default.memoryGib }, ' GB')
+    prepareResource('new-local-disk',
+      { min: sizeBounds.min.diskGib, max: sizeBounds.max.diskGib, default: sizeBounds.default.diskGib }, ' GB')
   }
   $('new-local-form').hidden = false
   $('new-local').hidden = true
