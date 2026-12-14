@@ -23,7 +23,8 @@ const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'
 
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
-// The local workspace the Resize form is open for ({ id, size }), if any.
+// The local workspace the Resize form is open for, if any: { id, size } with
+// the size it opened at, and whether saving restarts it as the form says.
 let resizing = null
 
 function render(state) {
@@ -297,7 +298,7 @@ function openResize(workspace) {
   if (resizing && resizing.id === workspace.id) return
   closeNewLocal()
   const now = workspace.size
-  resizing = { id: workspace.id, size: now }
+  resizing = { id: workspace.id, size: now, restart: false }
   const b = sizeBounds || { min: { cpus: 2, memoryGib: 4, diskGib: 16 }, max: now }
   const bound = (key, low) => ({
     min: Math.min(low, now[key]),
@@ -320,6 +321,8 @@ function closeResize() {
 
 // Keeps the open Resize form true to its workspace: it says whether saving
 // restarts it, and closes when the workspace is gone or something is under way.
+// Its machine may run while the row says "Didn't work" (Möbius didn't answer a
+// start), so this follows the machine. The app restarts only when it was said.
 function updateResize(local) {
   if (resizing === null) return
   const workspace = local.find((item) => item.id === resizing.id)
@@ -327,7 +330,8 @@ function updateResize(local) {
     closeResize()
     return
   }
-  const running = workspace.status === 'running'
+  const running = workspace.running === true
+  resizing.restart = running
   $('resize-local-save').textContent = running ? 'Save and restart' : 'Save'
   $('resize-local-hint').textContent = running
     ? 'Saving stops this workspace, changes its size and starts it again, which takes a minute or two. Its chats, apps and files stay. The disk can grow but not shrink.'
@@ -360,11 +364,13 @@ $('resize-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
   if (resizing === null) return
   const now = resizing.size
+  // The size it opened at goes too: the app changes nothing if the workspace
+  // isn't that size any more, so values left alone never undo a newer size.
   window.desktop.resizeLocal(resizing.id, {
     cpus: heldNumber($('resize-local-cpus'), now.cpus),
     memoryGib: heldNumber($('resize-local-memory'), now.memoryGib),
     diskGib: heldNumber($('resize-local-disk'), now.diskGib),
-  })
+  }, now, resizing.restart)
   closeResize()
 })
 window.addEventListener('focus', () => {
