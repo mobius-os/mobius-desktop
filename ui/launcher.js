@@ -222,28 +222,45 @@ $('other-account').addEventListener('click', () => window.desktop.signIn(true))
 $('cancel').addEventListener('click', () => window.desktop.cancelSignIn())
 $('sign-out').addEventListener('click', () => window.desktop.signOut())
 $('website').addEventListener('click', () => window.desktop.openWebsite())
-// Sets one size input to its preset and the limits this computer allows, and
-// shows the range beside it.
-function prepareResource(id, rangeId, bound, unitRange) {
+// Sets one size slider to its preset and the limits this computer allows, and
+// marks the ends of its scale. The number field above the slider shows its
+// value and takes an exact one: a wide range has more whole values than a drag
+// can land on. `unit` is appended to each end of the scale (e.g. ' GB').
+function prepareResource(id, bound, unit) {
   const input = $(id)
+  const entry = $(`${id}-value`)
   if (!bound) return
-  input.min = bound.min
-  input.max = bound.max
+  const suffix = unit || ''
+  for (const field of [input, entry]) {
+    field.min = bound.min
+    field.max = bound.max
+  }
   input.value = bound.default
-  const text = `${bound.min}–${bound.max}`
-  $(rangeId).textContent = unitRange ? ` (${text})` : text
+  entry.value = input.value
+  $(`${id}-min`).textContent = `${bound.min}${suffix}`
+  $(`${id}-max`).textContent = `${bound.max}${suffix}`
+  input.oninput = () => { entry.value = input.value }
+  // The slider follows each valid value as it is typed. A value outside the
+  // limits is left for the form's own check to point out on Create, so a size
+  // is never changed unseen; a cleared field gets the slider's value back.
+  entry.oninput = () => {
+    if (entry.value !== '' && entry.checkValidity()) input.value = entry.value
+  }
+  entry.onchange = () => {
+    if (entry.value === '') entry.value = input.value
+  }
 }
 
 function openNewLocal() {
   // Sizes are seeded only when a closed form opens, never over a draft.
   if (!$('new-local-form').hidden) return
   if (sizeBounds) {
-    prepareResource('new-local-cpus', 'new-local-cpus-range',
-      { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, false)
-    prepareResource('new-local-memory', 'new-local-memory-range',
-      { min: sizeBounds.min.memoryGib, max: sizeBounds.max.memoryGib, default: sizeBounds.default.memoryGib }, true)
-    prepareResource('new-local-disk', 'new-local-disk-range',
-      { min: sizeBounds.min.diskGib, max: sizeBounds.max.diskGib, default: sizeBounds.default.diskGib }, true)
+    prepareResource('new-local-cpus',
+      { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, '')
+    prepareResource('new-local-memory',
+      { min: sizeBounds.min.memoryGib, max: sizeBounds.max.memoryGib, default: sizeBounds.default.memoryGib }, ' GB')
+    prepareResource('new-local-disk',
+      { min: sizeBounds.min.diskGib, max: sizeBounds.max.diskGib, default: sizeBounds.default.diskGib }, ' GB')
   }
   $('new-local-form').hidden = false
   $('new-local').hidden = true
