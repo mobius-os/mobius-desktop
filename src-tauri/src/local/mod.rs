@@ -29,6 +29,9 @@ const REGISTRY: &str = "localWorkspaces";
 /// The first start downloads Möbius, which can take long on a slow connection.
 const FIRST_READY_WITHIN: Duration = Duration::from_secs(60 * 60);
 const READY_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How long a Docker call inside the machine may take (`docker stop` gives
+/// Möbius 10 s to shut down, and reaching the machine takes a few more).
+const GUEST_CALL_WITHIN: Duration = Duration::from_secs(30);
 const NAME_MAX: usize = 60;
 
 /// A workspace this computer hosts, as remembered between launches. Its size
@@ -931,7 +934,12 @@ async fn stop(app: &AppHandle, id: &str) {
     // the machine goes. A machine that doesn't run, or a Möbius that is
     // already gone, has nothing to stop here: the machine is stopped anyway.
     let machine_name = item.machine.clone();
-    match blocking_value(app, move |lima| lima.as_root(&machine_name, &["docker", "stop", "mobius"])).await {
+    // Bounded: a guest call that never returns must not keep the machine running.
+    let stopped = blocking_value(app, move |lima| {
+        lima.as_root_within(&machine_name, &["docker", "stop", "mobius"], GUEST_CALL_WITHIN)
+    })
+    .await;
+    match stopped {
         Ok(_) => progress.note("Möbius stopped"),
         Err(reason) => progress.note(format_args!("Möbius wasn't stopped first: {reason}")),
     }
