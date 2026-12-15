@@ -148,7 +148,17 @@ function localRow(workspace) {
   info.append(title, detail)
   if (busy && workspace.steps) {
     const { at, names } = workspace.steps
-    detail.textContent = `Step ${at + 1} of ${names.length}: ${names[at]}…`
+    // Every step's line is laid out in the same place and only the one under
+    // way is shown, so the row is as tall as its longest step at this width
+    // from the first step on: a new step never moves the rows below it (a
+    // button moved between press and release would lose its click).
+    detail.classList.add('step-lines')
+    detail.replaceChildren(...names.map((name, index) => {
+      const line = document.createElement('span')
+      line.className = index === at ? 'step-line' : 'step-line hidden'
+      line.textContent = `Step ${index + 1} of ${names.length}: ${name}…`
+      return line
+    }))
     info.append(stepsBar(workspace.name, at, names))
   }
   if (workspace.setupCode) info.append(setupCode(workspace))
