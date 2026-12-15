@@ -416,16 +416,11 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     let Some(window) = main_window(app) else { return };
     let token = desktop(app).lock().store.token();
     let Some(token) = token else { return signed_out(app, None) };
-    // Stop and Delete wait while the view is put in place, then close it; an
-    // open they cancelled first doesn't happen.
+    // An open Stop or Delete cancelled first doesn't happen.
     let hosting = app.state::<local::Hosting>();
-    let held = match &ticket {
-        Some(ticket) => match hosting.hold(ticket) {
-            Some(held) => Some(held),
-            None => return,
-        },
-        None => None,
-    };
+    if ticket.as_ref().is_some_and(|ticket| hosting.hold(ticket).is_none()) {
+        return;
+    }
     close_workspace(app);
 
     let id = next_id();
@@ -463,11 +458,29 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     // session, so it would ask the owner to sign in again. When it already has
     // its owner, mint a one-use pass the shell signs itself in with; the bridge
     // places it on the workspace's own page. Without one — no owner yet, or
-    // Möbius couldn't mint it — the window opens and asks to sign in, as before.
+    // Möbius couldn't mint it in time — the window opens and asks to sign in,
+    // as before. Minted before the hold below, so Stop and Delete can still
+    // cancel the open meanwhile.
     let sign_in_pass = if hosted_here.is_some() {
         local::sign_in_pass(app, &url).await
     } else {
         None
+    };
+    // Stop and Delete wait while the view is put in place, then close it. Held
+    // only from here, with no wait until it is let go: an open they cancelled,
+    // or another open that replaced this one, while the pass was minted stops.
+    let held = match &ticket {
+        Some(ticket) => match hosting.hold(ticket) {
+            Some(held) => Some(held),
+            None => {
+                // Their close may have come before this open took the window.
+                if is_current(app, &label) {
+                    close_workspace(app);
+                }
+                return;
+            }
+        },
+        None => None,
     };
     if !is_current(app, &label) {
         return;
