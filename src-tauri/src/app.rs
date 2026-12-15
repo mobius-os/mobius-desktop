@@ -399,10 +399,13 @@ pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::O
 }
 
 /// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
-fn bridge_script(origin: &str, can_dictate: bool) -> String {
+fn bridge_script(origin: &str, can_dictate: bool, sign_in_pass: Option<&str>) -> String {
     include_str!("workspace-bridge.js")
         .replace("__ORIGIN__", &serde_json::to_string(origin).unwrap_or_default())
         .replace("__CAN_DICTATE__", if can_dictate { "true" } else { "false" })
+        // A string when the shell should sign itself in on this open, else null.
+        // serde_json escapes it, so an opaque pass can't break out of the script.
+        .replace("__SIGN_IN_PASS__", &serde_json::to_string(&sign_in_pass).unwrap_or_else(|_| "null".into()))
 }
 
 pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>) {
@@ -456,8 +459,22 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
         eprintln!("Couldn't allow the workspace's bridge: {error}");
     }
 
+    // A workspace this computer hosts opens in a fresh window with no stored
+    // session, so it would ask the owner to sign in again. When it already has
+    // its owner, mint a one-use pass the shell signs itself in with; the bridge
+    // places it on the workspace's own page. Without one — no owner yet, or
+    // Möbius couldn't mint it — the window opens and asks to sign in, as before.
+    let sign_in_pass = if hosted_here.is_some() {
+        local::sign_in_pass(app, &url).await
+    } else {
+        None
+    };
+    if !is_current(app, &label) {
+        return;
+    }
+
     let page_rule = workspace_page_rule(app, &origin);
-    let builder = workspace_view(app, &label, &origin, page_rule.clone());
+    let builder = workspace_view(app, &label, &origin, page_rule.clone(), sign_in_pass.as_deref());
     let size = window
         .inner_size()
         .ok()
@@ -539,6 +556,7 @@ fn workspace_view(
     label: &str,
     origin: &str,
     page_rule: impl Fn(&Url) -> bool + Send + 'static,
+    sign_in_pass: Option<&str>,
 ) -> WebviewBuilder<tauri::Wry> {
     let navigate_app = app.clone();
     let popup_app = app.clone();
@@ -546,7 +564,7 @@ fn workspace_view(
     let load_label = label.to_string();
     let initial = Url::parse("about:blank").expect("about:blank");
     let builder = WebviewBuilder::new(label, WebviewUrl::External(initial))
-        .initialization_script(bridge_script(origin, native::dictation::available()))
+        .initialization_script(bridge_script(origin, native::dictation::available(), sign_in_pass))
         .background_color(BLACK)
         .devtools(true)
         // Files dropped on the page reach it as the web's own drop events, as

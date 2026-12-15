@@ -575,6 +575,34 @@ pub fn id_for(app: &AppHandle, url: &str) -> Option<String> {
     registry(app).into_iter().find(|item| machine::local_origin(item.port) == origin).map(|item| item.id)
 }
 
+/// A one-use pass for signing in to the workspace this computer hosts at
+/// `url`, so its window opens already signed in. None when it has no owner yet
+/// (the start screen still asks for the setup code) or Möbius couldn't mint
+/// one; the window then opens and asks to sign in, exactly as before — this
+/// never blocks opening.
+///
+/// The app has host access to the workspace's container (it reads the setup
+/// code the same way), which is the authority that created the owner. It runs
+/// `app.desktop_sign_in` inside the container, which prints only the opaque
+/// pass. The served backend is the overlay when present, else the baked copy.
+pub async fn sign_in_pass(app: &AppHandle, url: &str) -> Option<String> {
+    let id = id_for(app, url)?;
+    if !hosting(app).opens_when_ready(&id) {
+        return None;
+    }
+    let machine_name = find(app, &id)?.machine;
+    const MINT: &str = "for d in /data/platform/backend /app/platform-baked/backend; do \
+        [ -f \"$d/app/desktop_sign_in.py\" ] && { cd \"$d\" && exec python3 -m app.desktop_sign_in; }; \
+        done; exit 3";
+    let out = blocking_value(app, move |lima| {
+        lima.as_root(&machine_name, &["docker", "exec", "mobius", "sh", "-c", MINT])
+    })
+    .await
+    .ok()?;
+    let pass = out.trim();
+    (!pass.is_empty() && !pass.contains(char::is_whitespace)).then(|| pass.to_string())
+}
+
 /// The address's origin when it is one of this computer's workspaces.
 pub fn origin_of(app: &AppHandle, url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
