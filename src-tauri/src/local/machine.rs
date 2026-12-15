@@ -7,9 +7,17 @@ use serde::{Deserialize, Serialize};
 
 /// The Möbius image a new workspace starts from. Updates replace it later.
 pub const MOBIUS_IMAGE: &str = "ghcr.io/mobius-os/mobius:main";
-/// Official images are amd64-only for now; Rosetta runs them on Apple
-/// silicon. Becomes linux/arm64 once an arm64 image is published.
-pub const MOBIUS_IMAGE_PLATFORM: &str = "linux/amd64";
+/// The reviewed Möbius commit whose desktop layout (deploy/desktop/compose.yml)
+/// a workspace runs, and whose update helper it installs (mobius-os/mobius#2601;
+/// move it to that PR's merged commit). Official images are
+/// amd64-only for now: that layout asks for them, and Rosetta runs them on
+/// Apple silicon.
+pub const PLATFORM_REF: &str = "ec76ac489c508a8a8ca4a35089f0c3f34b717770";
+/// Which setup script (provision.sh) a workspace's machine has. A machine with
+/// an older one is given the current one on its next start, while it's stopped
+/// (`Lima::reprovision`). Raise it whenever provision.sh changes in a way an
+/// existing machine needs.
+pub const SETUP: u32 = 1;
 
 /// How big the machine is. Memory is what it may use while running; the disk
 /// grows as it fills, up to its size.
@@ -144,13 +152,34 @@ pub fn free_port(taken: &[u16]) -> Option<u16> {
 
 /// The Lima definition of a workspace's machine.
 pub fn definition(size: Size, port: u16) -> String {
+    // A YAML literal block: every line of the script four spaces in.
+    let script: Vec<String> = provision_script(port)
+        .lines()
+        .map(|line| if line.is_empty() { String::new() } else { format!("    {line}") })
+        .collect();
     include_str!("mobius-host.yaml")
         .replace("__CPUS__", &size.cpus.to_string())
         .replace("__MEMORY_GIB__", &size.memory_gib.to_string())
         .replace("__DISK_GIB__", &size.disk_gib.to_string())
         .replace("__PORT__", &port.to_string())
-        .replace("__IMAGE_PLATFORM__", MOBIUS_IMAGE_PLATFORM)
+        .replace("__PROVISION_SCRIPT__", &script.join("\n"))
+}
+
+/// The script that sets a workspace's machine up at every boot.
+pub fn provision_script(port: u16) -> String {
+    include_str!("provision.sh")
+        .replace("__PORT__", &port.to_string())
+        .replace("__PLATFORM_REF__", PLATFORM_REF)
         .replace("__IMAGE__", MOBIUS_IMAGE)
+}
+
+/// Lima's edit (`limactl edit --set`) that gives an existing machine the
+/// current setup script. Lima turns off reading the environment in these
+/// expressions, so the script goes in as one quoted string, where Lima keeps
+/// everything but backslashes (provision.sh has none).
+pub fn provision_edit(port: u16) -> String {
+    let script = serde_json::to_string(&provision_script(port)).expect("a string always serializes");
+    format!(r#".provision = [{{"mode": "system", "script": {script}}}]"#)
 }
 
 #[cfg(test)]
@@ -167,10 +196,48 @@ mod tests {
     fn the_workspace_is_reachable_on_this_computers_loopback_only() {
         let text = definition(Size::default_for(8), 41234);
         assert!(text.contains("hostIP: \"127.0.0.1\""));
-        assert!(text.contains("\"127.0.0.1:41234:8000\""));
-        assert!(text.contains("FRONTEND_ORIGIN=http://127.0.0.1:41234"));
+        // Möbius's desktop layout publishes it on the machine's loopback at
+        // this port (pinned by its own test, test_rebuild_topology.py).
+        assert!(text.contains("echo \"MOBIUS_PORT=41234\""));
+        assert!(text.contains("-f /opt/mobius/deploy/desktop/compose.yml"));
         // Every other port of the machine stays inside it.
         assert!(text.contains("guestPortRange: [1, 65535]\n  ignore: true"));
+    }
+
+    #[test]
+    fn the_setup_script_survives_limas_edit_unchanged() {
+        // Lima's edit changes backslashes in the string it's given.
+        assert!(!include_str!("provision.sh").contains('\\'));
+        let edit = provision_edit(41234);
+        assert!(edit.starts_with(r#".provision = [{"mode": "system", "script": ""#));
+        assert!(!edit.contains("__"), "unfilled blank");
+    }
+
+    #[test]
+    fn a_new_machine_and_an_edited_one_get_the_same_script() {
+        let text = definition(Size::default_for(8), 41234);
+        let block = text.split("  script: |\n").nth(1).expect("the script block");
+        let script: String =
+            block.lines().map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line))).collect();
+        assert_eq!(script, provision_script(41234));
+        let edit = provision_edit(41234);
+        let quoted = &edit[edit.find(r#""script": "#).unwrap() + 10..edit.len() - 2];
+        assert_eq!(serde_json::from_str::<String>(quoted).unwrap(), provision_script(41234));
+    }
+
+    #[test]
+    fn the_container_is_left_to_the_update_helper_once_it_is_installed() {
+        let script = provision_script(41234);
+        let start = &script[script.find("<<'START'").unwrap()..script.find("\nSTART\n").unwrap()];
+        // With the helper installed, Compose never runs: only the container it left is started.
+        let managed = start.find("config.v4.json").unwrap();
+        let compose = start.find("docker compose").unwrap();
+        assert!(managed < compose && start[managed..compose].contains("exec docker start mobius"));
+        // An interrupted replacement is the helper's to finish.
+        assert!(start[managed..compose].contains("transaction.json ] && exit 0"));
+        // The checkout the helper was installed from is never swapped under it.
+        assert!(script
+            .contains("if [ ! -e /etc/mobius-rebuild/config.v4.json ] && [ \"$CHECKED_OUT\" != \"$PLATFORM_REF\" ]"));
     }
 
     #[test]

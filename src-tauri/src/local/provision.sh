@@ -1,0 +1,133 @@
+#!/bin/bash
+# Sets up a workspace's machine. Runs as root at every boot, so every step is
+# safe to repeat. local/machine.rs fills in the blanks (double-underscored
+# capitals) and puts it in the machine's Lima settings: in a new machine's
+# definition (mobius-host.yaml), and, for a machine made by an older version,
+# through Lima's edit on its next start (machine::provision_edit). Lima reads it
+# there as one quoted string, which changes backslashes: never write one here.
+set -eux -o pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# Docker Engine (the open-source engine, not Docker Desktop), once.
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y ca-certificates curl openssl
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  . /etc/os-release
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+fi
+# Git and Python, which the update helper's checkout and installer use, once.
+if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y git python3
+fi
+
+# This workspace's settings, once. Not traced: the trace (in the boot
+# log) would print the secret key.
+install -d -m 0700 /etc/mobius
+if [ ! -s /etc/mobius/desktop.env ]; then
+  set +x
+  umask 077
+  {
+    echo "SECRET_KEY=$(openssl rand -hex 32)"
+    echo "MOBIUS_IMAGE=__IMAGE__"
+  } > /etc/mobius/desktop.env.new
+  mv /etc/mobius/desktop.env.new /etc/mobius/desktop.env
+  umask 022
+  set -x
+fi
+# The port it's reached on, which the layout reads from the settings; a
+# machine made before that has its settings without it.
+if ! grep -q '^MOBIUS_PORT=' /etc/mobius/desktop.env; then
+  echo "MOBIUS_PORT=__PORT__" >> /etc/mobius/desktop.env
+fi
+
+# The container's layout comes from Möbius itself (deploy/desktop/compose.yml):
+# a checkout of one reviewed commit, root's alone. The update helper installs
+# from it and checks the running container against it, so once the helper is
+# installed the checkout stays as it was.
+PLATFORM_REF=__PLATFORM_REF__
+CHECKED_OUT=$(git -C /opt/mobius rev-parse HEAD 2>/dev/null || true)
+if [ ! -e /etc/mobius-rebuild/config.v4.json ] && [ "$CHECKED_OUT" != "$PLATFORM_REF" ]; then
+  rm -rf /opt/mobius.new
+  git init -q /opt/mobius.new
+  git -C /opt/mobius.new fetch -q --depth 1 https://github.com/mobius-os/mobius.git "$PLATFORM_REF"
+  git -C /opt/mobius.new -c advice.detachedHead=false checkout -q FETCH_HEAD
+  rm -rf /opt/mobius
+  mv /opt/mobius.new /opt/mobius
+fi
+# The layout this app wrote itself before it came from Möbius.
+rm -f /etc/mobius/compose.yml
+
+# Starts Möbius. Once the update helper is installed the container is the
+# helper's: it replaces it with reviewed releases and finishes an interrupted
+# replacement itself. So then this only starts the container the helper left
+# (the app's Stop stops it), and never runs Compose, whose container would
+# collide with the helper's by name.
+cat > /usr/local/sbin/mobius-desktop-start <<'START'
+#!/bin/sh
+set -eu
+if [ -e /etc/mobius-rebuild/config.v4.json ]; then
+  [ -e /var/lib/mobius-rebuild/transaction.json ] && exit 0
+  exec docker start mobius
+fi
+docker volume inspect mobius_app_data >/dev/null 2>&1 || docker volume create mobius_app_data
+exec docker compose -p mobius --env-file /etc/mobius/desktop.env -f /opt/mobius/deploy/desktop/compose.yml up -d --pull missing
+START
+chmod 0755 /usr/local/sbin/mobius-desktop-start
+
+# Installs the update helper from the checkout once Möbius runs, so Settings
+# can replace the container with reviewed releases. Until Möbius has started
+# (the first start downloads it) this fails, and systemd tries again.
+cat > /usr/local/sbin/mobius-desktop-update-helper <<'HELPER'
+#!/bin/sh
+set -eu
+[ "$(docker inspect -f '{{.State.Running}}' mobius 2>/dev/null)" = true ]
+cd /opt/mobius
+exec scripts/install-rebuild-helper.sh
+HELPER
+chmod 0755 /usr/local/sbin/mobius-desktop-update-helper
+
+cat > /etc/systemd/system/mobius.service <<'UNIT'
+[Unit]
+Description=Möbius workspace
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mobius-desktop-start
+TimeoutStartSec=infinity
+# The first download can fail on a flaky connection: try again.
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/mobius-update-helper.service <<'UNIT'
+[Unit]
+Description=Install the Möbius update helper
+After=mobius.service
+ConditionPathExists=!/etc/mobius-rebuild/config.v4.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mobius-desktop-update-helper
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable mobius.service mobius-update-helper.service
+systemctl start --no-block mobius.service mobius-update-helper.service
