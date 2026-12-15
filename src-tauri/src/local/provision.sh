@@ -46,20 +46,6 @@ if ! grep -q '^MOBIUS_PORT=' /etc/mobius/desktop.env; then
   echo "MOBIUS_PORT=__PORT__" >> /etc/mobius/desktop.env
 fi
 
-# The container's layout comes from Möbius itself (deploy/desktop/compose.yml):
-# a checkout of one reviewed commit, root's alone. The update helper installs
-# from it and checks the running container against it, so once the helper is
-# installed the checkout stays as it was.
-PLATFORM_REF=__PLATFORM_REF__
-CHECKED_OUT=$(git -C /opt/mobius rev-parse HEAD 2>/dev/null || true)
-if [ ! -e /etc/mobius-rebuild/config.v4.json ] && [ "$CHECKED_OUT" != "$PLATFORM_REF" ]; then
-  rm -rf /opt/mobius.new
-  git init -q /opt/mobius.new
-  git -C /opt/mobius.new fetch -q --depth 1 https://github.com/mobius-os/mobius.git "$PLATFORM_REF"
-  git -C /opt/mobius.new -c advice.detachedHead=false checkout -q FETCH_HEAD
-  rm -rf /opt/mobius
-  mv /opt/mobius.new /opt/mobius
-fi
 # The layout this app wrote itself before it came from Möbius.
 rm -f /etc/mobius/compose.yml
 
@@ -68,6 +54,14 @@ rm -f /etc/mobius/compose.yml
 # replacement itself. So then this only starts the container the helper left
 # (the app's Stop stops it), and never runs Compose, whose container would
 # collide with the helper's by name.
+#
+# Before that, Möbius runs from the layout Möbius itself keeps
+# (deploy/desktop/compose.yml): a checkout of one reviewed commit, root's
+# alone. It's fetched here, not while the machine is set up, so a failed
+# download fails this start, which systemd tries again, instead of ending the
+# setup with nothing left to retry it. The update helper installs from the
+# checkout and checks the running container against it, so once the helper's
+# settings exist the checkout stays as it was.
 cat > /usr/local/sbin/mobius-desktop-start <<'START'
 #!/bin/sh
 set -eu
@@ -75,14 +69,33 @@ if [ -e /etc/mobius-rebuild/config.v4.json ]; then
   [ -e /var/lib/mobius-rebuild/transaction.json ] && exit 0
   exec docker start mobius
 fi
+PLATFORM_REF=__PLATFORM_REF__
+if [ "$(git -C /opt/mobius rev-parse HEAD 2>/dev/null || true)" != "$PLATFORM_REF" ]; then
+  rm -rf /opt/mobius.new
+  git init -q /opt/mobius.new
+  git -C /opt/mobius.new fetch -q --depth 1 https://github.com/mobius-os/mobius.git "$PLATFORM_REF"
+  git -C /opt/mobius.new -c advice.detachedHead=false checkout -q FETCH_HEAD
+  rm -rf /opt/mobius
+  mv /opt/mobius.new /opt/mobius
+fi
+LAYOUT=/opt/mobius/deploy/desktop/compose.yml
 docker volume inspect mobius_app_data >/dev/null 2>&1 || docker volume create mobius_app_data
-exec docker compose -p mobius --env-file /etc/mobius/desktop.env -f /opt/mobius/deploy/desktop/compose.yml up -d --pull missing
+# A container from another layout (the one this app wrote itself before it
+# came from Möbius) is made again from this one, over the same data volume.
+RECREATE=
+if docker inspect mobius >/dev/null 2>&1 && [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' mobius)" != "$LAYOUT" ]; then
+  RECREATE=--force-recreate
+fi
+exec docker compose -p mobius --env-file /etc/mobius/desktop.env -f "$LAYOUT" up -d --pull missing $RECREATE
 START
 chmod 0755 /usr/local/sbin/mobius-desktop-start
 
 # Installs the update helper from the checkout once Möbius runs, so Settings
 # can replace the container with reviewed releases. Until Möbius has started
-# (the first start downloads it) this fails, and systemd tries again.
+# (the first start downloads it) this fails, and systemd tries again. It's
+# done only once the installer has certified the helper, its last step: it
+# writes the helper's settings (config.v4.json) well before that, so an
+# install stopped in between is tried again at the next boot.
 cat > /usr/local/sbin/mobius-desktop-update-helper <<'HELPER'
 #!/bin/sh
 set -eu
@@ -116,7 +129,7 @@ cat > /etc/systemd/system/mobius-update-helper.service <<'UNIT'
 [Unit]
 Description=Install the Möbius update helper
 After=mobius.service
-ConditionPathExists=!/etc/mobius-rebuild/config.v4.json
+ConditionFileNotEmpty=!/var/lib/mobius-rebuild/helper-protocol
 
 [Service]
 Type=oneshot
@@ -128,6 +141,18 @@ RestartSec=60
 WantedBy=multi-user.target
 UNIT
 
+# A machine made by an older version booted Möbius from the layout this app
+# wrote itself, and that start is still active (the unit stays active once
+# Compose returns), so starting it again would do nothing. Restarting it runs
+# the start above, which makes the container again from Möbius's layout.
+NEXT=start
+if [ ! -e /etc/mobius-rebuild/config.v4.json ] && systemctl -q is-active mobius.service; then
+  if [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' mobius 2>/dev/null || true)" != /opt/mobius/deploy/desktop/compose.yml ]; then
+    NEXT=restart
+  fi
+fi
+
 systemctl daemon-reload
 systemctl enable mobius.service mobius-update-helper.service
-systemctl start --no-block mobius.service mobius-update-helper.service
+systemctl "$NEXT" --no-block mobius.service
+systemctl start --no-block mobius-update-helper.service

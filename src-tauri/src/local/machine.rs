@@ -199,7 +199,8 @@ mod tests {
         // Möbius's desktop layout publishes it on the machine's loopback at
         // this port (pinned by its own test, test_rebuild_topology.py).
         assert!(text.contains("echo \"MOBIUS_PORT=41234\""));
-        assert!(text.contains("-f /opt/mobius/deploy/desktop/compose.yml"));
+        assert!(text.contains("LAYOUT=/opt/mobius/deploy/desktop/compose.yml"));
+        assert!(text.contains("-f \"$LAYOUT\" up -d"));
         // Every other port of the machine stays inside it.
         assert!(text.contains("guestPortRange: [1, 65535]\n  ignore: true"));
     }
@@ -236,8 +237,65 @@ mod tests {
         // An interrupted replacement is the helper's to finish.
         assert!(start[managed..compose].contains("transaction.json ] && exit 0"));
         // The checkout the helper was installed from is never swapped under it.
-        assert!(script
-            .contains("if [ ! -e /etc/mobius-rebuild/config.v4.json ] && [ \"$CHECKED_OUT\" != \"$PLATFORM_REF\" ]"));
+        let fetch = start.find("git -C /opt/mobius.new fetch").unwrap();
+        assert!(start[managed..fetch].contains("exec docker start mobius"));
+    }
+
+    /// The part of the setup script between `from` and the next line `until`.
+    fn section<'a>(script: &'a str, from: &str, until: &str) -> &'a str {
+        let begin = script.find(from).unwrap();
+        let end = begin + script[begin..].find(&format!("\n{until}\n")).unwrap();
+        &script[begin..end]
+    }
+
+    #[test]
+    fn a_failed_first_download_of_the_layout_is_tried_again() {
+        let script = provision_script(41234);
+        // The checkout is fetched by the start, which systemd tries again, and
+        // never by the setup itself, whose failure Lima leaves behind.
+        assert_eq!(script.matches("git -C /opt/mobius.new fetch").count(), 1);
+        let start = section(&script, "<<'START'", "START");
+        assert!(start.contains("git -C /opt/mobius.new fetch -q --depth 1"));
+        // It's swapped in only once it's complete.
+        assert!(start.find("checkout -q FETCH_HEAD").unwrap() < start.find("mv /opt/mobius.new /opt/mobius").unwrap());
+        let unit = section(&script, "cat > /etc/systemd/system/mobius.service", "UNIT");
+        assert!(unit.contains("ExecStart=/usr/local/sbin/mobius-desktop-start"));
+        assert!(unit.contains("Restart=on-failure"));
+    }
+
+    #[test]
+    fn a_workspace_running_the_old_layout_moves_to_mobiuss_on_that_boot() {
+        let script = provision_script(41234);
+        let layout = "/opt/mobius/deploy/desktop/compose.yml";
+        // The old start stays active, so the setup restarts it rather than starting it…
+        let decide = section(&script, "NEXT=start", "fi");
+        assert!(decide.contains("systemctl -q is-active mobius.service"));
+        assert!(decide.contains(&format!("project.config_files\"}}}}' mobius 2>/dev/null || true)\" != {layout} ]")));
+        assert!(decide.contains("NEXT=restart"));
+        assert!(script.contains("systemctl \"$NEXT\" --no-block mobius.service"));
+        // …and the start makes the container again from Möbius's layout.
+        let start = section(&script, "<<'START'", "START");
+        assert!(start.contains(&format!("LAYOUT={layout}")));
+        assert!(start.contains("project.config_files\"}}' mobius)\" != \"$LAYOUT\" ]"));
+        assert!(start.contains("up -d --pull missing $RECREATE"));
+        // The data stays: its volume is outside every Compose project, and nothing removes it.
+        for removal in ["down", "docker rm", "volume rm", "-v "] {
+            assert!(!start.contains(removal), "{removal}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_helper_install_is_tried_again_until_it_is_certified() {
+        let script = provision_script(41234);
+        // The installer writes the helper's settings well before its last
+        // step, certifying the helper: only that ends the retries.
+        let unit = section(&script, "cat > /etc/systemd/system/mobius-update-helper.service", "UNIT");
+        assert!(unit.contains("ConditionFileNotEmpty=!/var/lib/mobius-rebuild/helper-protocol"));
+        assert!(!unit.contains("config.v4.json"));
+        assert!(unit.contains("Restart=on-failure"));
+        // The settings still hand the container to the helper.
+        let start = section(&script, "<<'START'", "START");
+        assert!(start.contains("if [ -e /etc/mobius-rebuild/config.v4.json ]; then"));
     }
 
     #[test]
