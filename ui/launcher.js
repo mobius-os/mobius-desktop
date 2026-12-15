@@ -21,6 +21,20 @@ const LOCAL_STATUS = {
 }
 const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'])
 
+// What each list was last drawn from, by the list's element.
+const drawn = new WeakMap()
+
+// Draws a list's rows again only when what they show has changed. The app
+// sends its state often (a refresh each time the window comes forward, which
+// the first click into it does): rows put in place between a button's press
+// and its release would lose that click.
+function redraw(list, items, makeRow) {
+  const shown = JSON.stringify(items)
+  if (drawn.get(list) === shown) return
+  drawn.set(list, shown)
+  list.replaceChildren(...items.map(makeRow))
+}
+
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
 // The local workspace the Resize form is open for, if any: { id, size } with
@@ -59,8 +73,7 @@ function render(state) {
   $('loading').hidden = !state.busy
   $('empty').hidden = state.busy || !!message || state.workspaces.length > 0 || local.length > 0
 
-  const list = $('list')
-  list.replaceChildren(...state.workspaces.map(row))
+  redraw($('list'), state.workspaces, row)
 
   $('local').hidden = !state.localAvailable && local.length === 0
   // An open form stays authoritative: a refresh must not offer New workspace
@@ -68,7 +81,7 @@ function render(state) {
   $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
   $('local-error').hidden = !state.localError
   $('local-error').textContent = state.localError || ''
-  $('local-list').replaceChildren(...local.map(localRow))
+  redraw($('local-list'), local, localRow)
   updateResize(local)
 }
 
