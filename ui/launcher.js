@@ -72,6 +72,24 @@ function render(state) {
   updateResize(local)
 }
 
+// A bar in one part per step: the ones behind are full, the one under way moves.
+function stepsBar(at, names) {
+  const bar = document.createElement('div')
+  bar.className = 'steps'
+  bar.setAttribute('role', 'progressbar')
+  bar.setAttribute('aria-valuemin', '0')
+  bar.setAttribute('aria-valuemax', String(names.length))
+  bar.setAttribute('aria-valuenow', String(at))
+  bar.setAttribute('aria-valuetext', `Step ${at + 1} of ${names.length}: ${names[at]}`)
+  bar.append(...names.map((name, index) => {
+    const part = document.createElement('span')
+    part.className = index < at ? 'step done' : index === at ? 'step current' : 'step'
+    part.title = name
+    return part
+  }))
+  return bar
+}
+
 function localRow(workspace) {
   const busy = BUSY.has(workspace.status)
   const item = document.createElement('li')
@@ -94,6 +112,11 @@ function localRow(workspace) {
   detail.className = !workspace.detail ? 'url' : workspace.status === 'failed' ? 'url detail failed-detail' : 'url detail'
   detail.textContent = workspace.detail || workspace.url.replace(/^http:\/\//, '').replace(/\/$/, '')
   info.append(title, detail)
+  if (busy && workspace.steps) {
+    const { at, names } = workspace.steps
+    detail.textContent = `Step ${at + 1} of ${names.length}: ${names[at]}…`
+    info.append(stepsBar(at, names))
+  }
   if (workspace.setupCode) info.append(setupCode(workspace))
   else if (workspace.setupUnknown) info.append(setupUnknown(workspace))
   const status = document.createElement('span')
