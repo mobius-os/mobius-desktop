@@ -94,7 +94,11 @@
   }
   const updateBack = () => {
     const after = anchor()
-    if (after && after !== back && after.nextElementSibling !== back) {
+    // In place: right after the anchor, or the anchor itself (setup's last
+    // child, once it is there). Not made yet is never in place, even when
+    // the anchor has nothing after it.
+    const placed = back !== null && (after === back || after?.nextElementSibling === back)
+    if (after && !placed) {
       back = back || backButton()
       after.after(back)
     } else if (!after && back?.isConnected) {
