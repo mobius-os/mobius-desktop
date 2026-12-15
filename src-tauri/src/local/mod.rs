@@ -32,6 +32,9 @@ const READY_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// How long a Docker call inside the machine may take (`docker stop` gives
 /// Möbius 10 s to shut down, and reaching the machine takes a few more).
 const GUEST_CALL_WITHIN: Duration = Duration::from_secs(30);
+/// How long opening a workspace waits for its sign-in pass before it opens
+/// and asks to sign in instead.
+const SIGN_IN_PASS_WITHIN: Duration = Duration::from_secs(10);
 const NAME_MAX: usize = 60;
 
 /// A workspace this computer hosts, as remembered between launches. Its size
@@ -583,22 +586,38 @@ pub fn id_for(app: &AppHandle, url: &str) -> Option<String> {
 ///
 /// The app has host access to the workspace's container (it reads the setup
 /// code the same way), which is the authority that created the owner. It runs
-/// `app.desktop_sign_in` inside the container, which prints only the opaque
-/// pass. The served backend is the overlay when present, else the baked copy.
+/// `app.desktop_sign_in` inside the container (`MINT`), which prints only the
+/// opaque pass. Bounded by `SIGN_IN_PASS_WITHIN`: a mint that stalls gives up
+/// and the window opens as before.
 pub async fn sign_in_pass(app: &AppHandle, url: &str) -> Option<String> {
     let id = id_for(app, url)?;
     if !hosting(app).opens_when_ready(&id) {
         return None;
     }
     let machine_name = find(app, &id)?.machine;
-    const MINT: &str = "for d in /data/platform/backend /app/platform-baked/backend; do \
-        [ -f \"$d/app/desktop_sign_in.py\" ] && { cd \"$d\" && exec python3 -m app.desktop_sign_in; }; \
-        done; exit 3";
-    let out = blocking_value(app, move |lima| {
-        lima.as_root(&machine_name, &["docker", "exec", "mobius", "sh", "-c", MINT])
-    })
-    .await
-    .ok()?;
+    blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN))).await.ok().flatten()
+}
+
+/// Mints the pass with the backend Möbius chose when it started (it records
+/// `platform` or `baked` in /tmp/serving-source after its own checks, which
+/// can refuse the platform copy), as the `mobius` user the server runs as.
+/// A backend without the module, or no recorded choice, mints nothing (exit
+/// 3). `timeout` ends a stalled mint inside the container too, before
+/// `SIGN_IN_PASS_WITHIN` gives up on the call.
+const MINT: &str = r#"case "$(cat /tmp/serving-source 2>/dev/null)" in
+  platform) d=/data/platform/backend ;;
+  baked) d=/app/platform-baked/backend ;;
+  *) exit 3 ;;
+esac
+[ -f "$d/app/desktop_sign_in.py" ] || exit 3
+cd "$d" || exit 3
+unset PYTHONPATH
+export PYTHONDONTWRITEBYTECODE=1
+exec timeout 8 python3 -m app.desktop_sign_in"#;
+
+fn mint_pass(lima: &Lima, machine_name: &str, within: Duration) -> Option<String> {
+    let command = ["docker", "exec", "--user", "mobius", "mobius", "sh", "-c", MINT];
+    let out = lima.as_root_within(machine_name, &command, within).ok()?;
     let pass = out.trim();
     (!pass.is_empty() && !pass.contains(char::is_whitespace)).then(|| pass.to_string())
 }
@@ -1409,6 +1428,81 @@ mod tests {
         drop(held);
         stopping.join().unwrap();
         assert!(hosting.hold(&ticket).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_sign_in_pass_is_given_up_on_so_the_window_asks_to_sign_in() {
+        let _running = lima::tests::running_scripts();
+        let lima = lima::tests::stand_in("mint-hangs", "sleep 30 &\nwait");
+        let began = std::time::Instant::now();
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(1)), None);
+        assert!(began.elapsed() < Duration::from_secs(5), "took {:?}", began.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_pass_is_minted_as_the_servers_own_user() {
+        let _running = lima::tests::running_scripts();
+        // limactl shell --workdir / m-1 sudo docker exec --user mobius mobius sh -c MINT
+        let as_mobius = r#"[ "$6 $7 $8 $9 ${10} ${11} ${12}" = "docker exec --user mobius mobius sh -c" ] || exit 1"#;
+        let lima = lima::tests::stand_in("mint-user", &format!("{as_mobius}\necho ' pass-1 '"));
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10)).as_deref(), Some("pass-1"));
+        // Anything but one opaque word is no pass.
+        let lima = lima::tests::stand_in("mint-words", "echo 'no owner yet'");
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10)), None);
+        let lima = lima::tests::stand_in("mint-fails", "echo 'level=fatal msg=\"exit 2\"' >&2\nexit 2");
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_pass_is_minted_by_the_backend_mobius_chose_when_it_started() {
+        let _running = lima::tests::running_scripts();
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("mobius-mint-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // python3 says where it ran; timeout just runs what it bounds.
+        for (name, body) in [("python3", "pwd"), ("timeout", "shift\nexec \"$@\"")] {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let backend = |name: &str| {
+            let dir = root.join(name).join("backend");
+            std::fs::create_dir_all(dir.join("app")).unwrap();
+            std::fs::write(dir.join("app/desktop_sign_in.py"), "").unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+        let (platform, baked) = (backend("platform"), backend("baked"));
+        let source = root.join("serving-source");
+        let script = MINT
+            .replace("/tmp/serving-source", &source.to_string_lossy())
+            .replace("/data/platform/backend", &platform)
+            .replace("/app/platform-baked/backend", &baked);
+        let mint = || {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+
+        // Nothing recorded yet: no pass.
+        assert_eq!(mint(), (Some(3), String::new()));
+        // Möbius refused the platform copy and serves the baked one: a
+        // platform copy that has the module isn't used.
+        std::fs::write(&source, "baked\n").unwrap();
+        assert_eq!(mint(), (Some(0), baked.clone()));
+        std::fs::write(&source, "platform\n").unwrap();
+        assert_eq!(mint(), (Some(0), platform.clone()));
+        // The served backend can't mint: no pass, rather than another copy's.
+        std::fs::remove_file(format!("{platform}/app/desktop_sign_in.py")).unwrap();
+        assert_eq!(mint(), (Some(3), String::new()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
