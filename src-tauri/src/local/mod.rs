@@ -875,7 +875,19 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let progress = Progress::begin(&item, "starting");
     let mut result = Ok(());
     if running {
-        progress.note("machine already running");
+        // Möbius may be stopped in a running machine (a Stop whose machine
+        // didn't stop): docker doesn't bring back a container it was told to
+        // stop, so start it. A no-op when it runs; one that isn't made yet
+        // is left to the machine's own service, as before.
+        progress.note("machine already running; starting Möbius in it");
+        let machine_name = item.machine.clone();
+        let started = blocking_value(app, move |lima| {
+            lima.as_root_within(&machine_name, &["docker", "start", "mobius"], GUEST_CALL_WITHIN)
+        })
+        .await;
+        if let Err(reason) = started {
+            progress.note(format_args!("Möbius wasn't started: {reason}"));
+        }
     } else {
         progress.note("starting the machine");
         let machine_name = item.machine.clone();
