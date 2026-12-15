@@ -64,27 +64,27 @@
     const style = document.createElement('style')
     style.textContent = `
       /* The sign-in button's shape (.login__btn): full width, 6px corners,
-         the page's own font at 600; its 1px border is taken out of the padding. */
+         the page's own font at 600; its 1px border is taken out of the padding.
+         Its colors are the workspace theme's own (its variables reach into
+         the shadow root), so it matches the card in either theme, whatever
+         the computer's light or dark setting. Each falls back to an older
+         theme's variable, and the text to the card's own color. */
       button {
         box-sizing: border-box;
         width: 100%;
         font: inherit;
         font-weight: 600;
-        color: rgba(255, 255, 255, 0.85);
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.16);
+        color: inherit;
+        color: var(--text);
+        background: var(--btn-fill, var(--bg, transparent));
+        border: 1px solid var(--btn-edge, var(--border, currentColor));
         border-radius: 6px;
         padding: 9px;
         cursor: pointer;
         transition: background 0.15s;
       }
-      button:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
-      button:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.6); outline-offset: 2px; }
-      @media (prefers-color-scheme: light) {
-        button { color: rgba(0, 0, 0, 0.75); background: rgba(0, 0, 0, 0.05); border-color: rgba(0, 0, 0, 0.14); }
-        button:hover { background: rgba(0, 0, 0, 0.09); color: #000; }
-        button:focus-visible { outline-color: rgba(0, 0, 0, 0.5); }
-      }`
+      button:hover { background: var(--btn-fill-hover, var(--hover-wash, var(--surface, transparent))); }
+      button:focus-visible { outline: 2px solid var(--focus-edge, var(--accent, currentColor)); outline-offset: 2px; }`
     const button = document.createElement('button')
     button.type = 'button'
     button.textContent = '← All workspaces'
