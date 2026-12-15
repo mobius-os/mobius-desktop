@@ -179,6 +179,31 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .status.running { color: #7bd88f; }
 .url.detail { white-space: normal; }
 .failed-detail { color: var(--danger); }
+/* All of a start's or creation's step lines share one cell, so it is as tall
+   as the longest; only the one under way shows (launcher.js localRow). */
+.step-lines { display: grid; }
+.step-line { grid-area: 1 / 1; }
+.step-line.hidden { visibility: hidden; }
+/* A start's or creation's steps (launcher.js stepsBar). */
+.steps { display: flex; gap: 4px; margin-top: 10px; max-width: 320px; }
+.step { position: relative; flex: 1; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.step.done { background: var(--lavender); }
+.step.current::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  border-radius: 2px;
+  background: var(--lavender);
+  animation: step-under-way 1.4s ease-in-out infinite;
+}
+@keyframes step-under-way {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .step.current::after { animation: none; width: 50%; }
+}
 .setup-code { margin-top: 10px; }
 .setup-code-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 14px; color: var(--dim); }
 .setup-code code {

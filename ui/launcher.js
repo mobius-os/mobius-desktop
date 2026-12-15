@@ -21,6 +21,45 @@ const LOCAL_STATUS = {
 }
 const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'])
 
+// Each list's rows as last drawn, by the list's element: workspace id to
+// { shown, node }, `shown` being what the row was drawn from.
+const drawn = new WeakMap()
+
+// Draws again only the rows whose workspace changed, and leaves every other
+// row's element in place. The app sends its state often (a refresh each time
+// the window comes forward, which the first click into it does, and each step
+// of another workspace's start): a row replaced or moved between a button's
+// press and its release would lose that click.
+function redraw(list, items, makeRow) {
+  const before = drawn.get(list) || new Map()
+  const after = new Map()
+  const nodes = items.map((item) => {
+    const shown = JSON.stringify(item)
+    const kept = before.get(item.id)
+    const node = kept && kept.shown === shown ? kept.node : makeRow(item)
+    after.set(item.id, { shown, node })
+    return node
+  })
+  drawn.set(list, after)
+  // Changed rows take their old row's place, and gone ones leave...
+  for (const [id, old] of before) {
+    const now = after.get(id)
+    if (!now) old.node.remove()
+    else if (now.node !== old.node) old.node.replaceWith(now.node)
+  }
+  // ...so only new rows, or a changed order, put anything in place.
+  nodes.forEach((node, index) => {
+    const at = list.children[index]
+    if (at !== node) list.insertBefore(node, at || null)
+  })
+}
+
+// Where the last press began. A click goes to what its press and release
+// have in common, so a button that moved between them sends its click to the
+// row around it instead.
+let pressedOn = null
+document.addEventListener('pointerdown', (event) => { pressedOn = event.target }, true)
+
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
 // The local workspace the Resize form is open for, if any: { id, size } with
@@ -59,8 +98,7 @@ function render(state) {
   $('loading').hidden = !state.busy
   $('empty').hidden = state.busy || !!message || state.workspaces.length > 0 || local.length > 0
 
-  const list = $('list')
-  list.replaceChildren(...state.workspaces.map(row))
+  redraw($('list'), state.workspaces, row)
 
   $('local').hidden = !state.localAvailable && local.length === 0
   // An open form stays authoritative: a refresh must not offer New workspace
@@ -68,8 +106,28 @@ function render(state) {
   $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
   $('local-error').hidden = !state.localError
   $('local-error').textContent = state.localError || ''
-  $('local-list').replaceChildren(...local.map(localRow))
+  redraw($('local-list'), local, localRow)
   updateResize(local)
+}
+
+// A bar in one part per step: the ones behind are full, the one under way moves.
+// It is named after its workspace, so two busy ones can be told apart.
+function stepsBar(name, at, names) {
+  const bar = document.createElement('div')
+  bar.className = 'steps'
+  bar.setAttribute('role', 'progressbar')
+  bar.setAttribute('aria-label', name)
+  bar.setAttribute('aria-valuemin', '0')
+  bar.setAttribute('aria-valuemax', String(names.length))
+  bar.setAttribute('aria-valuenow', String(at))
+  bar.setAttribute('aria-valuetext', `Step ${at + 1} of ${names.length}: ${names[at]}`)
+  bar.append(...names.map((name, index) => {
+    const part = document.createElement('span')
+    part.className = index < at ? 'step done' : index === at ? 'step current' : 'step'
+    part.title = name
+    return part
+  }))
+  return bar
 }
 
 function localRow(workspace) {
@@ -94,6 +152,21 @@ function localRow(workspace) {
   detail.className = !workspace.detail ? 'url' : workspace.status === 'failed' ? 'url detail failed-detail' : 'url detail'
   detail.textContent = workspace.detail || workspace.url.replace(/^http:\/\//, '').replace(/\/$/, '')
   info.append(title, detail)
+  if (busy && workspace.steps) {
+    const { at, names } = workspace.steps
+    // Every step's line is laid out in the same place and only the one under
+    // way is shown, so the row is as tall as its longest step at this width
+    // from the first step on: a new step never moves the rows below it (a
+    // button moved between press and release would lose its click).
+    detail.classList.add('step-lines')
+    detail.replaceChildren(...names.map((name, index) => {
+      const line = document.createElement('span')
+      line.className = index === at ? 'step-line' : 'step-line hidden'
+      line.textContent = `Step ${index + 1} of ${names.length}: ${name}…`
+      return line
+    }))
+    info.append(stepsBar(workspace.name, at, names))
+  }
   if (workspace.setupCode) info.append(setupCode(workspace))
   else if (workspace.setupUnknown) info.append(setupUnknown(workspace))
   const status = document.createElement('span')
@@ -132,7 +205,12 @@ function localRow(workspace) {
     action('Delete', 'delete')
     item.append(actions)
     const open = () => window.desktop.local(workspace.id, 'open')
-    item.addEventListener('click', open)
+    item.addEventListener('click', () => {
+      // A press that began on a button and ended off it (the row moved under
+      // the pointer) lands here: it never means Open.
+      if (pressedOn?.closest?.('button')) return
+      open()
+    })
     item.addEventListener('keydown', (event) => {
       if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
         event.preventDefault()

@@ -29,6 +29,9 @@ const REGISTRY: &str = "localWorkspaces";
 /// The first start downloads Möbius, which can take long on a slow connection.
 const FIRST_READY_WITHIN: Duration = Duration::from_secs(60 * 60);
 const READY_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How long a Docker call inside the machine may take (`docker stop` gives
+/// Möbius 10 s to shut down, and reaching the machine takes a few more).
+const GUEST_CALL_WITHIN: Duration = Duration::from_secs(30);
 const NAME_MAX: usize = 60;
 
 /// A workspace this computer hosts, as remembered between launches. Its size
@@ -72,7 +75,28 @@ pub struct LocalView {
     /// start whose Möbius didn't answer is "failed" on a running machine):
     /// Resize says from this whether saving restarts it.
     pub running: bool,
+    /// Where a start or creation is, for the start screen's progress bar.
+    pub steps: Option<Steps>,
 }
+
+/// The steps of a start or a creation, and which one is under way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Steps {
+    pub at: usize,
+    pub names: &'static [&'static str],
+}
+
+/// What starting a workspace goes through (`start`). The machine may already run.
+const START_STEPS: &[&str] = &["Starting the machine", "Starting Möbius"];
+/// What stopping one goes through (`stop`).
+const STOP_STEPS: &[&str] = &["Stopping Möbius", "Stopping the machine"];
+/// What creating one goes through (`create`).
+const CREATE_STEPS: &[&str] = &[
+    "Preparing a private Linux machine",
+    "Starting it and installing Docker",
+    "Downloading Möbius, which takes several minutes",
+    "Getting Möbius ready",
+];
 
 /// What Resize was saved with (ui/launcher.js).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -166,6 +190,7 @@ enum Phase {
     Busy {
         status: &'static str,
         detail: String,
+        steps: Option<Steps>,
     },
     Failed(String),
     /// A failure kept from an earlier attempt (`failure`, a start whose Möbius
@@ -377,7 +402,7 @@ impl Hosting {
         if matches!(phases.get(id), Some(Phase::Busy { .. })) {
             return None;
         }
-        Some(phases.insert(id.to_string(), Phase::Busy { status, detail: detail.to_string() }))
+        Some(phases.insert(id.to_string(), Phase::Busy { status, detail: detail.to_string(), steps: None }))
     }
 
     /// Ends an attempt that changed nothing. How the last one ended stays: a
@@ -400,7 +425,13 @@ impl Hosting {
     }
 
     fn step(&self, id: &str, status: &'static str, detail: &str) {
-        self.phases().insert(id.to_string(), Phase::Busy { status, detail: detail.to_string() });
+        self.phases().insert(id.to_string(), Phase::Busy { status, detail: detail.to_string(), steps: None });
+    }
+
+    /// Like `step`, at step `at` of `names`, which also says what is under way.
+    fn step_at(&self, id: &str, status: &'static str, names: &'static [&'static str], at: usize) {
+        let detail = format!("{}…", names[at]);
+        self.phases().insert(id.to_string(), Phase::Busy { status, detail, steps: Some(Steps { at, names }) });
     }
 
     fn end(&self, id: &str, result: Result<(), String>) {
@@ -511,8 +542,12 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>,
         Some(Phase::Notice(notice)) => Some(notice.clone()),
         _ => None,
     };
+    let steps = match phase {
+        Some(Phase::Busy { steps, .. }) => steps.clone(),
+        _ => None,
+    };
     let (status, detail) = match (phase, machine) {
-        (Some(Phase::Busy { status, detail }), _) => (*status, Some(detail.clone())),
+        (Some(Phase::Busy { status, detail, .. }), _) => (*status, Some(detail.clone())),
         (Some(Phase::Failed(reason)), _) => ("failed", Some(reason.clone())),
         (Some(Phase::FailedThen { failure, notice }), _) => ("failed", Some(format!("{failure} {notice}"))),
         (_, Some(Machine::Running)) => ("running", notice),
@@ -530,6 +565,7 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>,
         setup_unknown: false,
         size,
         running: machine == Some(&Machine::Running),
+        steps,
     }
 }
 
@@ -688,8 +724,9 @@ fn readiness(answer: &Result<reqwest::StatusCode, reqwest::Error>) -> String {
     }
 }
 
-/// Waits until Möbius in the machine answers.
-async fn wait_ready(port: u16, within: Duration, progress: &Progress) -> Result<(), String> {
+/// Waits until Möbius in the machine answers. `answering` is called once,
+/// when something first answers on its port: Möbius is up, getting ready.
+async fn wait_ready(port: u16, within: Duration, progress: &Progress, mut answering: impl FnMut()) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
@@ -699,8 +736,12 @@ async fn wait_ready(port: u16, within: Duration, progress: &Progress) -> Result<
     let deadline = std::time::Instant::now() + within;
     // Said when it changes, not every few seconds.
     let mut last = String::new();
+    let mut answered = false;
     while std::time::Instant::now() < deadline {
         let answer = client.get(&url).send().await.map(|response| response.status());
+        if answer.is_ok() && !std::mem::replace(&mut answered, true) {
+            answering();
+        }
         let found = readiness(&answer);
         if found != last {
             progress.note(&found);
@@ -755,7 +796,9 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     *hosting(app).create_failed() =
         reserved.as_ref().err().map(|reason| format!("The workspace wasn't created. {reason}"));
     if let Ok(item) = &reserved {
-        hosting(app).begin(&item.id, "creating", "Preparing a private Linux machine…");
+        if hosting(app).begin(&item.id, "creating", "") {
+            hosting(app).step_at(&item.id, "creating", CREATE_STEPS, 0);
+        }
     }
     changed(app);
     let Ok(item) = reserved else { return };
@@ -772,7 +815,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     let mut result = blocking(app, move |lima| lima.create(&machine_name, &definition)).await;
     if result.is_ok() {
         progress.note("machine created; starting it and installing Docker");
-        hosting(app).step(&id, "creating", "Starting the machine and installing Docker…");
+        hosting(app).step_at(&id, "creating", CREATE_STEPS, 1);
         changed(app);
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
@@ -782,9 +825,13 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     }
     if result.is_ok() {
         progress.note("machine started; waiting for Möbius (downloading it the first time)");
-        hosting(app).step(&id, "creating", "Downloading Möbius. The first time takes several minutes…");
+        hosting(app).step_at(&id, "creating", CREATE_STEPS, 2);
         changed(app);
-        result = wait_ready(port, FIRST_READY_WITHIN, &progress).await;
+        result = wait_ready(port, FIRST_READY_WITHIN, &progress, || {
+            hosting(app).step_at(&id, "creating", CREATE_STEPS, 3);
+            changed(app);
+        })
+        .await;
     }
     progress.end(&result);
     let ready = result.is_ok();
@@ -821,12 +868,26 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
     }
+    // A machine that already runs has its first step behind it.
+    hosting(app).step_at(id, "starting", START_STEPS, if running { 1 } else { 0 });
     let ticket = hosting(app).ticket(id);
     changed(app);
     let progress = Progress::begin(&item, "starting");
     let mut result = Ok(());
     if running {
-        progress.note("machine already running");
+        // Möbius may be stopped in a running machine (a Stop whose machine
+        // didn't stop): docker doesn't bring back a container it was told to
+        // stop, so start it. A no-op when it runs; one that isn't made yet
+        // is left to the machine's own service, as before.
+        progress.note("machine already running; starting Möbius in it");
+        let machine_name = item.machine.clone();
+        let started = blocking_value(app, move |lima| {
+            lima.as_root_within(&machine_name, &["docker", "start", "mobius"], GUEST_CALL_WITHIN)
+        })
+        .await;
+        if let Err(reason) = started {
+            progress.note(format_args!("Möbius wasn't started: {reason}"));
+        }
     } else {
         progress.note("starting the machine");
         let machine_name = item.machine.clone();
@@ -834,11 +895,13 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
         if result.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
             progress.note("machine started");
+            hosting(app).step_at(id, "starting", START_STEPS, 1);
+            changed(app);
         }
     }
     if result.is_ok() {
         progress.note(format_args!("waiting for Möbius on port {}", item.port));
-        result = wait_ready(item.port, READY_WITHIN, &progress).await;
+        result = wait_ready(item.port, READY_WITHIN, &progress, || {}).await;
     }
     progress.end(&result);
     let ready = result.is_ok();
@@ -873,12 +936,33 @@ async fn stop(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "stopping", "Stopping…") {
         return;
     }
+    hosting(app).step_at(id, "stopping", STOP_STEPS, 0);
     // An open Start promised earlier must not show the stopped workspace.
     hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
+    let progress = Progress::begin(&item, "stopping");
+    // Möbius first, so it shuts down in its own time (docker's 10 s) before
+    // the machine goes. A machine that doesn't run, or a Möbius that is
+    // already gone, has nothing to stop here: the machine is stopped anyway.
+    let machine_name = item.machine.clone();
+    // Bounded: a guest call that never returns must not keep the machine running.
+    let stopped = blocking_value(app, move |lima| {
+        lima.as_root_within(&machine_name, &["docker", "stop", "mobius"], GUEST_CALL_WITHIN)
+    })
+    .await;
+    match stopped {
+        Ok(_) => progress.note("Möbius stopped"),
+        Err(reason) => progress.note(format_args!("Möbius wasn't stopped first: {reason}")),
+    }
+    hosting(app).step_at(id, "stopping", STOP_STEPS, 1);
+    changed(app);
     let machine_name = item.machine.clone();
     let result = blocking(app, move |lima| lima.stop(&machine_name)).await;
+    match &result {
+        Ok(()) => progress.note("machine stopped"),
+        Err(reason) => progress.note(format_args!("failed: {reason}")),
+    }
     // Kept before the row stops being busy, so no older or failed look at
     // Lima can show it running again.
     if result.is_ok() {
@@ -982,7 +1066,7 @@ async fn resize(app: &AppHandle, id: &str, ask: ResizeRequest) {
         if started.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
             progress.note(format_args!("machine started; waiting for Möbius on port {}", item.port));
-            started = wait_ready(item.port, READY_WITHIN, &progress).await;
+            started = wait_ready(item.port, READY_WITHIN, &progress, || {}).await;
         }
         progress.end(&started);
     }
@@ -1061,9 +1145,22 @@ mod tests {
 
     #[test]
     fn work_under_way_shows_over_what_lima_last_said() {
-        let busy = Phase::Busy { status: "stopping", detail: "Stopping…".into() };
+        let busy = Phase::Busy { status: "stopping", detail: "Stopping…".into(), steps: None };
         let shown = view(&item(), Some(&busy), Some(&Machine::Running), None);
         assert_eq!((shown.status, shown.detail.as_deref()), ("stopping", Some("Stopping…")));
+    }
+
+    #[test]
+    fn a_start_shows_which_of_its_steps_is_under_way() {
+        let starting = Phase::Busy {
+            status: "starting",
+            detail: "Starting Möbius…".into(),
+            steps: Some(Steps { at: 1, names: START_STEPS }),
+        };
+        let shown = view(&item(), Some(&starting), Some(&Machine::Running), None);
+        assert_eq!(shown.steps, Some(Steps { at: 1, names: START_STEPS }));
+        // Nothing under way, no steps.
+        assert_eq!(view(&item(), None, Some(&Machine::Running), None).steps, None);
     }
 
     #[test]

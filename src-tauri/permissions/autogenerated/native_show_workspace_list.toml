@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-native-show-workspace-list"
+description = "Enables the native_show_workspace_list command without any pre-configured scope."
+commands.allow = ["native_show_workspace_list"]
+
+[[permission]]
+identifier = "deny-native-show-workspace-list"
+description = "Denies the native_show_workspace_list command without any pre-configured scope."
+commands.deny = ["native_show_workspace_list"]

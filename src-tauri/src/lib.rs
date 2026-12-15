@@ -151,6 +151,18 @@ fn native_sign_out(webview: Webview, app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Leaves the workspace for the workspace list, as All workspaces in the menu
+/// does: the bridge offers it on the workspace's sign-in screen, which has no
+/// way back of its own (workspace-bridge.js).
+#[tauri::command]
+fn native_show_workspace_list(webview: Webview, app: AppHandle) -> Result<bool, String> {
+    from_workspace(&webview, &app)?;
+    // This closes the very view that asked: do it after the call returns.
+    let handle = app.clone();
+    app.run_on_main_thread(move || app::show_workspace_list(&handle)).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 #[tauri::command]
 fn native_start_dictation(webview: Webview, app: AppHandle, session: i64) -> Result<bool, String> {
     from_workspace(&webview, &app)?;
@@ -191,6 +203,7 @@ pub fn run() {
             launcher_resize_local,
             launcher_local,
             native_sign_out,
+            native_show_workspace_list,
             native_start_dictation,
             native_stop_dictation,
         ])

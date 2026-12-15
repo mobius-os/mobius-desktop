@@ -35,8 +35,12 @@ pub const MAIN_WINDOW: &str = "main";
 pub const LAUNCHER: &str = "launcher";
 const BLACK: Color = Color(0, 0, 0, 255);
 /// The app's own commands an open workspace may call (see workspace-bridge.js).
-const WORKSPACE_PERMISSIONS: [&str; 3] =
-    ["allow-native-sign-out", "allow-native-start-dictation", "allow-native-stop-dictation"];
+const WORKSPACE_PERMISSIONS: [&str; 4] = [
+    "allow-native-sign-out",
+    "allow-native-show-workspace-list",
+    "allow-native-start-dictation",
+    "allow-native-stop-dictation",
+];
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

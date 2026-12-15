@@ -12,7 +12,8 @@
     "build": "tauri build",
     "icons": "tauri icon assets/icon.png",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "e2e": "node e2e/run.mjs"
+    "e2e": "node e2e/run.mjs",
+    "test:launcher": "node e2e/launcher-clicks.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.0"

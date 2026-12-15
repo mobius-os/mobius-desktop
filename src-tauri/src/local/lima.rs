@@ -6,8 +6,11 @@
 
 use std::{
     collections::HashMap,
+    io::Read,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -48,9 +51,10 @@ impl Lima {
         Self { limactl, home }
     }
 
-    fn run(&self, args: &[&str]) -> Result<String, String> {
+    fn command(&self, args: &[&str]) -> Command {
         let _ = std::fs::create_dir_all(&self.home);
-        let output = Command::new(&self.limactl)
+        let mut command = Command::new(&self.limactl);
+        command
             .args(args)
             .env("LIMA_HOME", &self.home)
             // Never the app's own folder: a refused `edit` saves its rejected
@@ -59,13 +63,51 @@ impl Lima {
             .current_dir(std::env::temp_dir())
             // With no terminal limactl never waits for an answer (create and
             // start are also told --tty=false).
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("Couldn't run Lima: {error}"))?;
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let output = self.command(args).output().map_err(|error| format!("Couldn't run Lima: {error}"))?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
             Err(failure_message(&String::from_utf8_lossy(&output.stderr)))
+        }
+    }
+
+    /// Like `run`, but gives up after `within`: limactl and everything it
+    /// started (`limactl shell` runs ssh as its child) are killed and reaped,
+    /// so a call into the machine that never returns can't hold up what follows.
+    fn run_within(&self, args: &[&str], within: Duration) -> Result<String, String> {
+        let mut command = self.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Its own process group, so a timeout reaches ssh too.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().map_err(|error| format!("Couldn't run Lima: {error}"))?;
+        // Read on their own threads, so a full pipe can't stall the child.
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let deadline = Instant::now() + within;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                Ok(None) => {
+                    kill_group(&mut child);
+                    return Err(format!("No answer within {} seconds.", within.as_secs()));
+                }
+                Err(error) => {
+                    kill_group(&mut child);
+                    return Err(format!("Couldn't follow Lima: {error}"));
+                }
+            }
+        };
+        if status.success() {
+            Ok(stdout.join().unwrap_or_default())
+        } else {
+            Err(failure_message(&stderr.join().unwrap_or_default()))
         }
     }
 
@@ -113,6 +155,13 @@ impl Lima {
         self.run(&args)
     }
 
+    /// Like `as_root`, but gives up after `within` (`run_within`).
+    pub fn as_root_within(&self, name: &str, command: &[&str], within: Duration) -> Result<String, String> {
+        let mut args = vec!["shell", "--workdir", "/", name, "sudo"];
+        args.extend_from_slice(command);
+        self.run_within(&args, within)
+    }
+
     /// Every machine of the app's, by name.
     pub fn machines(&self) -> Result<Listing, String> {
         self.run(&["list", "--json"]).and_then(|text| parse_list(&text))
@@ -131,6 +180,33 @@ impl Lima {
             Err(error) => Err(format!("Couldn't look for the machine's folder: {error}")),
         }
     }
+}
+
+/// Reads a child's pipe to its end on a thread of its own. The thread ends
+/// when the last process holding the pipe does.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// Kills a timed-out limactl with every process of its group, then reaps it.
+fn kill_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // A negative id names the process group (`run_within` made one).
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// `limactl list --json` prints one JSON object per machine, one per line
@@ -198,6 +274,41 @@ pub fn failure_message(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Lima whose limactl is the shell script `body`, in a folder of its own.
+    #[cfg(unix)]
+    fn stand_in(name: &str, body: &str) -> Lima {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-lima-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limactl = dir.join("limactl");
+        std::fs::write(&limactl, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Lima::new(limactl, dir.join("home"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_into_the_machine_that_never_returns_is_given_up_on() {
+        // As `limactl shell` does: ssh runs as limactl's child and holds its output.
+        let lima = stand_in("hangs", "sleep 30 &\nwait");
+        let began = Instant::now();
+        let result = lima.as_root_within("m-1", &["docker", "stop", "mobius"], Duration::from_secs(1));
+        assert_eq!(result, Err("No answer within 1 seconds.".to_string()));
+        assert!(began.elapsed() < Duration::from_secs(5), "took {:?}", began.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_within_its_time_says_what_it_said() {
+        let lima = stand_in("answers", "echo \"$@\"");
+        let said = lima.as_root_within("m-1", &["docker", "stop", "mobius"], Duration::from_secs(10));
+        assert_eq!(said.as_deref(), Ok("shell --workdir / m-1 sudo docker stop mobius\n"));
+        let lima = stand_in("fails", "echo 'level=fatal msg=\"no such container\"' >&2\nexit 1");
+        let failed = lima.as_root_within("m-1", &["docker", "start", "mobius"], Duration::from_secs(10));
+        assert_eq!(failed, Err("no such container".to_string()));
+    }
 
     #[test]
     fn the_machine_list_is_read_line_by_line() {

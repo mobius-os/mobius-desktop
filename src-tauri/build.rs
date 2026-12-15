@@ -47,6 +47,7 @@ fn main() {
         "launcher_resize_local",
         "launcher_local",
         "native_sign_out",
+        "native_show_workspace_list",
         "native_start_dictation",
         "native_stop_dictation",
     ])))
