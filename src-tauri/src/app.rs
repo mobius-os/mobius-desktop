@@ -1032,7 +1032,10 @@ pub fn zoom(app: &AppHandle, change: Option<f64>) {
 
 // ---- talking to the start screen ----
 
-pub fn publish(app: &AppHandle) {
+/// What the start screen is shown: the stored state, with this computer's
+/// workspaces filled in. Both its first read (launcher_state) and every push
+/// (publish) use it, so the local list is there from the first frame.
+pub fn launcher_view(app: &AppHandle) -> LauncherState {
     let mut state = desktop(app).lock().state.clone();
     if state.screen == "workspaces" {
         state.local_available = app.state::<local::Hosting>().available();
@@ -1042,7 +1045,11 @@ pub fn publish(app: &AppHandle) {
         state.local = local::views(app);
         state.local_error = local::create_failed(app);
     }
-    let _ = app.emit_to(LAUNCHER, "state", state);
+    state
+}
+
+pub fn publish(app: &AppHandle) {
+    let _ = app.emit_to(LAUNCHER, "state", launcher_view(app));
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ fn from_launcher(webview: &Webview) -> bool {
 
 #[tauri::command]
 fn launcher_state(webview: Webview, app: AppHandle) -> Option<app::LauncherState> {
-    from_launcher(&webview).then(|| desktop(&app).lock().state.clone())
+    from_launcher(&webview).then(|| app::launcher_view(&app))
 }
 
 /// Async so it runs off the main thread: it may open the sign-in window, and on
