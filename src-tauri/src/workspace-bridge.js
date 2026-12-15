@@ -46,4 +46,73 @@
   }
 
   Object.defineProperty(window, 'MobiusNative', { value: Object.freeze(bridge), enumerable: true })
+
+  // The workspace's sign-in and first-time setup screens have no way back to
+  // the workspace list, and its own pages can't add one for older workspaces:
+  // the app puts an "All workspaces" button below the screen's sign-in, while
+  // either screen is up. Its look is kept in a shadow root, so the page's
+  // styles don't touch it.
+  // Where it goes: after the sign-in form or button, or at the end of setup's card.
+  const anchor = () =>
+    document.querySelector('[data-auth-surface="login"] .login__card > :is(.login__form, .login__btn)')
+    || document.querySelector('.setup > .setup__card > :last-child')
+  let back = null
+  const backButton = () => {
+    const host = document.createElement('div')
+    host.style.cssText = 'display:flex;margin-top:12px'
+    const root = host.attachShadow({ mode: 'closed' })
+    const style = document.createElement('style')
+    style.textContent = `
+      /* The sign-in button's shape (.login__btn): full width, 6px corners,
+         the page's own font at 600; its 1px border is taken out of the padding. */
+      button {
+        box-sizing: border-box;
+        width: 100%;
+        font: inherit;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.85);
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 6px;
+        padding: 9px;
+        cursor: pointer;
+        transition: background 0.15s;
+      }
+      button:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+      button:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.6); outline-offset: 2px; }
+      @media (prefers-color-scheme: light) {
+        button { color: rgba(0, 0, 0, 0.75); background: rgba(0, 0, 0, 0.05); border-color: rgba(0, 0, 0, 0.14); }
+        button:hover { background: rgba(0, 0, 0, 0.09); color: #000; }
+        button:focus-visible { outline-color: rgba(0, 0, 0, 0.5); }
+      }`
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = '← All workspaces'
+    button.addEventListener('click', () => invoke('native_show_workspace_list'))
+    root.append(style, button)
+    return host
+  }
+  const updateBack = () => {
+    const after = anchor()
+    if (after && after !== back && after.nextElementSibling !== back) {
+      back = back || backButton()
+      after.after(back)
+    } else if (!after && back?.isConnected) {
+      back.remove()
+    }
+  }
+  let queued = false
+  const watch = () => {
+    updateBack()
+    new MutationObserver(() => {
+      if (queued) return
+      queued = true
+      requestAnimationFrame(() => {
+        queued = false
+        updateBack()
+      })
+    }).observe(document.documentElement, { childList: true, subtree: true })
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watch, { once: true })
+  else watch()
 })()
