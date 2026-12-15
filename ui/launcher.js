@@ -54,6 +54,12 @@ function redraw(list, items, makeRow) {
   })
 }
 
+// Where the last press began. A click goes to what its press and release
+// have in common, so a button that moved between them sends its click to the
+// row around it instead.
+let pressedOn = null
+document.addEventListener('pointerdown', (event) => { pressedOn = event.target }, true)
+
 // The sizes a new local workspace may take on this computer, from the app.
 let sizeBounds = null
 // The local workspace the Resize form is open for, if any: { id, size } with
@@ -199,7 +205,12 @@ function localRow(workspace) {
     action('Delete', 'delete')
     item.append(actions)
     const open = () => window.desktop.local(workspace.id, 'open')
-    item.addEventListener('click', open)
+    item.addEventListener('click', () => {
+      // A press that began on a button and ended off it (the row moved under
+      // the pointer) lands here: it never means Open.
+      if (pressedOn?.closest?.('button')) return
+      open()
+    })
     item.addEventListener('keydown', (event) => {
       if (event.target === item && (event.key === 'Enter' || event.key === ' ')) {
         event.preventDefault()
