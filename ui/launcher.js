@@ -21,18 +21,37 @@ const LOCAL_STATUS = {
 }
 const BUSY = new Set(['creating', 'starting', 'resizing', 'stopping', 'deleting'])
 
-// What each list was last drawn from, by the list's element.
+// Each list's rows as last drawn, by the list's element: workspace id to
+// { shown, node }, `shown` being what the row was drawn from.
 const drawn = new WeakMap()
 
-// Draws a list's rows again only when what they show has changed. The app
-// sends its state often (a refresh each time the window comes forward, which
-// the first click into it does): rows put in place between a button's press
-// and its release would lose that click.
+// Draws again only the rows whose workspace changed, and leaves every other
+// row's element in place. The app sends its state often (a refresh each time
+// the window comes forward, which the first click into it does, and each step
+// of another workspace's start): a row replaced or moved between a button's
+// press and its release would lose that click.
 function redraw(list, items, makeRow) {
-  const shown = JSON.stringify(items)
-  if (drawn.get(list) === shown) return
-  drawn.set(list, shown)
-  list.replaceChildren(...items.map(makeRow))
+  const before = drawn.get(list) || new Map()
+  const after = new Map()
+  const nodes = items.map((item) => {
+    const shown = JSON.stringify(item)
+    const kept = before.get(item.id)
+    const node = kept && kept.shown === shown ? kept.node : makeRow(item)
+    after.set(item.id, { shown, node })
+    return node
+  })
+  drawn.set(list, after)
+  // Changed rows take their old row's place, and gone ones leave...
+  for (const [id, old] of before) {
+    const now = after.get(id)
+    if (!now) old.node.remove()
+    else if (now.node !== old.node) old.node.replaceWith(now.node)
+  }
+  // ...so only new rows, or a changed order, put anything in place.
+  nodes.forEach((node, index) => {
+    const at = list.children[index]
+    if (at !== node) list.insertBefore(node, at || null)
+  })
 }
 
 // The sizes a new local workspace may take on this computer, from the app.
