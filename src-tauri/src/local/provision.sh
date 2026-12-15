@@ -105,6 +105,15 @@ exec scripts/install-rebuild-helper.sh
 HELPER
 chmod 0755 /usr/local/sbin/mobius-desktop-update-helper
 
+# Whether this boot replaces the unit a machine made by an older version
+# started Möbius with (the layout this app wrote itself). Read from the unit
+# file, before it's replaced: that start may be active, still activating, or
+# waiting to retry, so its state at any one moment can't tell.
+OLD_START=false
+if [ -e /etc/systemd/system/mobius.service ] && ! grep -q mobius-desktop-start /etc/systemd/system/mobius.service; then
+  OLD_START=true
+fi
+
 cat > /etc/systemd/system/mobius.service <<'UNIT'
 [Unit]
 Description=Möbius workspace
@@ -141,18 +150,16 @@ RestartSec=60
 WantedBy=multi-user.target
 UNIT
 
-# A machine made by an older version booted Möbius from the layout this app
-# wrote itself, and that start is still active (the unit stays active once
-# Compose returns), so starting it again would do nothing. Restarting it runs
-# the start above, which makes the container again from Möbius's layout.
-NEXT=start
-if [ ! -e /etc/mobius-rebuild/config.v4.json ] && systemctl -q is-active mobius.service; then
-  if [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' mobius 2>/dev/null || true)" != /opt/mobius/deploy/desktop/compose.yml ]; then
-    NEXT=restart
-  fi
-fi
-
 systemctl daemon-reload
 systemctl enable mobius.service mobius-update-helper.service
-systemctl "$NEXT" --no-block mobius.service
+# Replacing the old unit, its start is restarted once the new one is loaded,
+# whatever it's doing: a restart stops a start still running or waiting to
+# retry, as well as one that has finished (the unit stays active once Compose
+# returns, so starting it would do nothing). The start above then makes the
+# container again from Möbius's layout.
+if [ "$OLD_START" = true ]; then
+  systemctl restart --no-block mobius.service
+else
+  systemctl start --no-block mobius.service
+fi
 systemctl start --no-block mobius-update-helper.service

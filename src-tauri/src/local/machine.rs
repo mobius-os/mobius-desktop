@@ -267,12 +267,19 @@ mod tests {
     fn a_workspace_running_the_old_layout_moves_to_mobiuss_on_that_boot() {
         let script = provision_script(41234);
         let layout = "/opt/mobius/deploy/desktop/compose.yml";
-        // The old start stays active, so the setup restarts it rather than starting it…
-        let decide = section(&script, "NEXT=start", "fi");
-        assert!(decide.contains("systemctl -q is-active mobius.service"));
-        assert!(decide.contains(&format!("project.config_files\"}}}}' mobius 2>/dev/null || true)\" != {layout} ]")));
-        assert!(decide.contains("NEXT=restart"));
-        assert!(script.contains("systemctl \"$NEXT\" --no-block mobius.service"));
+        // Whether this boot replaces the old unit is read from its file before
+        // the new one is written, never from the old start's state, which may
+        // still be activating or waiting to retry…
+        let unit = "cat > /etc/systemd/system/mobius.service";
+        let read = script.find("OLD_START=false").unwrap();
+        assert!(read < script.find(unit).unwrap());
+        let decide = section(&script, "OLD_START=false", "fi");
+        assert!(decide.contains("! grep -q mobius-desktop-start /etc/systemd/system/mobius.service"));
+        assert!(!script.contains("is-active"));
+        // …and its start is restarted once the new unit is loaded, whatever it's doing.
+        let reconcile = section(&script, "if [ \"$OLD_START\" = true ]; then", "fi");
+        assert!(reconcile.contains("systemctl restart --no-block mobius.service"));
+        assert!(script.find("systemctl daemon-reload").unwrap() < script.find("if [ \"$OLD_START\" = true ]").unwrap());
         // …and the start makes the container again from Möbius's layout.
         let start = section(&script, "<<'START'", "START");
         assert!(start.contains(&format!("LAYOUT={layout}")));
