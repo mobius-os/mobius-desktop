@@ -7,7 +7,18 @@
   const ORIGIN = __ORIGIN__
   // Set by the app when this Mac can dictate (native.rs).
   const CAN_DICTATE = __CAN_DICTATE__
+  // A one-use sign-in pass when this computer hosts the workspace and it has
+  // its owner, else null. The shell reads it once, on this top-level page, and
+  // exchanges it for a session (frontend lib/desktopSignIn.js).
+  const SIGN_IN_PASS = __SIGN_IN_PASS__
   if (window.top !== window || location.origin !== ORIGIN) return
+
+  if (typeof SIGN_IN_PASS === 'string' && SIGN_IN_PASS) {
+    Object.defineProperty(window, '__mobiusDesktopSignIn', {
+      value: SIGN_IN_PASS,
+      configurable: true,
+    })
+  }
 
   const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args)
   const bridge = {

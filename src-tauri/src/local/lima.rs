@@ -272,12 +272,21 @@ pub fn failure_message(stderr: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Held by each test that writes a script and runs one: a script written
+    /// while another test starts a process can't run ("Text file busy"), since
+    /// the new process holds the file open until it execs.
+    #[cfg(unix)]
+    pub(crate) fn running_scripts() -> std::sync::MutexGuard<'static, ()> {
+        static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// A Lima whose limactl is the shell script `body`, in a folder of its own.
     #[cfg(unix)]
-    fn stand_in(name: &str, body: &str) -> Lima {
+    pub(crate) fn stand_in(name: &str, body: &str) -> Lima {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("mobius-lima-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -291,6 +300,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_call_into_the_machine_that_never_returns_is_given_up_on() {
+        let _running = running_scripts();
         // As `limactl shell` does: ssh runs as limactl's child and holds its output.
         let lima = stand_in("hangs", "sleep 30 &\nwait");
         let began = Instant::now();
@@ -302,6 +312,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_call_within_its_time_says_what_it_said() {
+        let _running = running_scripts();
         let lima = stand_in("answers", "echo \"$@\"");
         let said = lima.as_root_within("m-1", &["docker", "stop", "mobius"], Duration::from_secs(10));
         assert_eq!(said.as_deref(), Ok("shell --workdir / m-1 sudo docker stop mobius\n"));
@@ -375,6 +386,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_machine_is_gone_only_when_lima_says_so_and_its_folder_is_gone() {
+        let _running = running_scripts();
         let listed = fake_lima("listed", r#"{"name":"m-1","status":"Stopped"}"#, 0);
         assert_eq!(listed.has("m-1"), Ok(true));
         assert_eq!(listed.has("m-2"), Ok(false));
@@ -407,6 +419,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lima_runs_in_a_scratch_folder_not_the_apps() {
+        let _running = running_scripts();
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("mobius-lima-test-cwd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

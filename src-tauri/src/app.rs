@@ -72,7 +72,7 @@ pub struct LauncherState {
     pub local_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
     pub origin: String,
     /// The workspace view's label: a new one for every opening.
@@ -97,6 +97,9 @@ pub struct Inner {
     /// A sign-in or workspace list that was awaiting the network when it moved
     /// belongs to an older session and is dropped, not saved.
     epoch: u64,
+    /// The latest open asked for and not yet shown (its id), else 0: only it
+    /// may replace the shown workspace (`claim_open`).
+    opening: u64,
     sign_in_window: Option<String>,
     pending_links: Vec<String>,
     ready: bool,
@@ -139,6 +142,48 @@ impl Inner {
         current
     }
 
+    /// Makes open `id` the latest one asked for, and gives the session it
+    /// belongs to: a newer open, the workspace list or Sign out replaces it
+    /// before it shows anything.
+    fn begin_open(&mut self, id: u64) -> u64 {
+        self.opening = id;
+        self.epoch
+    }
+
+    /// No open asked for so far may show its workspace (the list was chosen).
+    fn withdraw_opens(&mut self) {
+        self.opening = 0;
+    }
+
+    /// Makes open `id` the shown workspace, if it is still the latest open of
+    /// a session that hasn't signed out (`epoch`), and gives back the one it
+    /// replaces to close. Err: it is stale, and nothing changes.
+    fn claim_open(&mut self, id: u64, epoch: u64, current: Current) -> Result<Option<Current>, ()> {
+        if self.opening != id || self.epoch != epoch {
+            return Err(());
+        }
+        self.opening = 0;
+        self.zoom = 1.0;
+        Ok(self.current.replace(current))
+    }
+
+    /// Signs out in one step: forgets the account, moves the session on (so
+    /// nothing begun in it shows, saves or hands over anything later) and
+    /// takes the shown workspace for the caller to close. One step under one
+    /// lock, so no open can take the window between the two.
+    fn end_session(&mut self) -> Option<Current> {
+        self.store.clear_account();
+        self.stop_attempts();
+        self.current.take()
+    }
+
+    /// Whether the open whose view is `label`, from session `epoch`, is still
+    /// the shown workspace: then its page may load (with any sign-in pass),
+    /// under this same lock so Sign out comes wholly before or after.
+    fn still_open(&self, label: &str, epoch: u64) -> bool {
+        self.epoch == epoch && self.current.as_ref().is_some_and(|current| current.label == label)
+    }
+
     /// Ends this sign-in if it is still the one in progress; false when a
     /// cancel or a newer sign-in already replaced it.
     fn end_attempt(&mut self, pkce: &Pkce) -> bool {
@@ -175,6 +220,7 @@ impl Desktop {
                 current: None,
                 pending: None,
                 epoch: 0,
+                opening: 0,
                 sign_in_window: None,
                 pending_links: Vec::new(),
                 ready: false,
@@ -399,10 +445,13 @@ pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::O
 }
 
 /// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
-fn bridge_script(origin: &str, can_dictate: bool) -> String {
+fn bridge_script(origin: &str, can_dictate: bool, sign_in_pass: Option<&str>) -> String {
     include_str!("workspace-bridge.js")
         .replace("__ORIGIN__", &serde_json::to_string(origin).unwrap_or_default())
         .replace("__CAN_DICTATE__", if can_dictate { "true" } else { "false" })
+        // A string when the shell should sign itself in on this open, else null.
+        // serde_json escapes it, so an opaque pass can't break out of the script.
+        .replace("__SIGN_IN_PASS__", &serde_json::to_string(&sign_in_pass).unwrap_or_else(|_| "null".into()))
 }
 
 pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>) {
@@ -411,11 +460,36 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     let hosted_here = local::origin_of(app, &url);
     let Some(origin) = account::workspace_origin(&url).or(hosted_here.clone()) else { return };
     let Some(window) = main_window(app) else { return };
-    let token = desktop(app).lock().store.token();
-    let Some(token) = token else { return signed_out(app, None) };
-    // Stop and Delete wait while the view is put in place, then close it; an
-    // open they cancelled first doesn't happen.
+    // An open Stop or Delete cancelled first doesn't happen.
     let hosting = app.state::<local::Hosting>();
+    if ticket.as_ref().is_some_and(|ticket| hosting.hold(ticket).is_none()) {
+        return;
+    }
+    // Until it can show its workspace, the open changes nothing: the shown
+    // workspace, the title and the one reopened at the next launch stay.
+    let id = next_id();
+    let label = format!("workspace-{id}");
+    let (token, epoch) = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        (inner.store.token(), inner.begin_open(id))
+    };
+    let Some(token) = token else { return signed_out(app, None) };
+
+    // A workspace this computer hosts opens in a fresh window with no stored
+    // session, so it would ask the owner to sign in again. When it already has
+    // its owner, mint a one-use pass the shell signs itself in with; the bridge
+    // places it on the workspace's own page. Without one — no owner yet, or
+    // Möbius couldn't mint it in time — the window opens and asks to sign in,
+    // as before. Minted before the hold below, so Stop and Delete can still
+    // cancel the open meanwhile.
+    let sign_in_pass = if hosted_here.is_some() {
+        local::sign_in_pass(app, &url).await
+    } else {
+        None
+    };
+    // Stop and Delete wait while the view is put in place, then close it. Held
+    // from here, with no wait until it is let go.
     let held = match &ticket {
         Some(ticket) => match hosting.hold(ticket) {
             Some(held) => Some(held),
@@ -423,11 +497,9 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
         },
         None => None,
     };
-    close_workspace(app);
-
-    let id = next_id();
-    let label = format!("workspace-{id}");
-    {
+    // Only now does the open replace the shown workspace, and only if no newer
+    // open, the workspace list or Sign out came while it waited.
+    let (replaced, name) = {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
         let name = inner
@@ -439,12 +511,13 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
             .unwrap_or_else(|| {
                 Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
             });
-        inner.current = Some(Current { origin: origin.clone(), label: label.clone() });
-        inner.zoom = 1.0;
-        inner.store.set("lastWorkspace", Some(&url));
-        drop(inner);
-        set_title(app, &format!("{name} — Möbius"));
-    }
+        match inner.claim_open(id, epoch, Current { origin: origin.clone(), label: label.clone() }) {
+            Ok(replaced) => (replaced, name),
+            Err(()) => return,
+        }
+    };
+    put_away(app, replaced);
+    set_title(app, &format!("{name} — Möbius"));
 
     // This view, on this workspace's own address only, may call the workspace's commands.
     let mut capability =
@@ -457,7 +530,7 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     }
 
     let page_rule = workspace_page_rule(app, &origin);
-    let builder = workspace_view(app, &label, &origin, page_rule.clone());
+    let builder = workspace_view(app, &label, &origin, page_rule.clone(), sign_in_pass.as_deref());
     let size = window
         .inner_size()
         .ok()
@@ -467,7 +540,7 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
         Ok(view) => view,
         Err(error) => {
             eprintln!("Couldn't open the workspace: {error}");
-            return close_workspace(app);
+            return discard_open(app, &label);
         }
     };
     // The window may have changed size since it was measured above.
@@ -480,12 +553,25 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
         let _ = launcher.hide();
     }
     let _ = view.set_focus();
+    // Reopened at the next launch only once it is in place, and still shown.
+    let shown = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        let shown = inner.still_open(&label, epoch);
+        if shown {
+            inner.store.set("lastWorkspace", Some(&url));
+        }
+        shown
+    };
+    if !shown {
+        // Sign out or a newer open came while the view was put in place.
+        return discard_open(app, &label);
+    }
     menu::rebuild(app);
     drop(held);
 
     if hosted_here.is_some() {
-        platform::load_with_headers(&view, url, BTreeMap::new());
-        return;
+        return load_if_still_open(app, &view, &label, epoch, url, BTreeMap::new());
     }
     let account = desktop(app).account.clone();
     let first = match account.web_session(&token, &url).await {
@@ -499,10 +585,51 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
         // Without a hand-off the workspace still opens; it asks to sign in itself.
         Err(_) => account::WebSession { url: url.clone(), headers: BTreeMap::new() },
     };
-    if !is_current(app, &label) {
-        return;
+    load_if_still_open(app, &view, &label, epoch, first.url, first.headers);
+}
+
+/// Loads an open's page, with any sign-in hand-off, only while it is still the
+/// shown workspace of the session that asked for it. Checked and sent under
+/// the lock Sign out takes to move the session on, so a pass is never handed
+/// over after Sign out (sending only queues the load for the main thread).
+fn load_if_still_open(
+    app: &AppHandle,
+    view: &Webview,
+    label: &str,
+    epoch: u64,
+    url: String,
+    headers: BTreeMap<String, String>,
+) {
+    let desktop = desktop(app);
+    let inner = desktop.lock();
+    if inner.still_open(label, epoch) {
+        platform::load_with_headers(view, url, headers);
     }
-    platform::load_with_headers(&view, first.url, first.headers);
+}
+
+/// Closes the view of an open that lost its place while it was put in, and
+/// the workspace too while it is still the shown one.
+fn discard_open(app: &AppHandle, label: &str) {
+    let ours = {
+        let desktop = desktop(app);
+        let mut inner = desktop.lock();
+        if inner.current.as_ref().is_some_and(|current| current.label == label) {
+            inner.current.take()
+        } else {
+            None
+        }
+    };
+    if ours.is_some() {
+        return put_away(app, ours);
+    }
+    native::dictation::stop_for(label);
+    if let Some(view) = app.get_webview(label) {
+        let _ = view.close();
+    }
+    // Nothing else is shown (Sign out closed it): the list comes back.
+    if desktop(app).lock().current.is_none() {
+        put_away(app, None);
+    }
 }
 
 /// Where the workspace page itself may go: its own address and mobius.you
@@ -539,6 +666,7 @@ fn workspace_view(
     label: &str,
     origin: &str,
     page_rule: impl Fn(&Url) -> bool + Send + 'static,
+    sign_in_pass: Option<&str>,
 ) -> WebviewBuilder<tauri::Wry> {
     let navigate_app = app.clone();
     let popup_app = app.clone();
@@ -546,7 +674,7 @@ fn workspace_view(
     let load_label = label.to_string();
     let initial = Url::parse("about:blank").expect("about:blank");
     let builder = WebviewBuilder::new(label, WebviewUrl::External(initial))
-        .initialization_script(bridge_script(origin, native::dictation::available()))
+        .initialization_script(bridge_script(origin, native::dictation::available(), sign_in_pass))
         .background_color(BLACK)
         .devtools(true)
         // Files dropped on the page reach it as the web's own drop events, as
@@ -630,6 +758,11 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
 
 pub fn close_workspace(app: &AppHandle) {
     let current = desktop(app).lock().current.take();
+    put_away(app, current);
+}
+
+/// Closes `current`, taken from the shown workspace, and brings the list back.
+fn put_away(app: &AppHandle, current: Option<Current>) {
     if let Some(current) = current {
         native::dictation::stop_for(&current.label);
         if let Some(view) = app.get_webview(&current.label) {
@@ -644,6 +777,8 @@ pub fn close_workspace(app: &AppHandle) {
 }
 
 pub fn show_workspace_list(app: &AppHandle) {
+    // An open still on its way doesn't take the window back from the list.
+    desktop(app).lock().withdraw_opens();
     close_workspace(app);
     desktop(app).lock().store.set::<String>("lastWorkspace", None);
     menu::rebuild(app);
@@ -1004,13 +1139,8 @@ pub async fn sign_out(app: &AppHandle) {
 }
 
 pub fn signed_out(app: &AppHandle, reason: Option<&'static str>) {
-    close_workspace(app);
-    {
-        let desktop = desktop(app);
-        let mut inner = desktop.lock();
-        inner.store.clear_account();
-        inner.stop_attempts();
-    }
+    let shown = desktop(app).lock().end_session();
+    put_away(app, shown);
     close_sign_in(app);
     {
         let desktop = desktop(app);
@@ -1080,6 +1210,7 @@ mod tests {
             current: None,
             pending: None,
             epoch: 0,
+            opening: 0,
             sign_in_window: None,
             pending_links: Vec::new(),
             ready: true,
@@ -1153,6 +1284,59 @@ mod tests {
         let epoch = inner.claim_answer(&pkce).unwrap();
         inner.stop_attempts();
         assert_ne!(inner.epoch, epoch);
+    }
+
+    fn shown(label: &str) -> Current {
+        Current { origin: "http://127.0.0.1:41234".into(), label: label.into() }
+    }
+
+    #[test]
+    fn a_pending_open_can_neither_show_nor_hand_over_a_pass_after_sign_out() {
+        let mut inner = inner();
+        // Signed out (signed_out's own step) while the pass was minted:
+        // nothing is shown, and what was shown is handed back to close.
+        inner.current = Some(shown("workspace-b"));
+        let epoch = inner.begin_open(1);
+        assert_eq!(inner.end_session(), Some(shown("workspace-b")));
+        assert_eq!(inner.claim_open(1, epoch, shown("workspace-1")), Err(()));
+        assert!(inner.current.is_none());
+
+        // Signed out once it took the window, even before its view is in
+        // place: Sign out takes that exact view to close, and its page (and
+        // the pass it carries) never loads.
+        let epoch = inner.begin_open(2);
+        assert_eq!(inner.claim_open(2, epoch, shown("workspace-2")), Ok(None));
+        assert!(inner.still_open("workspace-2", epoch));
+        assert_eq!(inner.end_session(), Some(shown("workspace-2")));
+        assert!(!inner.still_open("workspace-2", epoch));
+        assert!(inner.store.token().is_none());
+
+        // An open of the next session is unaffected.
+        let epoch = inner.begin_open(3);
+        assert_eq!(inner.claim_open(3, epoch, shown("workspace-3")), Ok(None));
+        assert!(inner.still_open("workspace-3", epoch));
+    }
+
+    #[test]
+    fn a_pending_open_leaves_the_shown_workspace_until_it_replaces_it() {
+        let mut inner = inner();
+        inner.current = Some(shown("workspace-b"));
+        let older = inner.begin_open(1);
+        // A newer open replaces it before it shows anything; B stays meanwhile.
+        let newer = inner.begin_open(2);
+        assert_eq!(inner.claim_open(1, older, shown("workspace-1")), Err(()));
+        assert_eq!(inner.current.as_ref().map(|current| current.label.as_str()), Some("workspace-b"));
+        // The newer one takes B's place, once.
+        let replaced = inner.claim_open(2, newer, shown("workspace-2")).unwrap();
+        assert_eq!(replaced.map(|current| current.label), Some("workspace-b".to_string()));
+        assert_eq!(inner.claim_open(2, newer, shown("workspace-2")), Err(()));
+        assert!(!inner.still_open("workspace-b", newer));
+
+        // Choosing the workspace list withdraws an open still on its way.
+        let epoch = inner.begin_open(3);
+        inner.withdraw_opens();
+        assert_eq!(inner.claim_open(3, epoch, shown("workspace-3")), Err(()));
+        assert!(inner.still_open("workspace-2", newer));
     }
 
     #[test]
