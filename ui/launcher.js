@@ -105,10 +105,12 @@ function render(state) {
 }
 
 // A bar in one part per step: the ones behind are full, the one under way moves.
-function stepsBar(at, names) {
+// It is named after its workspace, so two busy ones can be told apart.
+function stepsBar(name, at, names) {
   const bar = document.createElement('div')
   bar.className = 'steps'
   bar.setAttribute('role', 'progressbar')
+  bar.setAttribute('aria-label', name)
   bar.setAttribute('aria-valuemin', '0')
   bar.setAttribute('aria-valuemax', String(names.length))
   bar.setAttribute('aria-valuenow', String(at))
@@ -147,7 +149,7 @@ function localRow(workspace) {
   if (busy && workspace.steps) {
     const { at, names } = workspace.steps
     detail.textContent = `Step ${at + 1} of ${names.length}: ${names[at]}…`
-    info.append(stepsBar(at, names))
+    info.append(stepsBar(workspace.name, at, names))
   }
   if (workspace.setupCode) info.append(setupCode(workspace))
   else if (workspace.setupUnknown) info.append(setupUnknown(workspace))
