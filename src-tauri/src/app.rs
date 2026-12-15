@@ -167,6 +167,16 @@ impl Inner {
         Ok(self.current.replace(current))
     }
 
+    /// Signs out in one step: forgets the account, moves the session on (so
+    /// nothing begun in it shows, saves or hands over anything later) and
+    /// takes the shown workspace for the caller to close. One step under one
+    /// lock, so no open can take the window between the two.
+    fn end_session(&mut self) -> Option<Current> {
+        self.store.clear_account();
+        self.stop_attempts();
+        self.current.take()
+    }
+
     /// Whether the open whose view is `label`, from session `epoch`, is still
     /// the shown workspace: then its page may load (with any sign-in pass),
     /// under this same lock so Sign out comes wholly before or after.
@@ -1129,13 +1139,8 @@ pub async fn sign_out(app: &AppHandle) {
 }
 
 pub fn signed_out(app: &AppHandle, reason: Option<&'static str>) {
-    close_workspace(app);
-    {
-        let desktop = desktop(app);
-        let mut inner = desktop.lock();
-        inner.store.clear_account();
-        inner.stop_attempts();
-    }
+    let shown = desktop(app).lock().end_session();
+    put_away(app, shown);
     close_sign_in(app);
     {
         let desktop = desktop(app);
@@ -1285,28 +1290,26 @@ mod tests {
         Current { origin: "http://127.0.0.1:41234".into(), label: label.into() }
     }
 
-    /// What signed_out does to the session: close_workspace, then stop_attempts.
-    fn sign_out(inner: &mut Inner) {
-        inner.current.take();
-        inner.stop_attempts();
-    }
-
     #[test]
     fn a_pending_open_can_neither_show_nor_hand_over_a_pass_after_sign_out() {
         let mut inner = inner();
-        // Signed out while the pass was minted: nothing is shown.
+        // Signed out (signed_out's own step) while the pass was minted:
+        // nothing is shown, and what was shown is handed back to close.
+        inner.current = Some(shown("workspace-b"));
         let epoch = inner.begin_open(1);
-        sign_out(&mut inner);
+        assert_eq!(inner.end_session(), Some(shown("workspace-b")));
         assert_eq!(inner.claim_open(1, epoch, shown("workspace-1")), Err(()));
         assert!(inner.current.is_none());
 
-        // Signed out while its view was put in place: its page (and the pass
-        // it carries) never loads.
+        // Signed out once it took the window, even before its view is in
+        // place: Sign out takes that exact view to close, and its page (and
+        // the pass it carries) never loads.
         let epoch = inner.begin_open(2);
         assert_eq!(inner.claim_open(2, epoch, shown("workspace-2")), Ok(None));
         assert!(inner.still_open("workspace-2", epoch));
-        sign_out(&mut inner);
+        assert_eq!(inner.end_session(), Some(shown("workspace-2")));
         assert!(!inner.still_open("workspace-2", epoch));
+        assert!(inner.store.token().is_none());
 
         // An open of the next session is unaffected.
         let epoch = inner.begin_open(3);
