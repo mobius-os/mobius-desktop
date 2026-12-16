@@ -588,24 +588,82 @@ pub fn id_for(app: &AppHandle, url: &str) -> Option<String> {
     registry(app).into_iter().find(|item| machine::local_origin(item.port) == origin).map(|item| item.id)
 }
 
-/// A one-use pass for signing in to the workspace this computer hosts at
-/// `url`, so its window opens already signed in. None when it has no owner yet
-/// (the start screen still asks for the setup code) or Möbius couldn't mint
-/// one; the window then opens and asks to sign in, exactly as before — this
-/// never blocks opening.
-///
-/// The app has host access to the workspace's container (it reads the setup
-/// code the same way), which is the authority that created the owner. It runs
-/// `app.desktop_sign_in` inside the container (`MINT`), which prints only the
-/// opaque pass. Bounded by `SIGN_IN_PASS_WITHIN`: a mint that stalls gives up
-/// and the window opens as before.
-pub async fn sign_in_pass(app: &AppHandle, url: &str) -> Option<String> {
-    let id = id_for(app, url)?;
-    if !hosting(app).opens_when_ready(&id) {
-        return None;
+/// What opening a workspace this computer hosts should do about signing in.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignIn {
+    /// Open signed in with this one-use pass.
+    With(String),
+    /// Open and let the window ask to sign in: there is no owner yet (its setup
+    /// code is shown), or Möbius has one that the pass couldn't be minted for
+    /// (it may have a browser password, or a retry will mint).
+    Ask,
+    /// Don't open: the owner couldn't be confirmed and no pass could be minted,
+    /// so a desktop-created owner with no browser password would be stranded on
+    /// the sign-in page. Keep the launcher, where Open and Check again retry.
+    KeepLauncher,
+}
+
+/// Given Möbius's owner answer this time (`Some(true)` no owner yet,
+/// `Some(false)` has one, `None` couldn't be reached) and whether an ordinary
+/// mint (never `--create`) produced a pass, decides what the open should do.
+/// A pass means sign in. No owner means ask (its setup code is shown). Owner
+/// present but no pass means ask (password login or a retry). Owner unknown and
+/// no pass is the only case kept on the launcher, so a recovery Open after a
+/// failed status check still tries the mint (above) but never lands a
+/// passwordless owner on the sign-in page.
+fn decide_sign_in(owner_answer: Option<bool>, pass: Option<String>) -> SignIn {
+    match (owner_answer, pass) {
+        (Some(true), _) => SignIn::Ask,
+        (_, Some(pass)) => SignIn::With(pass),
+        (None, None) => SignIn::KeepLauncher,
+        (Some(false), None) => SignIn::Ask,
     }
-    let machine_name = find(app, &id)?.machine;
-    blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN))).await.ok().flatten()
+}
+
+/// How to sign in to the workspace this computer hosts at `url`. It re-reads the
+/// workspace's owner state first, so a recovery Open right after a sign-in that
+/// didn't take (the owner was created but the pass grant or its redemption
+/// failed) acts on what Möbius says now, not a stale "no owner yet". It never
+/// creates an owner — Create does that itself (`bootstrap_sign_in`) and opens
+/// with the pass it got — and so mints only without `--create`: the backend
+/// signs in an existing owner and refuses to create one, which is why the mint
+/// is safe to try even when the status check couldn't answer.
+///
+/// The app has host access to the workspace's container (it reads the setup code
+/// the same way). It runs `app.desktop_sign_in` inside the container (`MINT`),
+/// which prints only the opaque pass. Bounded by `SIGN_IN_PASS_WITHIN`: a mint
+/// that stalls gives up.
+pub async fn sign_in(app: &AppHandle, url: &str) -> SignIn {
+    let Some(id) = id_for(app, url) else { return SignIn::Ask };
+    let Some(item) = find(app, &id) else { return SignIn::Ask };
+    let owner_answer = update_setup(app, &item).await;
+    // No point minting when Möbius just said it has no owner: its setup code is
+    // shown instead. Otherwise — it has one, or couldn't be reached — try the
+    // ordinary mint; it signs in an existing owner and creates none.
+    let pass = if owner_answer == Some(true) {
+        None
+    } else {
+        let machine_name = item.machine;
+        blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN, false)))
+            .await
+            .ok()
+            .flatten()
+    };
+    decide_sign_in(owner_answer, pass)
+}
+
+/// Creates the owner for a brand-new machine this computer just made, and gives
+/// back a one-use pass so Create opens it signed in. Mints with `--create` —
+/// only Create does — which the backend uses to bootstrap the owner when there
+/// is none yet. None when it couldn't (an older backend without the module,
+/// a managed-SSO workspace, or a mint that stalled); Create then leaves the
+/// launcher showing the setup code instead of opening the setup form.
+async fn bootstrap_sign_in(app: &AppHandle, item: &LocalWorkspace) -> Option<String> {
+    let machine_name = item.machine.clone();
+    blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN, true)))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Mints the pass with the backend Möbius chose when it started (it records
@@ -623,10 +681,18 @@ esac
 cd "$d" || exit 3
 unset PYTHONPATH
 export PYTHONDONTWRITEBYTECODE=1
-exec timeout 8 python3 -m app.desktop_sign_in"#;
+exec timeout 8 python3 -m app.desktop_sign_in "$@""#;
 
-fn mint_pass(lima: &Lima, machine_name: &str, within: Duration) -> Option<String> {
-    let command = ["docker", "exec", "--user", "mobius", "mobius", "sh", "-c", MINT];
+/// Mints a pass, and on `create` passes `--create` so the backend bootstraps the
+/// owner when there is none yet. Only Create sets it; merely opening a machine
+/// never does, so an ordinary Open of an unconfigured machine creates no owner
+/// and leaves its setup code intact (`app.desktop_sign_in`).
+fn mint_pass(lima: &Lima, machine_name: &str, within: Duration, create: bool) -> Option<String> {
+    let mut command = vec!["docker", "exec", "--user", "mobius", "mobius", "sh", "-c", MINT];
+    if create {
+        // `sh -c SCRIPT $0 $1` makes "$@" the module's arguments (here --create).
+        command.extend(["mobius-desktop-sign-in", "--create"]);
+    }
     let out = lima.as_root_within(machine_name, &command, within).ok()?;
     let pass = out.trim();
     (!pass.is_empty() && !pass.contains(char::is_whitespace)).then(|| pass.to_string())
@@ -687,8 +753,11 @@ async fn needs_owner(port: u16) -> Option<bool> {
 }
 
 /// Asks Möbius whether the workspace has its owner, and reads its setup code
-/// while it hasn't.
-async fn update_setup(app: &AppHandle, item: &LocalWorkspace) {
+/// while it hasn't. Gives back Möbius's own answer this time: `Some(true)` it
+/// still waits for its owner, `Some(false)` it has one, `None` it couldn't be
+/// reached — the callers that decide whether to mint need to tell "no owner"
+/// from "couldn't tell".
+async fn update_setup(app: &AppHandle, item: &LocalWorkspace) -> Option<bool> {
     let answer = needs_owner(item.port).await;
     let before = hosting(app).setup().get(&item.id).cloned();
     let code = if Setup::needs_code(before.as_ref(), answer) {
@@ -703,6 +772,7 @@ async fn update_setup(app: &AppHandle, item: &LocalWorkspace) {
         None
     };
     hosting(app).settle_setup(&item.id, answer, code, || find(app, &item.id).is_some());
+    answer
 }
 
 /// The code as Möbius saved it (XXXX-XXXX-XXXX-XXXX), or None for anything else.
@@ -894,8 +964,21 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     let ready = result.is_ok();
     hosting(app).end(&id, result);
     refresh(app).await;
-    if ready && hosting(app).opens_when_ready(&id) {
-        app::spawn_open_local_workspace(app, item.url(), ticket);
+    // A machine just made on this computer creates its owner and opens signed in:
+    // bootstrap_sign_in mints with --create (only Create does), which the backend
+    // uses to make the owner when there is none yet. Reconcile what we know of
+    // setup either way, so the launcher reflects it.
+    if ready {
+        let pass = bootstrap_sign_in(app, &item).await;
+        update_setup(app, &item).await;
+        changed(app);
+        // Open signed in with that pass. If none was minted — an older backend,
+        // a managed-SSO workspace, or a mint that stalled — don't open the setup
+        // form over the launcher: leave it showing the setup code (or Check
+        // again), where the owner can still set their own credentials.
+        if pass.is_some() {
+            app::spawn_open_local_workspace(app, item.url(), ticket, pass);
+        }
     }
 }
 
@@ -965,9 +1048,11 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let ready = result.is_ok();
     hosting(app).end(id, result);
     refresh(app).await;
-    // Also the last workspace, reopened at launch.
+    // Also the last workspace, reopened at launch. Start never creates an owner:
+    // an older machine without one still shows its setup code (opens_when_ready),
+    // and the open mints only once Möbius has its owner.
     if ready && open && hosting(app).opens_when_ready(id) {
-        app::spawn_open_local_workspace(app, item.url(), ticket);
+        app::spawn_open_local_workspace(app, item.url(), ticket, None);
     }
 }
 
@@ -1004,7 +1089,11 @@ pub fn open(app: &AppHandle, id: &str) {
     // began before is still under way, or has kept its result, below.
     let ticket = hosting(app).ticket(id);
     match hosting(app).admit_open(id, &item.machine) {
-        Some(true) => app::spawn_open_local_workspace(app, item.url(), ticket),
+        // Open never creates an owner. It works out how to sign in from the
+        // current owner state (`sign_in`): a fresh pass when Möbius has one —
+        // recovering a sign-in that didn't take — the setup code when it has
+        // none, and the launcher kept when it can't be reached.
+        Some(true) => app::spawn_open_local_workspace(app, item.url(), ticket, None),
         Some(false) => spawn_start(app, id.to_string(), true),
         None => {}
     }
@@ -1502,7 +1591,7 @@ mod tests {
         let _running = lima::tests::running_scripts();
         let lima = lima::tests::stand_in("mint-hangs", "sleep 30 &\nwait");
         let began = std::time::Instant::now();
-        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(1)), None);
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(1), false), None);
         assert!(began.elapsed() < Duration::from_secs(5), "took {:?}", began.elapsed());
     }
 
@@ -1513,12 +1602,46 @@ mod tests {
         // limactl shell --workdir / m-1 sudo docker exec --user mobius mobius sh -c MINT
         let as_mobius = r#"[ "$6 $7 $8 $9 ${10} ${11} ${12}" = "docker exec --user mobius mobius sh -c" ] || exit 1"#;
         let lima = lima::tests::stand_in("mint-user", &format!("{as_mobius}\necho ' pass-1 '"));
-        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10)).as_deref(), Some("pass-1"));
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false).as_deref(), Some("pass-1"));
         // Anything but one opaque word is no pass.
         let lima = lima::tests::stand_in("mint-words", "echo 'no owner yet'");
-        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10)), None);
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false), None);
         let lima = lima::tests::stand_in("mint-fails", "echo 'level=fatal msg=\"exit 2\"' >&2\nexit 2");
-        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10)), None);
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_mints_with_create_but_opening_never_does() {
+        let _running = lima::tests::running_scripts();
+        // Create passes --create, so the backend may bootstrap the owner; the
+        // argument reaches the module (after the whole MINT script's own args).
+        let wants_create = r#"case " $* " in *" --create "*) echo ' pass-create ' ;; *) exit 1 ;; esac"#;
+        let lima = lima::tests::stand_in("mint-create", wants_create);
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), true).as_deref(), Some("pass-create"));
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false), None);
+        // Ordinary open never passes --create, so an unconfigured machine keeps
+        // its setup code; a backend that refuses without --create mints nothing.
+        let refuses_without_create = r#"case " $* " in *" --create "*) exit 1 ;; *) echo ' pass-open ' ;; esac"#;
+        let lima = lima::tests::stand_in("mint-open", refuses_without_create);
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false).as_deref(), Some("pass-open"));
+        assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), true), None);
+    }
+
+    #[test]
+    fn recovery_open_tries_to_mint_when_the_owner_status_cant_be_read() {
+        let pass = || Some("pass-1".to_string());
+        // Möbius says no owner yet: its setup code is shown, nothing is minted.
+        assert_eq!(decide_sign_in(Some(true), None), SignIn::Ask);
+        // Owner present: a minted pass signs in; a mint that failed falls to the
+        // window's sign-in (a browser password, or a retry).
+        assert_eq!(decide_sign_in(Some(false), pass()), SignIn::With("pass-1".into()));
+        assert_eq!(decide_sign_in(Some(false), None), SignIn::Ask);
+        // Status couldn't be read: an ordinary mint is still tried (it signs in an
+        // existing owner and creates none). A pass recovers the sign-in; no pass
+        // keeps the launcher, never a password page the owner never set.
+        assert_eq!(decide_sign_in(None, pass()), SignIn::With("pass-1".into()));
+        assert_eq!(decide_sign_in(None, None), SignIn::KeepLauncher);
     }
 
     #[cfg(unix)]

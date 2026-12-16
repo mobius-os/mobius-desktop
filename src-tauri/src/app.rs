@@ -434,14 +434,16 @@ fn is_current(app: &AppHandle, label: &str) -> bool {
 
 pub fn spawn_open_workspace(app: &AppHandle, url: String) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { open_workspace(&app, url, None).await });
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, None, None).await });
 }
 
 /// Opens a workspace this computer hosts, unless Stop or Delete cancelled
-/// `ticket` before its view is in place.
-pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::OpenTicket) {
+/// `ticket` before its view is in place. `minted` is a sign-in pass Create
+/// already made for a brand-new machine (it bootstrapped the owner); any other
+/// open passes None and mints its own once the workspace has an owner.
+pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::OpenTicket, minted: Option<String>) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { open_workspace(&app, url, Some(ticket)).await });
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, Some(ticket), minted).await });
 }
 
 /// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
@@ -454,7 +456,7 @@ fn bridge_script(origin: &str, can_dictate: bool, sign_in_pass: Option<&str>) ->
         .replace("__SIGN_IN_PASS__", &serde_json::to_string(&sign_in_pass).unwrap_or_else(|_| "null".into()))
 }
 
-pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>) {
+pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>, minted: Option<String>) {
     // A workspace this computer hosts is plain http on its loopback, and
     // signs people in itself: mobius.you has no hand-off for it.
     let hosted_here = local::origin_of(app, &url);
@@ -477,16 +479,26 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     let Some(token) = token else { return signed_out(app, None) };
 
     // A workspace this computer hosts opens in a fresh window with no stored
-    // session, so it would ask the owner to sign in again. When it already has
-    // its owner, mint a one-use pass the shell signs itself in with; the bridge
-    // places it on the workspace's own page. Without one — no owner yet, or
-    // Möbius couldn't mint it in time — the window opens and asks to sign in,
-    // as before. Minted before the hold below, so Stop and Delete can still
-    // cancel the open meanwhile.
-    let sign_in_pass = if hosted_here.is_some() {
-        local::sign_in_pass(app, &url).await
-    } else {
-        None
+    // session, so it would ask the owner to sign in again. Create already minted
+    // a pass (`minted`) when it bootstrapped the owner; any other open of a
+    // hosted workspace works out how to sign in now (`local::sign_in`). The
+    // bridge places a pass on the workspace's own page. Decided before the hold
+    // below, so Stop and Delete can still cancel the open meanwhile.
+    let sign_in_pass = match minted {
+        Some(pass) => Some(pass),
+        None if hosted_here.is_some() => match local::sign_in(app, &url).await {
+            local::SignIn::With(pass) => Some(pass),
+            local::SignIn::Ask => None,
+            // Couldn't confirm the owner and couldn't mint: don't drop a
+            // desktop-created owner (who has no browser password) on the sign-in
+            // page. Leave the launcher up and refresh it, so Open or Check again
+            // can retry once Möbius answers.
+            local::SignIn::KeepLauncher => {
+                local::spawn_refresh(app);
+                return;
+            }
+        },
+        None => None,
     };
     // Stop and Delete wait while the view is put in place, then close it. Held
     // from here, with no wait until it is let go.
@@ -783,6 +795,10 @@ pub fn show_workspace_list(app: &AppHandle) {
     desktop(app).lock().store.set::<String>("lastWorkspace", None);
     menu::rebuild(app);
     spawn_refresh(app);
+    // Also re-check what each hosted workspace knows of its owner, so the list
+    // reflects the current setup state (no retired code, Open can recover). The
+    // launcher refreshes this on focus; reaching the list from the menu didn't.
+    local::spawn_refresh(app);
 }
 
 pub fn spawn_refresh(app: &AppHandle) {
