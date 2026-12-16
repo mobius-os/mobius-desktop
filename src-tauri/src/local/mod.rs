@@ -36,6 +36,8 @@ const GUEST_CALL_WITHIN: Duration = Duration::from_secs(30);
 /// and asks to sign in instead.
 const SIGN_IN_PASS_WITHIN: Duration = Duration::from_secs(10);
 const NAME_MAX: usize = 60;
+/// Under a running workspace whose machine still has an older setup script.
+const SETUP_PENDING: &str = "Stop and start it once to turn on Möbius updates.";
 
 /// A workspace this computer hosts, as remembered between launches. Its size
 /// isn't kept here: Lima's settings for its machine are the one record of it.
@@ -47,6 +49,10 @@ pub struct LocalWorkspace {
     /// Lima's name for its machine.
     pub machine: String,
     pub port: u16,
+    /// Which setup script its machine has (`machine::SETUP`); 0 for one made
+    /// before the app kept count, which the next start brings up to date.
+    #[serde(default)]
+    pub setup: u32,
 }
 
 impl LocalWorkspace {
@@ -553,6 +559,10 @@ fn view(item: &LocalWorkspace, phase: Option<&Phase>, machine: Option<&Machine>,
         (Some(Phase::Busy { status, detail, .. }), _) => (*status, Some(detail.clone())),
         (Some(Phase::Failed(reason)), _) => ("failed", Some(reason.clone())),
         (Some(Phase::FailedThen { failure, notice }), _) => ("failed", Some(format!("{failure} {notice}"))),
+        // Its setup is brought up to date only while it's stopped (`start`).
+        (_, Some(Machine::Running)) if notice.is_none() && item.setup < machine::SETUP => {
+            ("running", Some(SETUP_PENDING.into()))
+        }
         (_, Some(Machine::Running)) => ("running", notice),
         (_, Some(Machine::Stopped)) => ("stopped", notice),
         (_, Some(Machine::Broken)) => ("failed", Some("Its Linux machine is damaged.".into())),
@@ -836,7 +846,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
         let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
         let id = new_id();
-        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port };
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, setup: machine::SETUP };
         list.push(item.clone());
         Ok(item)
     });
@@ -936,6 +946,7 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
             progress.note(format_args!("Möbius wasn't started: {reason}"));
         }
     } else {
+        bring_setup_up_to_date(app, &item, &progress).await;
         progress.note("starting the machine");
         let machine_name = item.machine.clone();
         result = blocking(app, move |lima| lima.start(&machine_name)).await;
@@ -957,6 +968,32 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     // Also the last workspace, reopened at launch.
     if ready && open && hosting(app).opens_when_ready(id) {
         app::spawn_open_local_workspace(app, item.url(), ticket);
+    }
+}
+
+/// Gives a stopped machine made by an older version the current setup script
+/// (machine::SETUP), which its start then runs: Möbius from the layout Möbius
+/// keeps, with its update helper. A failed edit leaves the machine as it was,
+/// still starting with the setup it had, and the next start tries again.
+async fn bring_setup_up_to_date(app: &AppHandle, item: &LocalWorkspace, progress: &Progress) {
+    if item.setup >= machine::SETUP {
+        return;
+    }
+    progress.note(format_args!("giving the machine setup {} (it had {})", machine::SETUP, item.setup));
+    let (machine_name, port) = (item.machine.clone(), item.port);
+    match blocking(app, move |lima| lima.reprovision(&machine_name, port)).await {
+        Ok(()) => {
+            let saved = update_registry(app, |list| {
+                if let Some(entry) = list.iter_mut().find(|entry| entry.id == item.id) {
+                    entry.setup = machine::SETUP;
+                }
+                Ok(())
+            });
+            if let Err(reason) = saved {
+                progress.note(format_args!("the new setup wasn't remembered: {reason}"));
+            }
+        }
+        Err(reason) => progress.note(format_args!("the setup wasn't updated: {reason}")),
     }
 }
 
@@ -1187,7 +1224,13 @@ mod tests {
     use super::*;
 
     fn item() -> LocalWorkspace {
-        LocalWorkspace { id: "1a2b3c4d".into(), name: "My Mac".into(), machine: "m-1a2b3c4d".into(), port: 41234 }
+        LocalWorkspace {
+            id: "1a2b3c4d".into(),
+            name: "My Mac".into(),
+            machine: "m-1a2b3c4d".into(),
+            port: 41234,
+            setup: machine::SETUP,
+        }
     }
 
     #[test]
@@ -1208,6 +1251,29 @@ mod tests {
         assert_eq!(shown.steps, Some(Steps { at: 1, names: START_STEPS }));
         // Nothing under way, no steps.
         assert_eq!(view(&item(), None, Some(&Machine::Running), None).steps, None);
+    }
+
+    #[test]
+    fn a_running_workspace_with_an_older_setup_says_how_to_finish_it() {
+        let older = LocalWorkspace { setup: 0, ..item() };
+        let running = view(&older, None, Some(&Machine::Running), None);
+        assert_eq!((running.status, running.detail.as_deref()), ("running", Some(SETUP_PENDING)));
+        // Stopped, its next start brings it up to date: nothing to say.
+        assert_eq!(view(&older, None, Some(&Machine::Stopped), None).detail, None);
+        // Up to date, nothing either; and a notice of its own still shows.
+        assert_eq!(view(&item(), None, Some(&Machine::Running), None).detail, None);
+        let notice = Phase::Notice("Its size wasn't changed. no".into());
+        assert_eq!(
+            view(&older, Some(&notice), Some(&Machine::Running), None).detail.as_deref(),
+            Some("Its size wasn't changed. no")
+        );
+    }
+
+    #[test]
+    fn a_workspace_remembered_before_setups_were_counted_has_setup_zero() {
+        let old: LocalWorkspace =
+            serde_json::from_str(r#"{"id":"1a2b3c4d","name":"My Mac","machine":"m-1a2b3c4d","port":41234}"#).unwrap();
+        assert_eq!(old.setup, 0);
     }
 
     #[test]

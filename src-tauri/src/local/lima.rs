@@ -138,6 +138,15 @@ impl Lima {
             .map_err(|message| refusal_reason(&message).to_string())
     }
 
+    /// Gives a stopped machine the current setup script, run from its next
+    /// start (`machine::provision_edit`). Like Resize, Lima refuses a running one.
+    pub fn reprovision(&self, name: &str, port: u16) -> Result<(), String> {
+        let edit = super::machine::provision_edit(port);
+        self.run(&["edit", "--tty=false", "--set", &edit, name])
+            .map(|_| ())
+            .map_err(|message| refusal_reason(&message).to_string())
+    }
+
     pub fn stop(&self, name: &str) -> Result<(), String> {
         self.run(&["stop", name]).map(|_| ())
     }
