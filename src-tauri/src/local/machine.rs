@@ -8,16 +8,15 @@ use serde::{Deserialize, Serialize};
 /// The Möbius image a new workspace starts from. Updates replace it later.
 pub const MOBIUS_IMAGE: &str = "ghcr.io/mobius-os/mobius:main";
 /// The reviewed Möbius commit whose desktop layout (deploy/desktop/compose.yml)
-/// a workspace runs, and whose update helper it installs (mobius-os/mobius#2601;
-/// move it to that PR's merged commit). Official images are
-/// amd64-only for now: that layout asks for them, and Rosetta runs them on
-/// Apple silicon.
-pub const PLATFORM_REF: &str = "ec76ac489c508a8a8ca4a35089f0c3f34b717770";
+/// a workspace runs, and whose update helper it installs: mobius-os/mobius#2601
+/// as merged. Official images are amd64-only for now: that layout asks for
+/// them, and Rosetta runs them on Apple silicon.
+pub const PLATFORM_REF: &str = "5576253858b6b05901cfafdf7891236d4c02988b";
 /// Which setup script (provision.sh) a workspace's machine has. A machine with
 /// an older one is given the current one on its next start, while it's stopped
 /// (`Lima::reprovision`). Raise it whenever provision.sh changes in a way an
 /// existing machine needs.
-pub const SETUP: u32 = 1;
+pub const SETUP: u32 = 2;
 
 /// How big the machine is. Memory is what it may use while running; the disk
 /// grows as it fills, up to its size.
