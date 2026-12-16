@@ -388,6 +388,17 @@ impl Hosting {
         self.setup().get(id) == Some(&Setup::Done)
     }
 
+    /// Whether this open may mint a sign-in pass. An ordinary Open or Start only
+    /// once Möbius has its owner (`opens_when_ready`): until then its start
+    /// screen shows the setup code, so the owner sets their own credentials and
+    /// the app never creates one behind their back. Only Create passes
+    /// `bootstrap`: a brand-new machine with no owner yet is signed in by
+    /// minting, which creates the owner (host access is the authority that would
+    /// read the setup code).
+    fn may_mint(&self, id: &str, bootstrap: bool) -> bool {
+        bootstrap || self.opens_when_ready(id)
+    }
+
     /// How a click on Open may go now: None while something is under way for
     /// the workspace (a Stop, say: the start screen may not show it yet),
     /// otherwise whether its machine is running, as last kept.
@@ -589,20 +600,24 @@ pub fn id_for(app: &AppHandle, url: &str) -> Option<String> {
 }
 
 /// A one-use pass for signing in to the workspace this computer hosts at
-/// `url`, so its window opens already signed in. On a brand-new machine with no
-/// owner yet, minting creates the owner (host access is the authority that
-/// would read the setup code), so a fresh machine opens signed in too, with no
-/// setup code and no password. None when Möbius couldn't mint one; the window
-/// then opens and asks to sign in, exactly as before — this never blocks
-/// opening.
+/// `url`, so its window opens already signed in. For an ordinary Open or Start
+/// (`bootstrap` false), None until Möbius has its owner — the start screen
+/// still shows the setup code so the owner sets their own credentials — or when
+/// Möbius couldn't mint one; the window then opens and asks to sign in, exactly
+/// as before. Only Create passes `bootstrap`: on a brand-new machine with no
+/// owner yet, minting creates the owner, so a fresh machine opens signed in
+/// too, with no setup code and no password. This never blocks opening.
 ///
 /// The app has host access to the workspace's container (it reads the setup
 /// code the same way), which is the authority that created the owner. It runs
 /// `app.desktop_sign_in` inside the container (`MINT`), which prints only the
 /// opaque pass. Bounded by `SIGN_IN_PASS_WITHIN`: a mint that stalls gives up
 /// and the window opens as before.
-pub async fn sign_in_pass(app: &AppHandle, url: &str) -> Option<String> {
+pub async fn sign_in_pass(app: &AppHandle, url: &str, bootstrap: bool) -> Option<String> {
     let id = id_for(app, url)?;
+    if !hosting(app).may_mint(&id, bootstrap) {
+        return None;
+    }
     let machine_name = find(app, &id)?.machine;
     blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN))).await.ok().flatten()
 }
@@ -894,13 +909,16 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     hosting(app).end(&id, result);
     refresh(app).await;
     // A machine just made on this computer opens straight away and signs itself
-    // in: opening mints a pass inside the container, which creates the owner
+    // in: this open carries bootstrap, so minting its pass creates the owner
     // when there is none yet (sign_in_pass). So creating one no longer waits for
-    // its owner or shows the setup code first — unlike Open on an older machine,
-    // which still does (opens_when_ready). A mint that can't make the owner
-    // leaves the window to ask for sign-in, exactly as before.
+    // its owner or shows the setup code first — unlike Open or Start on an older
+    // machine, which don't bootstrap and still wait for the owner
+    // (opens_when_ready). A mint that can't make the owner leaves the window to
+    // ask for sign-in, exactly as before. The open then reconciles what we know
+    // of setup, so the launcher stops offering the (now retired) code and a
+    // later Open can mint afresh to recover.
     if ready {
-        app::spawn_open_local_workspace(app, item.url(), ticket);
+        app::spawn_open_local_workspace(app, item.url(), ticket, true);
     }
 }
 
@@ -970,9 +988,10 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let ready = result.is_ok();
     hosting(app).end(id, result);
     refresh(app).await;
-    // Also the last workspace, reopened at launch.
+    // Also the last workspace, reopened at launch. Start never bootstraps: an
+    // older machine without its owner still shows its setup code.
     if ready && open && hosting(app).opens_when_ready(id) {
-        app::spawn_open_local_workspace(app, item.url(), ticket);
+        app::spawn_open_local_workspace(app, item.url(), ticket, false);
     }
 }
 
@@ -1009,7 +1028,10 @@ pub fn open(app: &AppHandle, id: &str) {
     // began before is still under way, or has kept its result, below.
     let ticket = hosting(app).ticket(id);
     match hosting(app).admit_open(id, &item.machine) {
-        Some(true) => app::spawn_open_local_workspace(app, item.url(), ticket),
+        // Open never bootstraps: a running machine without its owner keeps
+        // showing its setup code. When it has one, this mints a fresh pass,
+        // which also recovers a sign-in that didn't take on an earlier open.
+        Some(true) => app::spawn_open_local_workspace(app, item.url(), ticket, false),
         Some(false) => spawn_start(app, id.to_string(), true),
         None => {}
     }
@@ -1588,6 +1610,23 @@ mod tests {
         hosting.setup().insert("a".into(), Setup::Done);
         assert!(hosting.opens_when_ready("a"));
         assert!(!hosting.opens_when_ready("b"));
+    }
+
+    #[test]
+    fn only_create_mints_a_pass_before_the_owner_exists() {
+        let hosting = Hosting::with(None);
+        // An ordinary Open or Start waits for the owner, as opens_when_ready does:
+        // without one, no mint, so the start screen keeps showing the setup code.
+        assert!(!hosting.may_mint("a", false));
+        hosting.setup().insert("a".into(), Setup::Code("ABCD-EF23-GHJK-4567".into()));
+        assert!(!hosting.may_mint("a", false));
+        // Create bootstraps: it mints even with no owner yet, which creates one.
+        assert!(hosting.may_mint("a", true));
+        // Once Möbius has its owner, an ordinary open mints too (and so recovers
+        // a sign-in that didn't take earlier).
+        hosting.setup().insert("a".into(), Setup::Done);
+        assert!(hosting.may_mint("a", false));
+        assert!(hosting.may_mint("a", true));
     }
 
     #[test]

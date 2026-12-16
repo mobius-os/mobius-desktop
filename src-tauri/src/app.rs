@@ -434,14 +434,15 @@ fn is_current(app: &AppHandle, label: &str) -> bool {
 
 pub fn spawn_open_workspace(app: &AppHandle, url: String) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { open_workspace(&app, url, None).await });
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, None, false).await });
 }
 
 /// Opens a workspace this computer hosts, unless Stop or Delete cancelled
-/// `ticket` before its view is in place.
-pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::OpenTicket) {
+/// `ticket` before its view is in place. `bootstrap` only when Create opens a
+/// brand-new machine, so minting its sign-in pass may create the owner.
+pub fn spawn_open_local_workspace(app: &AppHandle, url: String, ticket: local::OpenTicket, bootstrap: bool) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { open_workspace(&app, url, Some(ticket)).await });
+    tauri::async_runtime::spawn(async move { open_workspace(&app, url, Some(ticket), bootstrap).await });
 }
 
 /// The bridge the Möbius shell looks for, in the workspace's own top-level page only.
@@ -454,7 +455,7 @@ fn bridge_script(origin: &str, can_dictate: bool, sign_in_pass: Option<&str>) ->
         .replace("__SIGN_IN_PASS__", &serde_json::to_string(&sign_in_pass).unwrap_or_else(|_| "null".into()))
 }
 
-pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>) {
+pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::OpenTicket>, bootstrap: bool) {
     // A workspace this computer hosts is plain http on its loopback, and
     // signs people in itself: mobius.you has no hand-off for it.
     let hosted_here = local::origin_of(app, &url);
@@ -478,13 +479,22 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
 
     // A workspace this computer hosts opens in a fresh window with no stored
     // session, so it would ask the owner to sign in again. When it already has
-    // its owner, mint a one-use pass the shell signs itself in with; the bridge
-    // places it on the workspace's own page. Without one — no owner yet, or
-    // Möbius couldn't mint it in time — the window opens and asks to sign in,
-    // as before. Minted before the hold below, so Stop and Delete can still
-    // cancel the open meanwhile.
+    // its owner (or this is Create's bootstrap open, which may create one), mint
+    // a one-use pass the shell signs itself in with; the bridge places it on the
+    // workspace's own page. Without one — no owner yet on an ordinary open, or
+    // Möbius couldn't mint it in time — the window opens and asks to sign in, as
+    // before. Minted before the hold below, so Stop and Delete can still cancel
+    // the open meanwhile.
     let sign_in_pass = if hosted_here.is_some() {
-        local::sign_in_pass(app, &url).await
+        let pass = local::sign_in_pass(app, &url, bootstrap).await;
+        // Create's open may have just created the owner. Reconcile what the app
+        // knows of setup, so the launcher stops offering the now-retired setup
+        // code and a later Open mints afresh (opens_when_ready) to recover a
+        // sign-in that didn't take here.
+        if bootstrap {
+            local::spawn_refresh(app);
+        }
+        pass
     } else {
         None
     };
@@ -783,6 +793,10 @@ pub fn show_workspace_list(app: &AppHandle) {
     desktop(app).lock().store.set::<String>("lastWorkspace", None);
     menu::rebuild(app);
     spawn_refresh(app);
+    // Also re-check what each hosted workspace knows of its owner, so the list
+    // reflects the current setup state (no retired code, Open can recover). The
+    // launcher refreshes this on focus; reaching the list from the menu didn't.
+    local::spawn_refresh(app);
 }
 
 pub fn spawn_refresh(app: &AppHandle) {
