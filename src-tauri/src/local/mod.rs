@@ -589,10 +589,12 @@ pub fn id_for(app: &AppHandle, url: &str) -> Option<String> {
 }
 
 /// A one-use pass for signing in to the workspace this computer hosts at
-/// `url`, so its window opens already signed in. None when it has no owner yet
-/// (the start screen still asks for the setup code) or Möbius couldn't mint
-/// one; the window then opens and asks to sign in, exactly as before — this
-/// never blocks opening.
+/// `url`, so its window opens already signed in. On a brand-new machine with no
+/// owner yet, minting creates the owner (host access is the authority that
+/// would read the setup code), so a fresh machine opens signed in too, with no
+/// setup code and no password. None when Möbius couldn't mint one; the window
+/// then opens and asks to sign in, exactly as before — this never blocks
+/// opening.
 ///
 /// The app has host access to the workspace's container (it reads the setup
 /// code the same way), which is the authority that created the owner. It runs
@@ -601,9 +603,6 @@ pub fn id_for(app: &AppHandle, url: &str) -> Option<String> {
 /// and the window opens as before.
 pub async fn sign_in_pass(app: &AppHandle, url: &str) -> Option<String> {
     let id = id_for(app, url)?;
-    if !hosting(app).opens_when_ready(&id) {
-        return None;
-    }
     let machine_name = find(app, &id)?.machine;
     blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN))).await.ok().flatten()
 }
@@ -894,7 +893,13 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     let ready = result.is_ok();
     hosting(app).end(&id, result);
     refresh(app).await;
-    if ready && hosting(app).opens_when_ready(&id) {
+    // A machine just made on this computer opens straight away and signs itself
+    // in: opening mints a pass inside the container, which creates the owner
+    // when there is none yet (sign_in_pass). So creating one no longer waits for
+    // its owner or shows the setup code first — unlike Open on an older machine,
+    // which still does (opens_when_ready). A mint that can't make the owner
+    // leaves the window to ask for sign-in, exactly as before.
+    if ready {
         app::spawn_open_local_workspace(app, item.url(), ticket);
     }
 }
