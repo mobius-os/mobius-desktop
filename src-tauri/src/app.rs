@@ -481,14 +481,23 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     // A workspace this computer hosts opens in a fresh window with no stored
     // session, so it would ask the owner to sign in again. Create already minted
     // a pass (`minted`) when it bootstrapped the owner; any other open of a
-    // hosted workspace mints its own once the workspace has an owner. The bridge
-    // places the pass on the workspace's own page. Without one — no owner yet on
-    // an ordinary open, or Möbius couldn't mint it in time — the window opens and
-    // asks to sign in, as before. Minted before the hold below, so Stop and
-    // Delete can still cancel the open meanwhile.
+    // hosted workspace works out how to sign in now (`local::sign_in`). The
+    // bridge places a pass on the workspace's own page. Decided before the hold
+    // below, so Stop and Delete can still cancel the open meanwhile.
     let sign_in_pass = match minted {
         Some(pass) => Some(pass),
-        None if hosted_here.is_some() => local::sign_in_pass(app, &url).await,
+        None if hosted_here.is_some() => match local::sign_in(app, &url).await {
+            local::SignIn::With(pass) => Some(pass),
+            local::SignIn::Ask => None,
+            // Couldn't confirm the owner and couldn't mint: don't drop a
+            // desktop-created owner (who has no browser password) on the sign-in
+            // page. Leave the launcher up and refresh it, so Open or Check again
+            // can retry once Möbius answers.
+            local::SignIn::KeepLauncher => {
+                local::spawn_refresh(app);
+                return;
+            }
+        },
         None => None,
     };
     // Stop and Delete wait while the view is put in place, then close it. Held
