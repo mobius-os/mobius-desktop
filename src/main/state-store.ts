@@ -140,6 +140,29 @@ export class StateStore {
     });
   }
 
+  // Finding the saved record for an address and assigning the identity happen
+  // in the same queued step as the write, so two saves of one address cannot
+  // both miss the existing record and keep two shortcuts.
+  saveWorkspace(draft: Pick<SavedInstance, 'kind' | 'name' | 'origin'>): Promise<SavedInstance> {
+    return this.enqueue(async () => {
+      const state = await this.snapshot();
+      const index = state.instances.findIndex((item) => item.origin === draft.origin);
+      const matching = index >= 0 ? state.instances[index] : undefined;
+      const instance: SavedInstance = {
+        id: matching?.id ?? randomUUID(),
+        kind: draft.kind,
+        name: draft.name,
+        origin: draft.origin,
+        createdAt: matching?.createdAt ?? new Date().toISOString(),
+        lastOpenedAt: matching?.lastOpenedAt ?? null,
+      };
+      if (matching) state.instances[index] = instance;
+      else state.instances.push(instance);
+      await this.persist(state);
+      return structuredClone(instance);
+    });
+  }
+
   removeInstance(id: string): Promise<DesktopState> {
     return this.update((state) => {
       state.instances = state.instances.filter((instance) => instance.id !== id);

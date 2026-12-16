@@ -96,6 +96,43 @@ describe('overlapping state operations', () => {
     expect((await new StateStore(file).read()).instances).toEqual([]);
   });
 
+  test('saving the same address twice at once keeps one shortcut on reopen', async () => {
+    const file = await temporaryStateFile();
+    const store = new StateStore(file);
+    const [first, second] = await Promise.all([
+      store.saveWorkspace({ kind: 'existing', name: 'First', origin: 'https://example.org' }),
+      store.saveWorkspace({ kind: 'existing', name: 'Second', origin: 'https://example.org' }),
+    ]);
+    expect(second.id).toBe(first.id);
+    expect(second.createdAt).toBe(first.createdAt);
+    const saved = await new StateStore(file).read();
+    expect(saved.instances).toEqual([second]);
+
+    await store.removeInstance(first.id);
+    expect((await new StateStore(file).read()).instances).toEqual([]);
+  });
+
+  test('saving two addresses at once keeps both shortcuts on reopen', async () => {
+    const file = await temporaryStateFile();
+    const store = new StateStore(file);
+    const saved = await Promise.all([
+      store.saveWorkspace({ kind: 'existing', name: 'One', origin: 'https://one.example.org' }),
+      store.saveWorkspace({ kind: 'hosted', name: 'Two', origin: 'https://two.example.org' }),
+    ]);
+    expect(saved[0].id).not.toBe(saved[1].id);
+    expect((await new StateStore(file).read()).instances).toEqual(saved);
+  });
+
+  test('saving a known address again keeps its identity and last open time', async () => {
+    const file = await temporaryStateFile();
+    const store = new StateStore(file);
+    await store.upsertInstance(instance);
+    const opened = await store.markOpened(instance.id);
+    const renamed = await store.saveWorkspace({ kind: 'existing', name: 'Renamed', origin: instance.origin });
+    expect(renamed).toEqual({ ...opened, name: 'Renamed' });
+    expect((await new StateStore(file).read()).instances).toEqual([renamed]);
+  });
+
   test('a failed read does not poison later saves', async () => {
     const file = await temporaryStateFile();
     const store = new StateStore(file);

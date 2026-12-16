@@ -63,18 +63,7 @@ async function registerIpc(): Promise<void> {
       throw new Error('Choose a supported deployment type.');
     }
     const origin = await verifyMobiusOrigin(input.url);
-    const state = await store.read();
-    const matching = state.instances.find((instance) => instance.origin === origin);
-    const instance = {
-      id: matching?.id ?? randomUUID(),
-      kind: input.kind,
-      name: cleanName(input.name),
-      origin,
-      createdAt: matching?.createdAt ?? new Date().toISOString(),
-      lastOpenedAt: matching?.lastOpenedAt ?? null,
-    };
-    await store.upsertInstance(instance);
-    return instance;
+    return store.saveWorkspace({ kind: input.kind, name: cleanName(input.name), origin });
   });
 
   ipcMain.handle('desktop:remove-instance', async (event, id: string) => {
