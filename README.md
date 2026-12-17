@@ -61,7 +61,7 @@ the Mac's own virtualization. Nothing has to be installed: the app ships Lima
 - It needs macOS 13 or later (Lima's Apple virtualization and Rosetta for Linux). On older
   macOS, and on Intel Macs, the section isn't shown; the account's workspaces work as before.
 
-## Limits (0.2.3)
+## Limits (0.2.4)
 
 - Signs in as the `mobius-desktop` client with its own return link
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
