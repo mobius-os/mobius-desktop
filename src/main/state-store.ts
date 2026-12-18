@@ -79,9 +79,35 @@ export function normalizeState(value: unknown): DesktopState {
 export class StateStore {
   private state: DesktopState | null = null;
 
+  private pending: Promise<void> = Promise.resolve();
+
   constructor(private readonly filePath: string) {}
 
-  async read(): Promise<DesktopState> {
+  // Atomic rename protects a single file, not two edits based on the same
+  // snapshot. Queue the whole operation, including the first load from disk.
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.pending.then(operation);
+    this.pending = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  read(): Promise<DesktopState> {
+    return this.enqueue(() => this.snapshot());
+  }
+
+  write(next: DesktopState): Promise<DesktopState> {
+    return this.enqueue(() => this.persist(next));
+  }
+
+  private update(edit: (state: DesktopState) => void): Promise<DesktopState> {
+    return this.enqueue(async () => {
+      const state = await this.snapshot();
+      edit(state);
+      return this.persist(state);
+    });
+  }
+
+  private async snapshot(): Promise<DesktopState> {
     if (this.state) return structuredClone(this.state);
     try {
       const raw = await readFile(this.filePath, 'utf8');
@@ -94,7 +120,7 @@ export class StateStore {
     return structuredClone(this.state);
   }
 
-  async write(next: DesktopState): Promise<DesktopState> {
+  private async persist(next: DesktopState): Promise<DesktopState> {
     const normalized = normalizeState(next);
     await mkdir(path.dirname(this.filePath), { recursive: true });
     const temporary = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -104,34 +130,59 @@ export class StateStore {
     return structuredClone(normalized);
   }
 
-  async upsertInstance(instance: SavedInstance): Promise<DesktopState> {
-    const state = await this.read();
-    const index = state.instances.findIndex((item) => (
-      item.id === instance.id || (instance.kind === 'local' && item.kind === 'local')
-    ));
-    if (index >= 0) state.instances[index] = instance;
-    else state.instances.push(instance);
-    return this.write(state);
+  upsertInstance(instance: SavedInstance): Promise<DesktopState> {
+    return this.update((state) => {
+      const index = state.instances.findIndex((item) => (
+        item.id === instance.id || (instance.kind === 'local' && item.kind === 'local')
+      ));
+      if (index >= 0) state.instances[index] = instance;
+      else state.instances.push(instance);
+    });
   }
 
-  async removeInstance(id: string): Promise<DesktopState> {
-    const state = await this.read();
-    state.instances = state.instances.filter((instance) => instance.id !== id);
-    return this.write(state);
+  // Finding the saved record for an address and assigning the identity happen
+  // in the same queued step as the write, so two saves of one address cannot
+  // both miss the existing record and keep two shortcuts.
+  saveWorkspace(draft: Pick<SavedInstance, 'kind' | 'name' | 'origin'>): Promise<SavedInstance> {
+    return this.enqueue(async () => {
+      const state = await this.snapshot();
+      const index = state.instances.findIndex((item) => item.origin === draft.origin);
+      const matching = index >= 0 ? state.instances[index] : undefined;
+      const instance: SavedInstance = {
+        id: matching?.id ?? randomUUID(),
+        kind: draft.kind,
+        name: draft.name,
+        origin: draft.origin,
+        createdAt: matching?.createdAt ?? new Date().toISOString(),
+        lastOpenedAt: matching?.lastOpenedAt ?? null,
+      };
+      if (matching) state.instances[index] = instance;
+      else state.instances.push(instance);
+      await this.persist(state);
+      return structuredClone(instance);
+    });
   }
 
-  async saveLocalRuntime(settings: LocalRuntimeSettings): Promise<DesktopState> {
-    const state = await this.read();
-    state.localRuntime = settings;
-    return this.write(state);
+  removeInstance(id: string): Promise<DesktopState> {
+    return this.update((state) => {
+      state.instances = state.instances.filter((instance) => instance.id !== id);
+    });
   }
 
-  async markOpened(id: string): Promise<SavedInstance | null> {
-    const state = await this.read();
-    const instance = state.instances.find((item) => item.id === id);
-    if (!instance) return null;
-    instance.lastOpenedAt = new Date().toISOString();
-    await this.write(state);
-    return structuredClone(instance);
+  saveLocalRuntime(settings: LocalRuntimeSettings): Promise<DesktopState> {
+    return this.update((state) => {
+      state.localRuntime = settings;
+    });
+  }
+
+  markOpened(id: string): Promise<SavedInstance | null> {
+    return this.enqueue(async () => {
+      const state = await this.snapshot();
+      const instance = state.instances.find((item) => item.id === id);
+      if (!instance) return null;
+      instance.lastOpenedAt = new Date().toISOString();
+      await this.persist(state);
+      return structuredClone(instance);
+    });
   }
 }
