@@ -1104,12 +1104,79 @@ fn another_runs(app: &AppHandle, id: Option<&str>) -> Option<String> {
 /// Creates a workspace on this computer at the chosen `size` and opens it once
 /// Möbius answers, unless its setup code has to be copied first: then the start
 /// screen shows it.
-pub fn spawn_create(app: &AppHandle, name: String, size: Size) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move { create(&app, name, size).await });
+/// What the New workspace form offers where workspaces can go on any drive
+/// (WSL): each of the computer's drives, whether it has room, and the one to
+/// start on. None where they can't (Lima).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveChoice {
+    /// The free space a new workspace needs on its drive, in GB.
+    pub needs_gib: u32,
+    pub drives: Vec<DriveView>,
+    /// The drive the form starts on: none when no drive has room.
+    pub suggested: Option<String>,
 }
 
-async fn create(app: &AppHandle, name: String, size: Size) {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveView {
+    pub name: String,
+    pub free_gib: u64,
+    /// Whether it has the room a workspace needs; the form can't choose it otherwise.
+    pub enough: bool,
+}
+
+pub fn drive_choice(app: &AppHandle) -> Option<DriveChoice> {
+    let drives = hosting(app).engine.as_ref()?.drives()?;
+    let app_drive = std::env::current_exe().ok().and_then(|exe| wsl::drive_name(&exe));
+    Some(choice_of(&drives, app_drive.as_deref()))
+}
+
+/// Each drive with whether it has room, starting on the app's own drive when
+/// it does, or else on the one with the most free space that does.
+fn choice_of(drives: &[wsl::Drive], app_drive: Option<&str>) -> DriveChoice {
+    let roomy = |drive: &&wsl::Drive| drive.free_gib >= u64::from(machine::MIN_DISK_GIB);
+    let suggested = drives
+        .iter()
+        .filter(roomy)
+        .find(|drive| app_drive.is_some_and(|name| name.eq_ignore_ascii_case(&drive.name)))
+        .or_else(|| drives.iter().filter(roomy).max_by_key(|drive| drive.free_gib))
+        .map(|drive| drive.name.clone());
+    DriveChoice {
+        needs_gib: machine::MIN_DISK_GIB,
+        drives: drives
+            .iter()
+            .map(|drive| DriveView { name: drive.name.clone(), free_gib: drive.free_gib, enough: roomy(&drive) })
+            .collect(),
+        suggested,
+    }
+}
+
+/// Where a workspace on drive `chosen` goes, asked again as it's made (space
+/// changes), or why it can't go there.
+fn place_on(drives: &[wsl::Drive], chosen: Option<&str>) -> Result<PathBuf, String> {
+    let chosen = chosen.ok_or("Choose a drive for it.")?;
+    let drive = drives
+        .iter()
+        .find(|drive| drive.name.eq_ignore_ascii_case(chosen))
+        .ok_or_else(|| format!("{chosen} isn't there any more. Choose another drive."))?;
+    let needs = machine::MIN_DISK_GIB;
+    if drive.free_gib < u64::from(needs) {
+        return Err(format!(
+            "{} has {} GB free, and a workspace needs {needs} GB. Choose another drive or free up space.",
+            drive.name, drive.free_gib
+        ));
+    }
+    Ok(drive.base.clone())
+}
+
+/// Makes a workspace; where workspaces can go on any drive (WSL), on `drive`.
+pub fn spawn_create(app: &AppHandle, name: String, size: Size, drive: Option<String>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { create(&app, name, size, drive).await });
+}
+
+async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>) {
     if !hosting(app).available() {
         return;
     }
@@ -1124,6 +1191,18 @@ async fn create(app: &AppHandle, name: String, size: Size) {
             return;
         }
     }
+    // Never on a drive without room, whatever the start screen sent.
+    let base = match hosting(app).engine.as_ref().and_then(Engine::drives) {
+        None => None,
+        Some(drives) => match place_on(&drives, drive.as_deref()) {
+            Ok(base) => Some(base),
+            Err(reason) => {
+                *hosting(app).create_failed() = Some(format!("The workspace wasn't created. {reason}"));
+                changed(app);
+                return;
+            }
+        },
+    };
     // Never beyond what this computer can give, whatever the start screen sent.
     let size = size.clamped(&machine::SizeBounds::for_host());
     // Saved first, so a workspace that fails halfway can still be seen and
@@ -1154,7 +1233,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     );
 
     let machine_name = item.machine.clone();
-    let mut result = blocking(app, move |engine| engine.create(&machine_name, size, port)).await;
+    let mut result = blocking(app, move |engine| engine.create(&machine_name, size, port, base.as_deref())).await;
     if result.is_ok() {
         progress.note("machine created; starting it and installing Docker");
         hosting(app).step_at(&id, "creating", CREATE_STEPS, 1);
@@ -1544,6 +1623,39 @@ mod tests {
             port: 41234,
             setup: machine::SETUP,
         }
+    }
+
+    fn drive(name: &str, free_gib: u64) -> wsl::Drive {
+        wsl::Drive { name: name.into(), free_gib, base: PathBuf::from(format!("{name}/Mobius workspaces")) }
+    }
+
+    #[test]
+    fn the_form_starts_on_the_apps_drive_when_it_has_room_or_else_the_roomiest() {
+        let drives = [drive("C:", 3), drive("D:", 120), drive("E:", 400)];
+        let on_d = choice_of(&drives, Some("D:"));
+        assert_eq!(on_d.suggested.as_deref(), Some("D:"));
+        assert_eq!(on_d.needs_gib, machine::MIN_DISK_GIB);
+        let enough: Vec<bool> = on_d.drives.iter().map(|drive| drive.enough).collect();
+        assert_eq!(enough, [false, true, true]);
+        // The app's drive is full: the roomiest drive with room.
+        assert_eq!(choice_of(&drives, Some("C:")).suggested.as_deref(), Some("E:"));
+        // No drive has room: none to start on.
+        assert_eq!(choice_of(&[drive("C:", 3), drive("D:", 15)], Some("D:")).suggested, None);
+    }
+
+    #[test]
+    fn a_workspace_is_only_made_on_a_drive_that_still_has_room() {
+        let drives = [drive("C:", 3), drive("D:", 120)];
+        assert_eq!(place_on(&drives, Some("d:")), Ok(PathBuf::from("D:/Mobius workspaces")));
+        assert_eq!(
+            place_on(&drives, Some("C:")),
+            Err(format!(
+                "C: has 3 GB free, and a workspace needs {} GB. Choose another drive or free up space.",
+                machine::MIN_DISK_GIB
+            ))
+        );
+        assert_eq!(place_on(&drives, Some("F:")), Err("F: isn't there any more. Choose another drive.".into()));
+        assert_eq!(place_on(&drives, None), Err("Choose a drive for it.".into()));
     }
 
     #[test]

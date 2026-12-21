@@ -3,12 +3,12 @@
 //! which one it is, except for what only one of them can do (`sizes`,
 //! `one_running_at_a_time`).
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use super::{
     lima::{Lima, Listing},
     machine::{self, Size},
-    wsl::Wsl,
+    wsl::{Drive, Wsl},
 };
 
 #[derive(Debug, Clone)]
@@ -30,11 +30,22 @@ impl Engine {
         matches!(self, Engine::Wsl(_))
     }
 
-    /// Makes the machine for a workspace on `port`, without starting it.
-    pub fn create(&self, name: &str, size: Size, port: u16) -> Result<(), String> {
+    /// Makes the machine for a workspace on `port`, without starting it; on
+    /// WSL in `base` (a chosen drive's, `drives`), on Lima always in its home.
+    pub fn create(&self, name: &str, size: Size, port: u16, base: Option<&Path>) -> Result<(), String> {
         match self {
             Engine::Lima(lima) => lima.create(name, &machine::definition(size, port)),
-            Engine::Wsl(wsl) => wsl.create(name, port),
+            Engine::Wsl(wsl) => wsl.create(name, port, base),
+        }
+    }
+
+    /// The drives a workspace may be put on, with their free space: WSL's
+    /// disks grow wherever they are put. None on Lima, whose machines all
+    /// live in its home.
+    pub fn drives(&self) -> Option<Vec<Drive>> {
+        match self {
+            Engine::Lima(_) => None,
+            Engine::Wsl(wsl) => Some(wsl.drives()),
         }
     }
 

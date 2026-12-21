@@ -106,6 +106,8 @@ function render(state) {
   // An open form stays authoritative: a refresh must not offer New workspace
   // again, which would reset the sizes being chosen.
   $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
+  driveChoice = state.localDrives || null
+  renderDrives()
   $('local-error').hidden = !state.localError
   $('local-error').textContent = state.localError || ''
   redraw($('local-list'), local, localRow)
@@ -400,10 +402,59 @@ const SIZED_HINT = $('new-local-hint').textContent
 const SHARED_HINT = 'It uses the processors and memory WSL gives Linux on this computer, and its disk grows as it fills. Its data stays on this computer. One workspace on this computer runs at a time. The first start downloads Linux and Möbius, which takes several minutes.'
 if (navigator.userAgent.includes('Windows')) $('new-local-name').value = 'My PC'
 
+// Windows: the drives a new workspace may go on, with their free space
+// (local::DriveChoice), and the one chosen. A drive without room can't be
+// chosen, and with none chosen Create can't be pressed; the app asks again
+// as it creates (local::place_on).
+let driveChoice = null
+let chosenDrive = null
+
+function renderDrives() {
+  const choice = driveChoice
+  $('new-local-drive-section').hidden = !choice
+  $('new-local-create').disabled = false
+  if (!choice) return
+  const roomy = (name) => choice.drives.some((drive) => drive.name === name && drive.enough)
+  // The choice stands while its drive has room; otherwise the app's suggestion.
+  if (!roomy(chosenDrive)) chosenDrive = choice.suggested || null
+  const list = $('new-local-drives')
+  const hadFocus = list.contains(document.activeElement)
+  list.replaceChildren(...choice.drives.map((drive) => {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'drive'
+    button.setAttribute('role', 'radio')
+    button.setAttribute('aria-checked', String(drive.name === chosenDrive))
+    button.disabled = !drive.enough
+    const name = document.createElement('span')
+    name.className = 'drive-name'
+    name.textContent = drive.name
+    const free = document.createElement('span')
+    free.className = 'drive-free'
+    free.textContent = drive.enough ? `${drive.freeGib} GB free` : `${drive.freeGib} GB free · needs ${choice.needsGib} GB`
+    button.append(name, free)
+    button.addEventListener('click', () => {
+      chosenDrive = drive.name
+      renderDrives()
+    })
+    return button
+  }))
+  if (hadFocus) list.querySelector('[aria-checked="true"]')?.focus()
+  const none = !choice.drives.some((drive) => drive.enough)
+  $('new-local-drives-none').hidden = !none
+  $('new-local-drives-none-text').textContent =
+    `No drive has the ${choice.needsGib} GB free a workspace needs. Free up space on one (Settings › System › Storage).`
+  $('new-local-create').disabled = !chosenDrive
+}
+
 function openNewLocal() {
   // Sizes are seeded only when a closed form opens, never over a draft.
   if (!$('new-local-form').hidden) return
   closeResize()
+  // Starts on the app's suggestion, and asks for each drive's space now.
+  chosenDrive = driveChoice?.suggested || null
+  renderDrives()
+  window.desktop.refresh()
   if (sizeBounds) {
     prepareResource('new-local-cpus',
       { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, '')
@@ -482,15 +533,17 @@ function heldNumber(input, fallback) {
 
 $('new-local').addEventListener('click', openNewLocal)
 $('new-local-cancel').addEventListener('click', closeNewLocal)
+$('new-local-drives-check').addEventListener('click', () => window.desktop.refresh())
 $('new-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
+  if (driveChoice && !chosenDrive) return
   const d = sizeBounds ? sizeBounds.default : { cpus: 2, memoryGib: 6, diskGib: 64 }
   // Without sizes the app gives none (WSL): the defaults only fill the call.
   window.desktop.createLocal($('new-local-name').value, sizeBounds ? {
     cpus: heldNumber($('new-local-cpus'), d.cpus),
     memoryGib: heldNumber($('new-local-memory'), d.memoryGib),
     diskGib: heldNumber($('new-local-disk'), d.diskGib),
-  } : d)
+  } : d, driveChoice ? chosenDrive : null)
   closeNewLocal()
 })
 $('resize-local-cancel').addEventListener('click', closeResize)

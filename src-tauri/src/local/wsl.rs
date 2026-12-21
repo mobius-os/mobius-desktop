@@ -50,6 +50,10 @@ const SETUP_WITHIN: Duration = Duration::from_secs(20 * 60);
 /// workspace's own space is asked of the drive it goes on, when it's made.
 pub const NEEDS_FREE_GIB: u64 = 4;
 
+/// The folder a workspace's machine goes in, on a drive other than the one
+/// the app keeps its data on: `D:\Mobius workspaces\m-<id>`.
+const WORKSPACES_FOLDER: &str = "Mobius workspaces";
+
 /// Never a console window for wsl.exe (CREATE_NO_WINDOW).
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -179,10 +183,7 @@ impl Wsl {
 
     /// Windows' own drive, as Windows names it ("C:").
     pub fn drive(&self) -> String {
-        match self.wsl.components().next() {
-            Some(std::path::Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
-            _ => "Windows' drive".into(),
-        }
+        drive_name(&self.wsl).unwrap_or_else(|| "Windows' drive".into())
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -235,9 +236,11 @@ impl Wsl {
     /// Makes the machine: downloads Debian the first time, imports it as the
     /// machine's own distribution, installs systemd and gives it the setup
     /// script for `port`. Leaves it stopped, as Lima's create does.
-    pub fn create(&self, name: &str, port: u16) -> Result<(), String> {
-        let layer = self.debian()?;
-        let folder = self.home.join(name);
+    /// The machine goes in `base` (a `Drive`'s), or with the app's data.
+    pub fn create(&self, name: &str, port: u16, base: Option<&Path>) -> Result<(), String> {
+        let base = base.unwrap_or(&self.home);
+        let layer = self.debian(base)?;
+        let folder = base.join(name);
         std::fs::create_dir_all(&folder).map_err(|error| format!("Couldn't make the machine's folder: {error}"))?;
         let (folder, layer) = (folder.to_string_lossy().into_owned(), layer.to_string_lossy().into_owned());
         self.run(&["--import", &distro(name), &folder, &layer, "--version", "2"])?;
@@ -248,13 +251,15 @@ impl Wsl {
         self.stop(name)
     }
 
-    /// Debian's root filesystem, downloaded once and checked against its digest.
-    fn debian(&self) -> Result<PathBuf, String> {
-        let file = self.cache.join(format!("debian-13-{}.tar.gz", &DEBIAN_LAYER[..12]));
+    /// Debian's root filesystem, downloaded once per drive (on the one the
+    /// machine goes on, `base`'s) and checked against its digest.
+    fn debian(&self, base: &Path) -> Result<PathBuf, String> {
+        let cache = if base == self.home { self.cache.clone() } else { base.join("download") };
+        let file = cache.join(format!("debian-13-{}.tar.gz", &DEBIAN_LAYER[..12]));
         if digest_of(&file).as_deref() == Some(DEBIAN_LAYER) {
             return Ok(file);
         }
-        std::fs::create_dir_all(&self.cache).map_err(|error| format!("Couldn't make a folder for Linux: {error}"))?;
+        std::fs::create_dir_all(&cache).map_err(|error| format!("Couldn't make a folder for Linux: {error}"))?;
         let partial = file.with_extension("part");
         download_layer(&partial).map_err(|error| format!("Couldn't download Linux: {error}"))?;
         let digest = digest_of(&partial);
@@ -305,7 +310,8 @@ impl Wsl {
         if self.machines()?.machines.contains_key(name) {
             self.run(&["--unregister", &distro(name)])?;
         }
-        match std::fs::remove_dir_all(self.home.join(name)) {
+        let Some(folder) = self.folder_of(name) else { return Ok(()) };
+        match std::fs::remove_dir_all(folder) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("Couldn't delete the machine's folder: {error}"))
             }
@@ -343,11 +349,61 @@ impl Wsl {
         if self.machines()?.machines.contains_key(name) {
             return Ok(true);
         }
-        match std::fs::symlink_metadata(self.home.join(name)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(format!("Couldn't look for the machine's folder: {error}")),
-        }
+        Ok(self.folder_of(name).is_some())
+    }
+
+    /// Where machine `name`'s folder is: with the app's data, or in the
+    /// workspaces folder of a drive it was made on. None when it's nowhere.
+    fn folder_of(&self, name: &str) -> Option<PathBuf> {
+        let mut bases = vec![self.home.clone()];
+        bases.extend(disk::fixed_roots().iter().map(|root| root.join(WORKSPACES_FOLDER)));
+        bases.into_iter().map(|base| base.join(name)).find(|folder| std::fs::symlink_metadata(folder).is_ok())
+    }
+
+    /// This computer's own drives (not USB sticks or network drives), with
+    /// their free space and where a workspace on each would go.
+    pub fn drives(&self) -> Vec<Drive> {
+        disk::fixed_roots()
+            .iter()
+            .filter_map(|root| {
+                let free_gib = disk::free_bytes(root)? >> 30;
+                Some(Drive::on(root, free_gib, &self.home))
+            })
+            .collect()
+    }
+}
+
+/// A drive a workspace may go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drive {
+    /// As Windows names it: "D:".
+    pub name: String,
+    pub free_gib: u64,
+    /// Where a workspace's machine goes on it: with the app's data on that
+    /// data's own drive, in `WORKSPACES_FOLDER` on any other.
+    pub base: PathBuf,
+}
+
+impl Drive {
+    fn on(root: &Path, free_gib: u64, home: &Path) -> Self {
+        let name = drive_name(root).unwrap_or_else(|| root.display().to_string());
+        let base = if drive_name(home).is_some_and(|home_drive| home_drive.eq_ignore_ascii_case(&name)) {
+            home.to_path_buf()
+        } else {
+            root.join(WORKSPACES_FOLDER)
+        };
+        Drive { name, free_gib, base }
+    }
+}
+
+/// The drive a path is on, as Windows names it ("C:"); None for a path
+/// without a drive letter. Read from the text, so it's the same everywhere.
+pub fn drive_name(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => Some(format!("{}:", letter.to_ascii_uppercase())),
+        _ => None,
     }
 }
 
@@ -445,12 +501,35 @@ fn last_line(said: &str) -> Option<String> {
     said.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
 }
 
-/// How much a disk has free.
+/// This computer's drives, and how much each has free.
 #[cfg(windows)]
 mod disk {
-    use std::{os::windows::ffi::OsStrExt, path::Path};
+    use std::{
+        os::windows::ffi::OsStrExt,
+        path::{Path, PathBuf},
+    };
 
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+
+    /// GetDriveTypeW's answer for a drive inside the computer.
+    const DRIVE_FIXED: u32 = 3;
+
+    /// The roots of the computer's own drives ("C:\\", "D:\\"), in letter order:
+    /// not removable, network or optical ones, which can go away.
+    pub fn fixed_roots() -> Vec<PathBuf> {
+        // SAFETY: takes nothing and returns a bit per drive letter.
+        let letters = unsafe { GetLogicalDrives() };
+        (0..26u8)
+            .filter(|bit| letters & (1 << bit) != 0)
+            .map(|bit| format!("{}:\\", char::from(b'A' + bit)))
+            .filter(|root| {
+                let wide: Vec<u16> = std::ffi::OsStr::new(root).encode_wide().chain(Some(0)).collect();
+                // SAFETY: a NUL-terminated root that outlives the call.
+                unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+            })
+            .map(PathBuf::from)
+            .collect()
+    }
 
     /// What the person may still write on the disk holding `path` (quotas count).
     pub fn free_bytes(path: &Path) -> Option<u64> {
@@ -466,6 +545,10 @@ mod disk {
 /// Only Windows is asked (WSL exists only there).
 #[cfg(not(windows))]
 mod disk {
+    pub fn fixed_roots() -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
     pub fn free_bytes(_: &std::path::Path) -> Option<u64> {
         None
     }
@@ -718,6 +801,16 @@ mod tests {
         wsl.forget_install();
         assert_eq!(wsl.last_install(), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_workspace_goes_with_the_apps_data_on_its_drive_and_in_its_own_folder_elsewhere() {
+        let home = Path::new(r"C:\Users\sam\AppData\Local\you.mobius.desktop\machines");
+        let c = Drive::on(Path::new(r"C:\"), 3, home);
+        assert_eq!((c.name.as_str(), c.base.as_path()), ("C:", home));
+        let d = Drive::on(Path::new(r"D:\"), 120, home);
+        assert_eq!((d.name.as_str(), d.free_gib), ("D:", 120));
+        assert_eq!(d.base, Path::new(r"D:\").join(WORKSPACES_FOLDER));
     }
 
     #[test]

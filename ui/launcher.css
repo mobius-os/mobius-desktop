@@ -223,6 +223,30 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .resize-local-head { justify-content: space-between; flex-wrap: wrap; }
 .resize-local-title { flex: 1; margin: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 .local-error { text-align: left; max-width: none; margin: 0 0 10px; }
+/* Windows: the drive a new workspace goes on (launcher.js renderDrives). */
+.drive-section { margin-top: 16px; }
+.field-label { display: block; font-size: 14px; color: var(--dim); margin-bottom: 8px; }
+.drives { display: flex; flex-wrap: wrap; gap: 8px; }
+.drive {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 128px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #000;
+  color: #fff;
+  text-align: left;
+}
+.drive:hover:not(:disabled) { border-color: #34343b; }
+.drive[aria-checked="true"] { border-color: var(--lavender); box-shadow: inset 0 0 0 1px var(--lavender); }
+.drive:disabled { opacity: 0.45; cursor: default; }
+.drive-name { font-weight: 600; }
+.drive-free { font-size: 13px; color: var(--dim); }
+.drives-none { color: var(--danger); font-size: 14px; line-height: 1.5; margin: 10px 0 0; }
+.drives-none .link { color: var(--lavender); }
 /* Windows without WSL: Install WSL, then Restart now (launcher.js renderWslSetup). */
 .wsl-setup { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; }
 .wsl-setup-text { margin: 0; line-height: 1.5; }

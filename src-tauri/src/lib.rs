@@ -54,11 +54,20 @@ fn launcher_open(webview: Webview, app: AppHandle, url: String) {
 
 /// Creates a workspace hosted on this computer (local/mod.rs), at the size
 /// chosen on the start screen. The size is held within what this computer can
-/// give when the workspace is made, so out-of-range values are safe.
+/// give when the workspace is made, so out-of-range values are safe. On
+/// Windows it goes on `drive`, which must still have room then (local::place_on).
 #[tauri::command]
-fn launcher_create_local(webview: Webview, app: AppHandle, name: String, cpus: u32, memory_gib: u32, disk_gib: u32) {
+fn launcher_create_local(
+    webview: Webview,
+    app: AppHandle,
+    name: String,
+    cpus: u32,
+    memory_gib: u32,
+    disk_gib: u32,
+    drive: Option<String>,
+) {
     if from_launcher(&webview) && app.state::<local::Hosting>().available() {
-        local::spawn_create(&app, name, local::machine::Size { cpus, memory_gib, disk_gib });
+        local::spawn_create(&app, name, local::machine::Size { cpus, memory_gib, disk_gib }, drive);
     }
 }
 

@@ -61,8 +61,16 @@
         <label for="new-local-name">Name</label>
         <div class="new-local-row">
           <input id="new-local-name" type="text" maxlength="60" value="My Mac" autocomplete="off" required>
-          <button class="primary small" type="submit">Create</button>
+          <button id="new-local-create" class="primary small" type="submit">Create</button>
           <button id="new-local-cancel" class="link" type="button">Cancel</button>
+        </div>
+        <div id="new-local-drive-section" class="drive-section" hidden>
+          <span id="new-local-drives-label" class="field-label">Drive</span>
+          <div id="new-local-drives" class="drives" role="radiogroup" aria-labelledby="new-local-drives-label"></div>
+          <p id="new-local-drives-none" class="drives-none" hidden>
+            <span id="new-local-drives-none-text"></span>
+            <button id="new-local-drives-check" class="link" type="button">Check again</button>
+          </p>
         </div>
         <div id="new-local-resources" class="resources">
           <div class="resource">

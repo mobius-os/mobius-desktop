@@ -70,6 +70,9 @@ pub struct LauncherState {
     /// when this computer can host and gives workspaces a size (not on WSL).
     /// Filled in when published.
     pub local_sizes: Option<local::machine::SizeBounds>,
+    /// The drives a new local workspace may go on, where it can choose (WSL);
+    /// filled in when published.
+    pub local_drives: Option<local::DriveChoice>,
     /// The workspaces this computer hosts; filled in when published.
     pub local: Vec<local::LocalView>,
     /// Why the last New workspace couldn't begin; filled in when published.
@@ -1195,6 +1198,7 @@ pub fn launcher_view(app: &AppHandle) -> LauncherState {
         state.local_available = app.state::<local::Hosting>().available();
         state.wsl_setup = app.state::<local::Hosting>().wsl_setup();
         state.local_sizes = local::size_bounds(app);
+        state.local_drives = local::drive_choice(app);
         state.local = local::views(app);
         state.local_error = local::create_failed(app);
     }

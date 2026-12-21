@@ -1,5 +1,6 @@
-// The workspace list keeps a press on a row's button through state updates,
-// and Windows without WSL is offered Install WSL, then Restart now: the start
+// The workspace list keeps a press on a row's button through state updates;
+// Windows without WSL is offered Install WSL, then Restart now; and Windows
+// with WSL chooses a drive with room for a new workspace: the start
 // screen's own page (ui/) in headless Chrome with a stand-in for the app
 // (ui/desktop.js), driven with real mouse events over the DevTools protocol.
 // No dependencies beyond Node (22 or later, for its WebSocket) and a Chrome
@@ -161,6 +162,53 @@ async function wslStep(status, detail) {
   return { ...shown, calls: await run('window.calls') }
 }
 
+// Windows with WSL: New workspace offers the computer's drives (local::DriveChoice).
+const drivesState = (drives, suggested) => ({
+  screen: 'workspaces', busy: false, account: { name: 'Sam Example', email: 'sam@example.com' },
+  workspaces: [], localAvailable: true, localSizes: null, localError: null, local: [],
+  localDrives: { needsGib: 16, drives, suggested },
+})
+
+// Opens New workspace on `state`, presses each of `presses` (drive names, or
+// 'Create'), and says what the form showed and asked of the app.
+async function driveForm(state, presses) {
+  await tab('Emulation.setDeviceMetricsOverride', { width: 600, height: 700, deviceScaleFactor: 2, mobile: false })
+  await tab('Page.navigate', { url: page })
+  await run(`new Promise((resolve) => { const ready = () => window.push ? resolve() : setTimeout(ready, 20); ready() })`)
+  await run(`window.push(${JSON.stringify(state)})`)
+  await settle()
+  const press = async (selector) => {
+    const point = await run(`(() => {
+      const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
+      return [box.x + box.width / 2, box.y + box.height / 2]
+    })()`)
+    await mouse('mouseMoved', point)
+    await mouse('mousePressed', point)
+    await mouse('mouseReleased', point)
+    await settle()
+  }
+  await press('#new-local')
+  for (const name of presses) {
+    if (name === 'Create') await press('#new-local-create')
+    else await press(`#new-local-drives .drive:nth-child(${state.localDrives.drives.findIndex((drive) => drive.name === name) + 1})`)
+  }
+  const shown = await run(`(() => ({
+    chosen: [...document.querySelectorAll('#new-local-drives .drive[aria-checked="true"] .drive-name')].map((name) => name.textContent),
+    disabled: [...document.querySelectorAll('#new-local-drives .drive:disabled .drive-name')].map((name) => name.textContent),
+    create: !document.getElementById('new-local-create').disabled,
+    none: document.getElementById('new-local-drives-none').hidden ? null : document.getElementById('new-local-drives-none-text').textContent,
+  }))()`)
+  if (process.env.OUT) {
+    await run(`document.getElementById('local').scrollIntoView()`)
+    await settle()
+    const { data } = await tab('Page.captureScreenshot', { format: 'png' })
+    fs.mkdirSync(process.env.OUT, { recursive: true })
+    fs.writeFileSync(path.join(process.env.OUT, `drives-${presses.join('-') || 'open'}-${state.localDrives.suggested || 'none'}.png`), Buffer.from(data, 'base64'))
+  }
+  const calls = (await run('window.calls')).filter(([name]) => name === 'createLocal').map(([, , , drive]) => drive)
+  return { ...shown, calls }
+}
+
 const failures = []
 const check = (what, actual, expected) => {
   try {
@@ -213,6 +261,21 @@ try {
   const unfinished = await wslStep('unfinished', 'There is not enough space on the disk.')
   check('WSL still not ready after the restart shows what its installer last said and offers Try again',
     [unfinished.detail, unfinished.button, unfinished.calls], ['There is not enough space on the disk.', 'Try again', [['wsl', 'install']]])
+
+  // Windows with WSL: New workspace chooses a drive, and only one with room.
+  const drives = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 120, enough: true },
+    { name: 'E:', freeGib: 400, enough: true }]
+  const opened = await driveForm(drivesState(drives, 'D:'), [])
+  check('New workspace starts on the suggested drive, with a full drive greyed out',
+    [opened.chosen, opened.disabled, opened.create, opened.none], [['D:'], ['C:'], true, null])
+  const onE = await driveForm(drivesState(drives, 'D:'), ['C:', 'E:', 'Create'])
+  check('A full drive can\u2019t be chosen; another can, and Create makes the workspace there',
+    onE.calls, ['E:'])
+  const full = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 9, enough: false }]
+  const noRoom = await driveForm(drivesState(full, null), ['Create'])
+  check('With no drive that has room, nothing is chosen, Create can\u2019t be pressed, and the form says why',
+    [noRoom.chosen, noRoom.create, noRoom.calls, noRoom.none],
+    [[], false, [], 'No drive has the 16 GB free a workspace needs. Free up space on one (Settings \u203a System \u203a Storage).'])
 } finally {
   socket.close()
   // Its profile goes once Chrome has stopped writing to it.
