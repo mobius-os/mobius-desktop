@@ -50,12 +50,30 @@
         </div>
         <button id="new-local" class="ghost" type="button">New workspace</button>
       </div>
-      <div id="wsl-setup" class="wsl-setup" hidden aria-live="polite">
-        <p id="wsl-setup-text" class="wsl-setup-text"></p>
-        <p id="wsl-setup-detail" class="wsl-setup-detail" hidden></p>
+      <div id="wsl-setup" class="wsl-setup" hidden>
+        <ol id="wsl-steps" class="wizard-steps" aria-label="Setting up WSL">
+          <li>Check this PC</li>
+          <li>Choose a drive</li>
+          <li>Install</li>
+          <li>Restart</li>
+        </ol>
+        <div aria-live="polite">
+          <p id="wsl-setup-text" class="wsl-setup-text"></p>
+          <p id="wsl-setup-detail" class="wsl-setup-detail" hidden></p>
+        </div>
         <div id="wsl-setup-progress" class="steps" hidden><span class="step current"></span></div>
-        <button id="wsl-setup-button" class="primary small" type="button" hidden></button>
-        <p id="wsl-setup-space" class="hint" hidden></p>
+        <ul id="wsl-checks" class="checks" aria-label="This PC" hidden></ul>
+        <div id="wsl-drive-section" class="drive-section" hidden>
+          <span id="wsl-drives-label" class="field-label">Drive for workspaces</span>
+          <div id="wsl-drives" class="drives" role="radiogroup" aria-labelledby="wsl-drives-label"></div>
+          <p id="wsl-drives-none" class="drives-none" hidden></p>
+          <p class="hint">WSL itself always goes on Windows’ own drive, about 1 GB. Your workspaces, their Linux download and WSL’s swap file go on the drive you pick.</p>
+        </div>
+        <div class="wsl-actions">
+          <button id="wsl-setup-button" class="primary small" type="button" hidden></button>
+          <button id="wsl-remove" class="ghost small" type="button" hidden>Remove WSL and start over</button>
+          <button id="wsl-check" class="link" type="button" hidden>Check again</button>
+        </div>
         <p id="wsl-setup-hint" class="hint" hidden></p>
       </div>
       <form id="new-local-form" class="new-local" hidden>

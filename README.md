@@ -68,17 +68,33 @@ workspace (`wsl.rs`), imported from Debian 13's root filesystem (the official Do
 layer, downloaded from Docker Hub on the first New workspace and checked against its digest).
 `engine.rs` picks Lima or WSL; the rest of `local/` is the same on both.
 
-- Needs WSL from the Microsoft Store. Without it the section offers **Install WSL**: Windows
-  asks for permission, then the app runs `wsl --install --no-distribution` as administrator
-  with no window (`wsl.rs` `install`) and offers **Restart now**. A No in Windows' prompt
-  changes nothing and offers it again; a failure says why in WSL's words, with the manual
-  routes (Windows features and the Store, or the same command in PowerShell).
-- New workspace lists the computer's own drives with their free space; a drive with less than
-  16 GB free can't be chosen, and the app checks again as it creates. On the drive holding the
-  app's data the machine goes there, on any other in `<drive>:\Mobius workspaces\m-<id>`, with
-  the Linux download beside it. The WSL card shows Windows' own drive's free space (WSL always
-  goes there) and holds Install WSL back while it's short; the start screen asks for the space
-  again every few seconds while it matters, and when its window comes back.
+- Needs WSL from the Microsoft Store. Until it works, the section is a setup wizard
+  (`setup.rs`) in four steps: **Check this PC**, **Choose a drive**, **Install**, **Restart**.
+  - The check asks Windows, without administrator rights (PowerShell, no window): its build
+    (19041 or later), virtualization (a running hypervisor, or the firmware setting), Virtual
+    Machine Platform, a pending restart, Windows' own drive's free space, and whether the WSL
+    program answers. It shows them as a checklist with a plain diagnosis: not installed, partly
+    installed (and which part is missing), a restart pending, ready, or something only the
+    person can fix (an old Windows, virtualization off in the firmware) with what to do.
+  - **Install WSL** (or **Finish installing WSL** for a partial install) needs about 4 GB free
+    on Windows' own drive, where WSL always goes, and a drive with 16 GB free for workspaces,
+    picked from the computer's drives. Windows asks for permission, then the app runs
+    `wsl --install --no-distribution` as administrator with no window (`wsl.rs` `install`).
+    Workspaces and the Linux download go on the chosen drive, and so does WSL's swap file
+    (`swapfile=` in `%USERPROFILE%\.wslconfig`, unless it's already set there).
+  - **Remove WSL and start over**, offered while something of WSL is there but not working,
+    asks first, then (as administrator) shuts WSL down, runs `wsl --uninstall` and turns off
+    Virtual Machine Platform and the Windows Subsystem for Linux feature; Windows then needs a
+    restart. Distributions' files stay on disk.
+  - **Restart now** follows an install or a removal. WSL ready without a restart offers
+    **Reopen Möbius**. A No in Windows' prompt changes nothing; a failure says why in WSL's
+    words, with the manual routes (Windows features and the Store, or the same command in
+    PowerShell). **Check again** asks Windows once more.
+- New workspace lists the computer's own drives with their free space, starting on the one
+  chosen in the setup; a drive with less than 16 GB free can't be chosen, and the app checks
+  again as it creates. On the drive holding the app's data the machine goes there, on any other
+  in `<drive>:\Mobius workspaces\m-<id>`, with the Linux download beside it. The start screen
+  asks for the space again every few seconds while it matters, and when its window comes back.
 - Processors and memory are WSL's own, shared by all its distributions (`.wslconfig`), so
   the form doesn't ask for them and there's no Resize; the disk grows as it fills.
 - All WSL distributions share one Linux VM and its network, where two Dockers would undo

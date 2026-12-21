@@ -16,6 +16,7 @@
 pub mod engine;
 pub mod lima;
 pub mod machine;
+pub mod setup;
 pub mod wsl;
 
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
@@ -217,130 +218,11 @@ enum Phase {
     Notice(String),
 }
 
-/// Adding WSL from the start screen (Windows), and how far it got.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WslSetup {
-    /// Offered; `declined` once the person said No in Windows' prompt.
-    Offered { declined: bool },
-    Installing,
-    /// Added: Windows must restart before WSL runs. `failed` says why the
-    /// app's Restart now didn't.
-    Restart { failed: Option<String> },
-    /// It didn't finish, in WSL's words.
-    Failed(String),
-    /// An install that said it ended well, and WSL still isn't ready after
-    /// the restart: what its installer last said.
-    Unfinished(String),
-}
-
-impl WslSetup {
-    /// Where adding WSL stands when the app opens without it: after an
-    /// install that didn't take, or not tried yet.
-    fn on_opening(wsl: &wsl::Wsl) -> Self {
-        match wsl.last_install() {
-            Some(said) => WslSetup::Unfinished(said),
-            None => WslSetup::Offered { declined: false },
-        }
-    }
-
-    /// What the card shows, with Windows' drive's free space as just measured
-    /// (`space`): while Install WSL could begin, too little of it is said
-    /// first and holds Install WSL back ("low-disk").
-    fn view(&self, space: Option<WslSpace>) -> WslSetupView {
-        let space = space.filter(|_| self.may_install());
-        if let Some(short) = space.as_ref().filter(|space| !space.enough) {
-            let detail = format!(
-                "WSL installs on {}, Windows' own drive, and needs about {} GB free there. It has {} GB.",
-                short.drive, short.needs_gib, short.free_gib
-            );
-            return WslSetupView { status: "low-disk", detail: Some(detail), space };
-        }
-        let (status, detail) = match self {
-            WslSetup::Offered { declined: false } => ("offered", None),
-            WslSetup::Offered { declined: true } => ("declined", None),
-            WslSetup::Installing => ("installing", None),
-            WslSetup::Restart { failed } => ("restart", failed.clone()),
-            WslSetup::Failed(reason) => ("failed", Some(reason.clone())),
-            WslSetup::Unfinished(said) => ("unfinished", Some(said.clone())),
-        };
-        WslSetupView { status, detail, space }
-    }
-
-    /// Whether Install WSL may begin: not while it runs, nor once it's done.
-    fn may_install(&self) -> bool {
-        matches!(self, WslSetup::Offered { .. } | WslSetup::Failed(_) | WslSetup::Unfinished(_))
-    }
-
-    /// What it is once the installer ends.
-    fn after_install(result: Result<(), wsl::InstallError>) -> Self {
-        match result {
-            Ok(()) => WslSetup::Restart { failed: None },
-            Err(wsl::InstallError::Declined) => WslSetup::Offered { declined: true },
-            Err(wsl::InstallError::Failed(reason)) => WslSetup::Failed(reason),
-        }
-    }
-}
-
-/// What the start screen shows of adding WSL (ui/launcher.js).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct WslSetupView {
-    /// "offered" | "declined" | "installing" | "restart" | "failed" | "low-disk" | "unfinished"
-    pub status: &'static str,
-    /// Why it failed or isn't ready (the installer's words, or the free space
-    /// short), or why Restart now didn't restart.
-    pub detail: Option<String>,
-    /// Windows' drive's free space, while Install WSL could begin.
-    pub space: Option<WslSpace>,
-}
-
-/// The free space on Windows' drive, where WSL always installs, measured
-/// each time the start screen is given its state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WslSpace {
-    pub drive: String,
-    pub free_gib: u64,
-    pub needs_gib: u64,
-    /// Whether it has what WSL needs (`wsl::NEEDS_FREE_GIB`); Install WSL waits otherwise.
-    pub enough: bool,
-}
-
-impl WslSpace {
-    /// None where the free space can't be told (not on Windows).
-    fn of(free_gib: Option<u64>, drive: String) -> Option<Self> {
-        free_gib.map(|free_gib| WslSpace {
-            drive,
-            free_gib,
-            needs_gib: wsl::NEEDS_FREE_GIB,
-            enough: free_gib >= wsl::NEEDS_FREE_GIB,
-        })
-    }
-
-    fn measured(wsl: &wsl::Wsl) -> Option<Self> {
-        Self::of(wsl.free_gib(), wsl.drive())
-    }
-}
-
-struct AddingWsl {
-    wsl: wsl::Wsl,
-    state: Mutex<WslSetup>,
-}
-
-impl AddingWsl {
-    fn new(wsl: wsl::Wsl) -> Self {
-        Self { state: Mutex::new(WslSetup::on_opening(&wsl)), wsl }
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, WslSetup> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
 pub struct Hosting {
-    /// None where the app can't host workspaces (see `hosting_engine`).
+    /// None where the app can't host workspaces (see `Hosting::new`).
     engine: Option<Engine>,
-    /// Windows without WSL: adding it from the start screen.
-    adding_wsl: Option<AddingWsl>,
+    /// Windows: setting WSL up from the start screen, and checking it works.
+    wsl_setup: Option<setup::Setup>,
     phases: Mutex<HashMap<String, Phase>>,
     machines: Mutex<Inventory>,
     /// What is known of each running workspace's owner, by workspace id.
@@ -428,17 +310,21 @@ pub struct OpenTicket {
 }
 
 impl Hosting {
+    /// Lima on a Mac; on Windows WSL once its program answers, with the
+    /// setup wizard checking the rest in the background (`spawn_check_wsl`).
     pub fn new(app: &AppHandle) -> Self {
-        match hosting_engine(app) {
-            Ok(engine) => Self::with(Some(engine)),
-            Err(missing) => Self { adding_wsl: missing.map(AddingWsl::new), ..Self::with(None) },
-        }
+        let wsl = if cfg!(all(windows, target_arch = "x86_64")) { windows_wsl(app) } else { None };
+        let engine = match &wsl {
+            Some(wsl) => wsl.installed().then(|| Engine::Wsl(wsl.clone())),
+            None => hosting_lima(app).map(Engine::Lima),
+        };
+        Self { wsl_setup: wsl.map(setup::Setup::new), ..Self::with(engine) }
     }
 
     fn with(engine: Option<Engine>) -> Self {
         Self {
             engine,
-            adding_wsl: None,
+            wsl_setup: None,
             phases: Mutex::default(),
             machines: Mutex::default(),
             setup: Mutex::default(),
@@ -452,11 +338,6 @@ impl Hosting {
         self.engine.is_some()
     }
 
-    /// Where this computer could host workspaces once WSL is added: how far
-    /// adding it from the start screen got. None where it can host, or never could.
-    pub fn wsl_setup(&self) -> Option<WslSetupView> {
-        self.adding_wsl.as_ref().map(|adding| adding.state().view(WslSpace::measured(&adding.wsl)))
-    }
 
     /// Whether workspaces here are given a size, and can be resized (not on WSL).
     pub fn sizes(&self) -> bool {
@@ -600,21 +481,6 @@ impl Hosting {
 /// Lima's Apple virtualization (vmType vz) and Rosetta for Linux need macOS 13.
 const MACOS_MIN: u32 = 13;
 
-/// What hosts workspaces here: Lima on a Mac, WSL on Windows. Err(None)
-/// where this computer can't (an Intel Mac, Linux), Err(Some(wsl)) where it
-/// could once WSL is added (the start screen offers to).
-fn hosting_engine(app: &AppHandle) -> Result<Engine, Option<wsl::Wsl>> {
-    if cfg!(all(windows, target_arch = "x86_64")) {
-        let wsl = windows_wsl(app).ok_or(None)?;
-        if !wsl.installed() {
-            return Err(Some(wsl));
-        }
-        wsl.forget_install();
-        return Ok(Engine::Wsl(wsl));
-    }
-    hosting_lima(app).map(Engine::Lima).ok_or(None)
-}
-
 /// 64-bit Intel and AMD Windows hosts with WSL from the Microsoft Store.
 /// Machines and the Linux download live in the app's local data folder.
 fn windows_wsl(app: &AppHandle) -> Option<wsl::Wsl> {
@@ -624,51 +490,135 @@ fn windows_wsl(app: &AppHandle) -> Option<wsl::Wsl> {
 }
 
 /// The start screen asks for the free space again (every few seconds while
-/// it's short, or a drive is being chosen, and when its window comes back):
-/// it's measured as the state is given.
+/// it decides something, and when its window comes back): it's measured as
+/// the state is given.
 pub fn recheck_space(app: &AppHandle) {
     changed(app);
 }
 
-/// Install WSL on the start screen: wsl.exe's installer, after Windows asks
-/// the person, in the background. Windows restarts before it's used, so this
-/// run of the app keeps offering no New workspace.
-pub fn spawn_install_wsl(app: &AppHandle) {
-    let Some(adding) = hosting(app).inner().adding_wsl.as_ref() else { return };
-    {
-        let mut state = adding.state();
-        if !state.may_install() {
-            return;
-        }
-        // A full disk makes WSL's installer fail, sometimes while saying it
-        // succeeded: the card holds Install WSL back while space is short,
-        // and the space is measured once more here, as it may have run out.
-        if WslSpace::measured(&adding.wsl).is_some_and(|space| !space.enough) {
-            drop(state);
+/// Where the person keeps workspaces on Windows: the drive chosen in the WSL
+/// setup, which New workspace starts on while it has room.
+const WSL_DRIVE: &str = "wslDrive";
+
+/// What the start screen shows of setting WSL up; None where there's
+/// nothing to set up (a Mac, or WSL ready and in use).
+pub fn wsl_setup_view(app: &AppHandle) -> Option<setup::SetupView> {
+    let hosting = hosting(app).inner();
+    let setup = hosting.wsl_setup.as_ref()?;
+    let drives = choice_of(&setup.wsl().drives(), &preferred_drives(app));
+    setup.view(hosting.engine.is_some(), setup.wsl().free_gib(), Some(drives))
+}
+
+/// The drives a choice starts on, in order: the one chosen in the WSL setup,
+/// then the app's own.
+fn preferred_drives(app: &AppHandle) -> Vec<String> {
+    let chosen: Option<String> = desktop(app).lock().store.get(WSL_DRIVE);
+    let app_drive = std::env::current_exe().ok().and_then(|exe| wsl::drive_name(&exe));
+    chosen.into_iter().chain(app_drive).collect()
+}
+
+/// Checks this PC for WSL in the background (at start, after an install,
+/// removal or Check again).
+pub fn spawn_check_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    if !setup.begin_check() {
+        return;
+    }
+    changed(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { check_wsl(&app).await });
+}
+
+async fn check_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    let wsl = setup.wsl().clone();
+    let probe = tauri::async_runtime::spawn_blocking(move || wsl.probe()).await.unwrap_or_default();
+    setup.checked(probe);
+    changed(app);
+}
+
+/// Installs WSL, or finishes a partial install, after Windows asks the
+/// person; workspaces go on `drive`, which must have room, and WSL's swap
+/// file too. A check follows, which usually finds a restart is next.
+pub fn spawn_install_wsl(app: &AppHandle, drive: Option<String>) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    let base = match place_on(&setup.wsl().drives(), drive.as_deref()) {
+        Ok(base) => base,
+        Err(reason) => {
+            setup.failed(reason);
             changed(app);
             return;
         }
-        *state = WslSetup::Installing;
+    };
+    if !setup.begin_install() {
+        changed(app);
+        return;
     }
-    let wsl = adding.wsl.clone();
+    desktop(app).lock().store.set(WSL_DRIVE, drive);
     changed(app);
+    let config = app.path().home_dir().ok().map(|home| home.join(".wslconfig"));
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(move || wsl.install())
-            .await
-            .unwrap_or_else(|error| Err(wsl::InstallError::Failed(error.to_string())));
-        if let Some(adding) = hosting(&app).adding_wsl.as_ref() {
-            *adding.state() = WslSetup::after_install(result);
-        }
-        changed(&app);
+        let Some(setup) = hosting(&app).inner().wsl_setup.as_ref() else { return };
+        let wsl = setup.wsl().clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let result = wsl.install();
+            // Not on Windows' own drive: WSL's swap file goes there too. A
+            // swap file left in Temp isn't a reason to fail the install.
+            if result.is_ok() && wsl::drive_name(&base).is_some_and(|drive| drive != wsl.drive()) {
+                if let Some(config) = config {
+                    let _ = wsl::Wsl::put_swap_file(&config, &base);
+                }
+            }
+            result
+        })
+        .await
+        .unwrap_or_else(|error| Err(wsl::InstallError::Failed(error.to_string())));
+        setup.ended(result);
+        check_wsl(&app).await;
     });
 }
 
-/// Restart now, once WSL is added. Programs with unsaved work may still hold
-/// Windows up, as when restarting from the Start menu.
+/// Remove WSL and start over: asked first, in a dialog of the app's own.
+pub fn confirm_remove_wsl(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let handle = app.clone();
+    let mut dialog = app
+        .dialog()
+        .message("This uninstalls the WSL program and turns off Virtual Machine Platform and the Windows Subsystem for Linux feature, then Windows needs a restart. Other Linux distributions on this PC, and apps that use WSL such as Docker Desktop, stop working until WSL is installed again; their files stay on disk. Workspaces on this computer can't run until then either.")
+        .title("Remove WSL and start over?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Remove WSL".into(), "Cancel".into()));
+    if let Some(window) = app.get_window(app::MAIN_WINDOW) {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(move |confirmed| {
+        if confirmed {
+            tauri::async_runtime::spawn(async move { remove_wsl(&handle).await });
+        }
+    });
+}
+
+async fn remove_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    if !setup.begin_remove() {
+        changed(app);
+        return;
+    }
+    changed(app);
+    let wsl = setup.wsl().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || wsl.remove())
+        .await
+        .unwrap_or_else(|error| Err(wsl::InstallError::Failed(error.to_string())));
+    setup.ended(result);
+    check_wsl(app).await;
+}
+
+/// Restart now, while Windows waits for one to finish WSL. Programs with
+/// unsaved work may still hold Windows up, as from the Start menu.
 pub fn spawn_restart_for_wsl(app: &AppHandle) {
-    let Some(adding) = hosting(app).inner().adding_wsl.as_ref() else { return };
-    if !matches!(*adding.state(), WslSetup::Restart { .. }) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    if !setup.awaits_restart() {
         return;
     }
     let app = app.clone();
@@ -676,11 +626,19 @@ pub fn spawn_restart_for_wsl(app: &AppHandle) {
         let result = tauri::async_runtime::spawn_blocking(wsl::restart_windows)
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
-        if let (Err(reason), Some(adding)) = (result, hosting(&app).adding_wsl.as_ref()) {
-            *adding.state() = WslSetup::Restart { failed: Some(reason) };
+        if let (Err(reason), Some(setup)) = (result, hosting(&app).inner().wsl_setup.as_ref()) {
+            setup.failed(reason);
             changed(&app);
         }
     });
+}
+
+/// Reopens the app once WSL is ready without a restart: this run decided at
+/// its start that it couldn't host workspaces.
+pub fn reopen_for_wsl(app: &AppHandle) {
+    if wsl_setup_view(app).is_some_and(|view| view.step == "ready") {
+        app.restart();
+    }
 }
 
 /// Apple silicon Macs on macOS 13 or later, with the app's own Lima.
@@ -1162,18 +1120,16 @@ pub struct DriveView {
 
 pub fn drive_choice(app: &AppHandle) -> Option<DriveChoice> {
     let drives = hosting(app).engine.as_ref()?.drives()?;
-    let app_drive = std::env::current_exe().ok().and_then(|exe| wsl::drive_name(&exe));
-    Some(choice_of(&drives, app_drive.as_deref()))
+    Some(choice_of(&drives, &preferred_drives(app)))
 }
 
-/// Each drive with whether it has room, starting on the app's own drive when
-/// it does, or else on the one with the most free space that does.
-fn choice_of(drives: &[wsl::Drive], app_drive: Option<&str>) -> DriveChoice {
+/// Each drive with whether it has room, starting on the first of
+/// `preferred` that has, or else on the one with the most free space that does.
+fn choice_of(drives: &[wsl::Drive], preferred: &[String]) -> DriveChoice {
     let roomy = |drive: &&wsl::Drive| drive.free_gib >= u64::from(machine::MIN_DISK_GIB);
-    let suggested = drives
+    let suggested = preferred
         .iter()
-        .filter(roomy)
-        .find(|drive| app_drive.is_some_and(|name| name.eq_ignore_ascii_case(&drive.name)))
+        .find_map(|name| drives.iter().filter(roomy).find(|drive| name.eq_ignore_ascii_case(&drive.name)))
         .or_else(|| drives.iter().filter(roomy).max_by_key(|drive| drive.free_gib))
         .map(|drive| drive.name.clone());
     DriveChoice {
@@ -1666,15 +1622,15 @@ mod tests {
     #[test]
     fn the_form_starts_on_the_apps_drive_when_it_has_room_or_else_the_roomiest() {
         let drives = [drive("C:", 3), drive("D:", 120), drive("E:", 400)];
-        let on_d = choice_of(&drives, Some("D:"));
+        let on_d = choice_of(&drives, &["D:".into()]);
         assert_eq!(on_d.suggested.as_deref(), Some("D:"));
         assert_eq!(on_d.needs_gib, machine::MIN_DISK_GIB);
         let enough: Vec<bool> = on_d.drives.iter().map(|drive| drive.enough).collect();
         assert_eq!(enough, [false, true, true]);
         // The app's drive is full: the roomiest drive with room.
-        assert_eq!(choice_of(&drives, Some("C:")).suggested.as_deref(), Some("E:"));
+        assert_eq!(choice_of(&drives, &["C:".into()]).suggested.as_deref(), Some("E:"));
         // No drive has room: none to start on.
-        assert_eq!(choice_of(&[drive("C:", 3), drive("D:", 15)], Some("D:")).suggested, None);
+        assert_eq!(choice_of(&[drive("C:", 3), drive("D:", 15)], &["D:".into()]).suggested, None);
     }
 
     #[test]
@@ -1690,71 +1646,6 @@ mod tests {
         );
         assert_eq!(place_on(&drives, Some("F:")), Err("F: isn't there any more. Choose another drive.".into()));
         assert_eq!(place_on(&drives, None), Err("Choose a drive for it.".into()));
-    }
-
-    #[test]
-    fn the_space_wsl_needs_is_shown_as_measured_and_too_little_holds_install_back() {
-        let offered = WslSetup::Offered { declined: false };
-        let roomy = WslSpace::of(Some(37), "C:".into());
-        let shown = offered.view(roomy.clone());
-        assert_eq!((shown.status, shown.space), ("offered", roomy));
-        let short = WslSpace::of(Some(1), "C:".into());
-        assert_eq!(short.as_ref().map(|space| space.enough), Some(false));
-        assert_eq!(
-            offered.view(short.clone()),
-            WslSetupView {
-                status: "low-disk",
-                detail: Some(format!(
-                    "WSL installs on C:, Windows' own drive, and needs about {} GB free there. It has 1 GB.",
-                    wsl::NEEDS_FREE_GIB
-                )),
-                space: short.clone(),
-            }
-        );
-        // Freed space shows at the next measure: the offer is back.
-        assert_eq!(offered.view(WslSpace::of(Some(wsl::NEEDS_FREE_GIB), "C:".into())).status, "offered");
-        // Once it's installing or installed, the space no longer matters.
-        assert_eq!(WslSetup::Installing.view(short.clone()), WslSetupView { status: "installing", detail: None, space: None });
-        assert_eq!(WslSetup::Restart { failed: None }.view(short).status, "restart");
-        // Where it can't be told, nothing is held back.
-        assert_eq!(offered.view(None).status, "offered");
-    }
-
-    #[test]
-    fn wsl_still_not_ready_after_an_install_says_what_its_installer_said() {
-        let dir = std::env::temp_dir().join(format!("mobius-wsl-on-opening-{}", std::process::id()));
-        let wsl = wsl::Wsl::new(PathBuf::from("wsl.exe"), dir.join("machines"), dir.join("cache"));
-        assert_eq!(WslSetup::on_opening(&wsl), WslSetup::Offered { declined: false });
-        std::fs::create_dir_all(dir.join("cache")).unwrap();
-        std::fs::write(dir.join("cache").join("wsl-install.log"), "There is not enough space on the disk.\n").unwrap();
-        let unfinished = WslSetup::on_opening(&wsl);
-        assert_eq!(unfinished.view(None), WslSetupView { status: "unfinished", detail: Some("There is not enough space on the disk.".into()), space: None });
-        assert!(unfinished.may_install());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn installing_wsl_goes_from_the_offer_to_a_restart() {
-        let offered = WslSetup::Offered { declined: false };
-        assert_eq!(offered.view(None), WslSetupView { status: "offered", detail: None, space: None });
-        assert!(offered.may_install());
-        // Running, or done and waiting for Windows to restart: no second install.
-        assert!(!WslSetup::Installing.may_install());
-        let installed = WslSetup::after_install(Ok(()));
-        assert_eq!(installed, WslSetup::Restart { failed: None });
-        assert!(!installed.may_install());
-    }
-
-    #[test]
-    fn a_no_in_windows_prompt_offers_it_again_and_a_failure_says_why() {
-        let declined = WslSetup::after_install(Err(wsl::InstallError::Declined));
-        assert_eq!(declined.view(None).status, "declined");
-        assert!(declined.may_install());
-        let failed = WslSetup::after_install(Err(wsl::InstallError::Failed("No internet.".into())));
-        assert_eq!(failed.view(None), WslSetupView { status: "failed", detail: Some("No internet.".into()), space: None });
-        assert!(failed.may_install());
-        let unrestarted = WslSetup::Restart { failed: Some("Windows didn't restart.".into()) };
-        assert_eq!(unrestarted.view(None).detail.as_deref(), Some("Windows didn't restart."));
     }
 
     #[test]

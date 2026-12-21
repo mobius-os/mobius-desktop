@@ -145,8 +145,9 @@ impl Wsl {
         let said = std::fs::read(&log).map(|bytes| decode(&bytes)).unwrap_or_default();
         match code {
             // Its words are kept: when WSL still isn't ready after the restart,
-            // they are what's known of why (`last_install`).
-            Ok(0) => Ok(()),
+            // they are what's known of why (`last_install`). 3010 is Windows'
+            // "done, restart to finish".
+            Ok(0 | 3010) => Ok(()),
             result => {
                 let _ = std::fs::remove_file(&log);
                 Err(match result {
@@ -159,6 +160,65 @@ impl Wsl {
 
     fn install_log(&self) -> PathBuf {
         self.cache.join("wsl-install.log")
+    }
+
+    /// Removes WSL to start over, as administrator once the person allows it:
+    /// stops it, uninstalls the WSL program and turns off Virtual Machine
+    /// Platform and the Windows Subsystem for Linux feature. Distributions'
+    /// files stay on disk. Windows must restart afterwards; what's left is
+    /// told by the next `probe`, so its exit code isn't relied on.
+    pub fn remove(&self) -> Result<(), InstallError> {
+        std::fs::create_dir_all(&self.cache).map_err(|error| InstallError::Failed(error.to_string()))?;
+        let log = self.cache.join("wsl-remove.log");
+        let _ = std::fs::remove_file(&log);
+        let dism = self.wsl.with_file_name("dism.exe");
+        let result = elevated::run_hidden(&remove_command_line(&self.wsl, &dism, &log)).map(|_| ());
+        let _ = std::fs::remove_file(self.install_log());
+        result
+    }
+
+    /// What this PC has of what WSL needs, asked without administrator rights:
+    /// Windows' build, Virtual Machine Platform and the Windows Subsystem for
+    /// Linux feature, virtualization, a pending restart (PowerShell, no
+    /// window), and whether the WSL program answers. Takes a second or two.
+    pub fn probe(&self) -> Probe {
+        let mut probe = self.ask_windows().unwrap_or_default();
+        probe.program = self.installed();
+        probe.system_free_gib = self.free_gib();
+        probe
+    }
+
+    fn ask_windows(&self) -> Option<Probe> {
+        let powershell = self.wsl.with_file_name("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let script: Vec<u8> = PROBE.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+        let mut command = Command::new(powershell);
+        command
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+        let mut child = command.spawn().ok()?;
+        let stdout = drain(child.stdout.take());
+        wait_within(&mut child, Duration::from_secs(60)).ok()?;
+        parse_probe(&decode(&stdout.join().ok()?))
+    }
+
+    /// Puts WSL's swap file on the drive the person chose (`base`, a
+    /// `Drive`'s) in their WSL settings (`config`, %USERPROFILE%\.wslconfig),
+    /// unless they already chose one: by default it sits in Temp on Windows'
+    /// own drive, where it can take a quarter of the computer's memory.
+    pub fn put_swap_file(config: &Path, base: &Path) -> Result<(), String> {
+        let text = match std::fs::read_to_string(config) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("Couldn't read WSL's settings: {error}")),
+        };
+        let Some(changed) = with_swap_file(&text, &base.join("wsl-swap.vhdx")) else { return Ok(()) };
+        std::fs::create_dir_all(base).map_err(|error| format!("Couldn't make a folder for WSL's swap file: {error}"))?;
+        std::fs::write(config, changed).map_err(|error| format!("Couldn't save WSL's settings: {error}"))
     }
 
     /// What the last Install WSL that ended well said, while WSL still isn't
@@ -492,6 +552,95 @@ fn install_command_line(wsl: &Path, log: &Path) -> String {
     )
 }
 
+/// What cmd.exe runs as administrator to remove WSL, each step whatever the
+/// one before it said, all of it into `log`.
+fn remove_command_line(wsl: &Path, dism: &Path, log: &Path) -> String {
+    let (wsl, dism) = (wsl.display(), dism.display());
+    format!(
+        "/d /s /c \"(set WSL_UTF8=1& \"{wsl}\" --shutdown & \"{wsl}\" --uninstall & \"{dism}\" /online /disable-feature /featurename:VirtualMachinePlatform /norestart & \"{dism}\" /online /disable-feature /featurename:Microsoft-Windows-Subsystem-Linux /norestart) > \"{}\" 2>&1\"",
+        log.display()
+    )
+}
+
+/// What PowerShell is asked (`Wsl::probe`): CIM answers without
+/// administrator rights. Optional features' InstallState is 1 when on, 2 when
+/// off, 3 when absent.
+const PROBE: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+function State($name) { (Get-CimInstance Win32_OptionalFeature -Filter "Name='$name'").InstallState }
+[pscustomobject]@{
+  build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
+  vmp = State 'VirtualMachinePlatform'
+  wslFeature = State 'Microsoft-Windows-Subsystem-Linux'
+  hypervisor = (Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+  firmware = (Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled
+  restart = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+} | ConvertTo-Json -Compress"#;
+
+/// What this PC has of what WSL needs (`Wsl::probe`); None where it couldn't be told.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Probe {
+    pub build: Option<u32>,
+    /// Virtual Machine Platform's InstallState: 1 on, 2 off, 3 absent.
+    pub vmp: Option<u32>,
+    /// The Windows Subsystem for Linux feature's InstallState (the older,
+    /// built-in WSL; the WSL program doesn't need it).
+    pub wsl_feature: Option<u32>,
+    /// A hypervisor already runs (then the firmware's answer reads false).
+    pub hypervisor: Option<bool>,
+    /// Virtualization is turned on in the PC's firmware.
+    pub firmware: Option<bool>,
+    /// Windows waits for a restart to finish turning features on or off.
+    pub restart: Option<bool>,
+    /// The WSL program answers (`wsl --version`).
+    #[serde(skip)]
+    pub program: bool,
+    /// Free space on Windows' own drive, where WSL installs.
+    #[serde(skip)]
+    pub system_free_gib: Option<u64>,
+}
+
+/// PowerShell's answer: its last line, as JSON. A build of 0 is one it
+/// couldn't read.
+fn parse_probe(said: &str) -> Option<Probe> {
+    let line = said.lines().rev().find(|line| line.trim_start().starts_with('{'))?;
+    let mut probe: Probe = serde_json::from_str(line.trim()).ok()?;
+    probe.build = probe.build.filter(|build| *build > 0);
+    Some(probe)
+}
+
+/// WSL's settings with its swap file at `swap`, or None when they already
+/// say where it goes. The path is written with each backslash doubled, as
+/// WSL's settings read them.
+fn with_swap_file(config: &str, swap: &Path) -> Option<String> {
+    let mut in_wsl2 = false;
+    let mut wsl2_at = None;
+    for (index, line) in config.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_wsl2 = line.eq_ignore_ascii_case("[wsl2]");
+            if in_wsl2 {
+                wsl2_at = Some(index);
+            }
+        } else if in_wsl2 && line.split('=').next().is_some_and(|key| key.trim().eq_ignore_ascii_case("swapfile")) {
+            return None;
+        }
+    }
+    let setting = format!("swapfile={}", swap.display().to_string().replace('\\', "\\\\"));
+    let mut lines: Vec<String> = config.lines().map(str::to_string).collect();
+    match wsl2_at {
+        Some(index) => lines.insert(index + 1, setting),
+        None => {
+            if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[wsl2]".into());
+            lines.push(setting);
+        }
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
 /// The installer's last words, or its exit code when it left none.
 fn install_failure(said: &str, code: u32) -> String {
     last_line(said).unwrap_or_else(|| format!("WSL's installer stopped with code {code:#x}."))
@@ -811,6 +960,49 @@ mod tests {
         let d = Drive::on(Path::new(r"D:\"), 120, home);
         assert_eq!((d.name.as_str(), d.free_gib), ("D:", 120));
         assert_eq!(d.base, Path::new(r"D:\").join(WORKSPACES_FOLDER));
+    }
+
+    #[test]
+    fn removing_runs_every_step_whatever_the_last_said_and_keeps_its_words() {
+        let line = remove_command_line(
+            Path::new(r"C:\Windows\System32\wsl.exe"),
+            Path::new(r"C:\Windows\System32\dism.exe"),
+            Path::new(r"C:\Users\Ana & Bo\cache\wsl-remove.log"),
+        );
+        assert!(line.starts_with("/d /s /c \"(set WSL_UTF8=1& "));
+        assert!(line.contains(r#""C:\Windows\System32\wsl.exe" --shutdown & "C:\Windows\System32\wsl.exe" --uninstall & "#));
+        assert!(line.contains("/featurename:VirtualMachinePlatform /norestart & "));
+        assert!(line.contains("/featurename:Microsoft-Windows-Subsystem-Linux /norestart)"));
+        assert!(line.ends_with(r#") > "C:\Users\Ana & Bo\cache\wsl-remove.log" 2>&1""#));
+    }
+
+    #[test]
+    fn what_windows_says_of_wsl_is_read_and_what_it_couldnt_tell_stays_unknown() {
+        let said = "WARNING: something\n{\"build\":22631,\"vmp\":2,\"wslFeature\":null,\"hypervisor\":false,\"firmware\":true,\"restart\":false}\n";
+        let probe = parse_probe(said).unwrap();
+        assert_eq!(
+            probe,
+            Probe { build: Some(22631), vmp: Some(2), hypervisor: Some(false), firmware: Some(true), restart: Some(false), ..Probe::default() }
+        );
+        assert_eq!(parse_probe("{\"build\":0}").unwrap().build, None);
+        assert_eq!(parse_probe("Get-CimInstance : Access denied"), None);
+    }
+
+    #[test]
+    fn the_swap_file_goes_on_the_chosen_drive_unless_the_person_put_it_somewhere() {
+        let swap = Path::new(r"D:\Mobius workspaces\wsl-swap.vhdx");
+        assert_eq!(with_swap_file("", swap).unwrap(), "[wsl2]\r\nswapfile=D:\\\\Mobius workspaces\\\\wsl-swap.vhdx\r\n");
+        assert_eq!(
+            with_swap_file("[wsl2]\nmemory=8GB\n", swap).unwrap(),
+            "[wsl2]\r\nswapfile=D:\\\\Mobius workspaces\\\\wsl-swap.vhdx\r\nmemory=8GB\r\n"
+        );
+        assert_eq!(
+            with_swap_file("[experimental]\nsparseVhd=true", swap).unwrap(),
+            "[experimental]\r\nsparseVhd=true\r\n\r\n[wsl2]\r\nswapfile=D:\\\\Mobius workspaces\\\\wsl-swap.vhdx\r\n"
+        );
+        assert_eq!(with_swap_file("[wsl2]\nswapFile = E:\\\\swap.vhdx\n", swap), None);
+        // A swap file in another section isn't WSL 2's.
+        assert!(with_swap_file("[other]\nswapfile=x\n", swap).is_some());
     }
 
     #[test]

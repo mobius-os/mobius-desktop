@@ -108,17 +108,21 @@ fn launcher_local(webview: Webview, app: AppHandle, id: String, action: String) 
     }
 }
 
-/// Adds WSL on Windows ("install"), then restarts Windows ("restart-windows"),
-/// from the start screen's On this computer section (local::spawn_install_wsl);
-/// "check-space" measures the drives' free space again (local::recheck_space).
+/// The WSL setup on the start screen's On this computer section (local::setup):
+/// "check" this PC again, "install" (or finish) with workspaces on `drive`,
+/// "remove" WSL to start over (asked first), "restart-windows", "reopen" the
+/// app once WSL is ready, and "check-space" to measure the drives again.
 #[tauri::command]
-fn launcher_wsl(webview: Webview, app: AppHandle, action: String) {
+fn launcher_wsl(webview: Webview, app: AppHandle, action: String, drive: Option<String>) {
     if !from_launcher(&webview) {
         return;
     }
     match action.as_str() {
-        "install" => local::spawn_install_wsl(&app),
+        "check" => local::spawn_check_wsl(&app),
+        "install" => local::spawn_install_wsl(&app, drive),
+        "remove" => local::confirm_remove_wsl(&app),
         "restart-windows" => local::spawn_restart_for_wsl(&app),
+        "reopen" => local::reopen_for_wsl(&app),
         "check-space" => local::recheck_space(&app),
         _ => {}
     }
@@ -239,6 +243,7 @@ pub fn run() {
             native::dictation::init(&handle);
             app.manage(app::Desktop::new(&handle));
             app.manage(local::Hosting::new(&handle));
+            local::spawn_check_wsl(&handle);
             // Installed builds register the link with the computer; this covers running from source.
             #[cfg(any(windows, target_os = "linux"))]
             let _ = app.deep_link().register_all();

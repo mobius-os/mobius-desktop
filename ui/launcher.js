@@ -105,7 +105,8 @@ function render(state) {
   renderWslSetup(state.wslSetup)
   // An open form stays authoritative: a refresh must not offer New workspace
   // again, which would reset the sizes being chosen.
-  $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
+  // While WSL is set up, New workspace waits for it.
+  $('new-local').hidden = !state.localAvailable || !!state.wslSetup || !$('new-local-form').hidden
   driveChoice = state.localDrives || null
   renderDrives()
   $('local-error').hidden = !state.localError
@@ -134,71 +135,115 @@ function stepsBar(name, at, names) {
   return bar
 }
 
-// Windows without WSL: Install WSL, then Restart now (local::spawn_install_wsl).
-// Each status's words, its button and what the button asks the app to do.
-const NEEDS_WSL = 'This computer can host a workspace once it has the Windows Subsystem for Linux (WSL).'
+// Windows: setting up WSL, step by step (local::setup::SetupView): check this
+// PC, choose the drive workspaces go on, install or finish installing,
+// restart, then reopen. Something of WSL that's there but not working can be
+// removed to start over. What each step offers is decided by the app; the
+// buttons only ask for it.
 const BY_YOURSELF = 'You can also add it yourself: turn on Virtual Machine Platform in “Turn Windows features on or off” and install Windows Subsystem for Linux from the Microsoft Store, or run “wsl --install --no-distribution” in PowerShell as administrator. Then restart Windows and open Möbius again.'
-const WSL_SETUP = {
-  offered: { text: NEEDS_WSL, button: 'Install WSL', action: 'install',
-    hint: 'Windows asks for your permission first. Installing takes a few minutes, then Windows needs a restart.' },
-  declined: { text: NEEDS_WSL, button: 'Install WSL', action: 'install',
-    note: 'Windows didn’t get permission, so nothing changed.' },
-  installing: { text: 'Installing WSL… This takes a few minutes. Keep Möbius open.', progress: true },
-  restart: { text: 'WSL is installed. Restart Windows to finish, then open Möbius again.', button: 'Restart now',
-    action: 'restart-windows', hint: 'Save your work in other apps first.' },
-  failed: { text: 'WSL couldn’t be installed.', button: 'Try again', action: 'install', hint: BY_YOURSELF },
-  'low-disk': { text: 'There isn’t enough free space to install WSL.', button: 'Install WSL', held: true,
-    hint: 'Windows decides where WSL goes, so space elsewhere doesn’t help. Free up space (Settings › System › Storage): this updates by itself.' },
-  unfinished: { text: 'WSL still isn’t ready after the restart. Its installer last said:', button: 'Try again',
-    action: 'install', hint: BY_YOURSELF },
-}
-let wslAction = null
-let wslStatus = null
+// Which of the four steps each of the app's steps is at (removing has none).
+const WIZARD_AT = { checking: 0, blocked: 0, setup: 1, installing: 2, restart: 3, ready: 4 }
+const CHECK_MARK = { ok: '✓', bad: '✕', unknown: '?', wait: '…' }
+let wslSetup = null
+let wslChoice = null
+let wslDrive = null
 
 function renderWslSetup(setup) {
-  const shown = setup && WSL_SETUP[setup.status]
-  wslStatus = shown ? setup.status : null
-  $('wsl-setup').hidden = !shown
-  if (!shown) return
-  $('wsl-setup-text').textContent = shown.text
-  // A failure in WSL's words, or why Restart now didn't restart.
-  const detail = setup.detail || shown.note || ''
-  $('wsl-setup-detail').hidden = !detail
-  $('wsl-setup-detail').textContent = detail
-  $('wsl-setup-detail').classList.toggle('failed-detail', !!setup.detail)
-  $('wsl-setup-progress').hidden = !shown.progress
-  $('wsl-setup-button').hidden = !shown.button
-  $('wsl-setup-button').textContent = shown.button || ''
-  // Short of space, Install WSL can't be pressed until there's room.
-  $('wsl-setup-button').disabled = !!shown.held
-  wslAction = shown.held ? null : shown.action || null
-  // How much room Windows' drive has, as just measured (low-disk says it already).
-  const space = setup.space && setup.status !== 'low-disk' ? setup.space : null
-  $('wsl-setup-space').hidden = !space
-  $('wsl-setup-space').textContent = space ? `WSL goes on ${space.drive}, Windows’ own drive, which has ${space.freeGib} GB free.` : ''
+  wslSetup = setup || null
+  $('wsl-setup').hidden = !setup
+  if (!setup) return
+  const step = setup.step
+  const at = WIZARD_AT[step]
+  $('wsl-steps').hidden = at === undefined
+  $('wsl-steps').querySelectorAll('li').forEach((item, index) => {
+    item.className = index < at ? 'done' : index === at ? 'current' : ''
+    if (index === at) item.setAttribute('aria-current', 'step')
+    else item.removeAttribute('aria-current')
+  })
+  $('wsl-setup-text').textContent = setup.headline
+  $('wsl-setup-detail').hidden = !setup.detail
+  $('wsl-setup-detail').textContent = setup.detail || ''
+  $('wsl-setup-detail').classList.toggle('failed-detail', !!setup.failure)
+  $('wsl-setup-progress').hidden = !['checking', 'installing', 'removing'].includes(step)
 
-  $('wsl-setup-hint').hidden = !shown.hint
-  $('wsl-setup-hint').textContent = shown.hint || ''
+  // The checklist, while there's something to decide or fix.
+  const checks = ['blocked', 'setup', 'restart'].includes(step) ? setup.checks : []
+  $('wsl-checks').hidden = checks.length === 0
+  $('wsl-checks').replaceChildren(...checks.map((check) => {
+    const item = document.createElement('li')
+    item.className = `check ${check.state}`
+    const mark = document.createElement('span')
+    mark.className = 'check-mark'
+    mark.setAttribute('aria-hidden', 'true')
+    mark.textContent = CHECK_MARK[check.state] || ''
+    const label = document.createElement('span')
+    label.textContent = check.label
+    const value = document.createElement('span')
+    value.className = 'check-value'
+    value.textContent = check.value
+    item.append(mark, label, value)
+    return item
+  }))
+
+  // Choosing the drive: one with room, or Install can't be pressed.
+  wslChoice = step === 'setup' ? setup.drives || null : null
+  $('wsl-drive-section').hidden = !wslChoice
+  if (wslChoice) {
+    wslDrive = renderDriveList($('wsl-drives'), $('wsl-drives-none'), wslChoice, wslDrive, (name) => {
+      wslDrive = name
+      renderWslSetup(wslSetup)
+    })
+  }
+
+  const button = $('wsl-setup-button')
+  const label = step === 'setup' ? setup.installLabel
+    : step === 'restart' ? 'Restart now'
+    : step === 'ready' ? 'Reopen Möbius' : null
+  button.hidden = !label
+  button.textContent = label || ''
+  button.disabled = step === 'setup' && (!setup.systemRoomy || (!!wslChoice && !wslDrive))
+  $('wsl-remove').hidden = !setup.canRemove
+  $('wsl-check').hidden = !['blocked', 'setup', 'restart'].includes(step)
+
+  const hint = step === 'setup'
+    // After a failure (not one of space, which the card says how to fix), the way by hand.
+    ? (setup.failure && setup.systemRoomy ? BY_YOURSELF : 'Windows asks for your permission first. Installing takes a few minutes, then Windows needs a restart.')
+    : step === 'restart' ? 'Save your work in other apps first.'
+    : step === 'installing' ? 'If Windows asks for permission, choose Yes.'
+    : null
+  $('wsl-setup-hint').hidden = !hint
+  $('wsl-setup-hint').textContent = hint || ''
 }
 
+$('wsl-setup-button').addEventListener('click', () => {
+  const step = wslSetup?.step
+  if (step === 'setup') {
+    if ($('wsl-setup-button').disabled) return
+    // Until the app says what happened: one prompt from Windows per click.
+    $('wsl-setup-button').disabled = true
+    window.desktop.wsl('install', wslChoice ? wslDrive : null)
+  } else if (step === 'restart') {
+    window.desktop.wsl('restart-windows')
+  } else if (step === 'ready') {
+    window.desktop.wsl('reopen')
+  }
+})
+// Asked first, in a dialog of the app's own.
+$('wsl-remove').addEventListener('click', () => window.desktop.wsl('remove'))
+$('wsl-check').addEventListener('click', () => window.desktop.wsl('check'))
+
 // The free space is measured each time the app sends its state: asked for
-// again every few seconds while it decides something on screen (Install WSL
-// held back, or a drive being chosen), and as soon as the window comes back,
-// so freeing space elsewhere shows here without pressing anything.
+// again every few seconds while it decides something on screen (the WSL
+// setup's drive and room on Windows' drive, or New workspace's drive), and as
+// soon as the window comes back, so freeing space elsewhere shows here
+// without pressing anything.
 function spaceMatters() {
   const choosingDrive = !!driveChoice && !$('new-local-form').hidden
-  return wslStatus === 'low-disk' || choosingDrive
+  return wslSetup?.step === 'setup' || choosingDrive
 }
 const checkSpace = () => window.desktop.wsl('check-space')
 setInterval(() => { if (spaceMatters()) checkSpace() }, 5000)
-window.addEventListener('focus', () => { if (!$('wsl-setup').hidden || spaceMatters()) checkSpace() })
-
-$('wsl-setup-button').addEventListener('click', () => {
-  if (!wslAction) return
-  // Until the app says what happened: one prompt from Windows per click.
-  $('wsl-setup-button').disabled = true
-  window.desktop.wsl(wslAction)
-})
+window.addEventListener('focus', () => { if (spaceMatters()) checkSpace() })
 
 function localRow(workspace) {
   const busy = BUSY.has(workspace.status)
@@ -429,22 +474,19 @@ if (navigator.userAgent.includes('Windows')) $('new-local-name').value = 'My PC'
 let driveChoice = null
 let chosenDrive = null
 
-function renderDrives() {
-  const choice = driveChoice
-  $('new-local-drive-section').hidden = !choice
-  $('new-local-create').disabled = false
-  if (!choice) return
+// A list of drives to choose from (local::DriveChoice), each with its free
+// space; one without room can't be chosen. The choice stands while its drive
+// has room, otherwise the app's suggestion. Gives back the drive chosen.
+function renderDriveList(list, none, choice, chosen, choose) {
   const roomy = (name) => choice.drives.some((drive) => drive.name === name && drive.enough)
-  // The choice stands while its drive has room; otherwise the app's suggestion.
-  if (!roomy(chosenDrive)) chosenDrive = choice.suggested || null
-  const list = $('new-local-drives')
+  if (!roomy(chosen)) chosen = choice.suggested || null
   const hadFocus = list.contains(document.activeElement)
   list.replaceChildren(...choice.drives.map((drive) => {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'drive'
     button.setAttribute('role', 'radio')
-    button.setAttribute('aria-checked', String(drive.name === chosenDrive))
+    button.setAttribute('aria-checked', String(drive.name === chosen))
     button.disabled = !drive.enough
     const name = document.createElement('span')
     name.className = 'drive-name'
@@ -453,17 +495,26 @@ function renderDrives() {
     free.className = 'drive-free'
     free.textContent = drive.enough ? `${drive.freeGib} GB free` : `${drive.freeGib} GB free · needs ${choice.needsGib} GB`
     button.append(name, free)
-    button.addEventListener('click', () => {
-      chosenDrive = drive.name
-      renderDrives()
-    })
+    button.addEventListener('click', () => choose(drive.name))
     return button
   }))
   if (hadFocus) list.querySelector('[aria-checked="true"]')?.focus()
-  const none = !choice.drives.some((drive) => drive.enough)
-  $('new-local-drives-none').hidden = !none
-  $('new-local-drives-none').textContent =
+  const nothing = !choice.drives.some((drive) => drive.enough)
+  none.hidden = !nothing
+  none.textContent =
     `No drive has the ${choice.needsGib} GB free a workspace needs. Free up space on one (Settings › System › Storage): this updates by itself.`
+  return chosen
+}
+
+function renderDrives() {
+  const choice = driveChoice
+  $('new-local-drive-section').hidden = !choice
+  $('new-local-create').disabled = false
+  if (!choice) return
+  chosenDrive = renderDriveList($('new-local-drives'), $('new-local-drives-none'), choice, chosenDrive, (name) => {
+    chosenDrive = name
+    renderDrives()
+  })
   $('new-local-create').disabled = !chosenDrive
 }
 
