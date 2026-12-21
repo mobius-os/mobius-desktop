@@ -101,10 +101,8 @@ function render(state) {
 
   redraw($('list'), state.workspaces, row)
 
-  $('local').hidden = !state.localAvailable && local.length === 0 && !state.localUnavailable
-  // Why this computer can't host yet, and what to add (WSL on Windows).
-  $('local-unavailable').hidden = !state.localUnavailable
-  $('local-unavailable').textContent = state.localUnavailable || ''
+  $('local').hidden = !state.localAvailable && local.length === 0 && !state.wslSetup
+  renderWslSetup(state.wslSetup)
   // An open form stays authoritative: a refresh must not offer New workspace
   // again, which would reset the sizes being chosen.
   $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
@@ -133,6 +131,48 @@ function stepsBar(name, at, names) {
   }))
   return bar
 }
+
+// Windows without WSL: Install WSL, then Restart now (local::spawn_install_wsl).
+// Each status's words, its button and what the button asks the app to do.
+const NEEDS_WSL = 'This computer can host a workspace once it has the Windows Subsystem for Linux (WSL).'
+const BY_YOURSELF = 'You can also add it yourself: turn on Virtual Machine Platform in “Turn Windows features on or off” and install Windows Subsystem for Linux from the Microsoft Store, or run “wsl --install --no-distribution” in PowerShell as administrator. Then restart Windows and open Möbius again.'
+const WSL_SETUP = {
+  offered: { text: NEEDS_WSL, button: 'Install WSL', action: 'install',
+    hint: 'Windows asks for your permission first. Installing takes a few minutes, then Windows needs a restart.' },
+  declined: { text: NEEDS_WSL, button: 'Install WSL', action: 'install',
+    note: 'Windows didn’t get permission, so nothing changed.' },
+  installing: { text: 'Installing WSL… This takes a few minutes. Keep Möbius open.', progress: true },
+  restart: { text: 'WSL is installed. Restart Windows to finish, then open Möbius again.', button: 'Restart now',
+    action: 'restart-windows', hint: 'Save your work in other apps first.' },
+  failed: { text: 'WSL couldn’t be installed.', button: 'Try again', action: 'install', hint: BY_YOURSELF },
+}
+let wslAction = null
+
+function renderWslSetup(setup) {
+  const shown = setup && WSL_SETUP[setup.status]
+  $('wsl-setup').hidden = !shown
+  if (!shown) return
+  $('wsl-setup-text').textContent = shown.text
+  // A failure in WSL's words, or why Restart now didn't restart.
+  const detail = setup.detail || shown.note || ''
+  $('wsl-setup-detail').hidden = !detail
+  $('wsl-setup-detail').textContent = detail
+  $('wsl-setup-detail').classList.toggle('failed-detail', !!setup.detail)
+  $('wsl-setup-progress').hidden = !shown.progress
+  $('wsl-setup-button').hidden = !shown.button
+  $('wsl-setup-button').textContent = shown.button || ''
+  $('wsl-setup-button').disabled = false
+  wslAction = shown.action || null
+  $('wsl-setup-hint').hidden = !shown.hint
+  $('wsl-setup-hint').textContent = shown.hint || ''
+}
+
+$('wsl-setup-button').addEventListener('click', () => {
+  if (!wslAction) return
+  // Until the app says what happened: one prompt from Windows per click.
+  $('wsl-setup-button').disabled = true
+  window.desktop.wsl(wslAction)
+})
 
 function localRow(workspace) {
   const busy = BUSY.has(workspace.status)

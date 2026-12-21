@@ -1,9 +1,10 @@
-// The workspace list keeps a press on a row's button through state updates:
-// the start screen's own page (ui/) in headless Chrome with a stand-in for
-// the app (ui/desktop.js), driven with real mouse events over the DevTools
-// protocol. No dependencies beyond Node (22 or later, for its WebSocket) and
-// a Chrome or Chromium:
-//   CHROME=/path/to/chrome node e2e/launcher-clicks.mjs
+// The workspace list keeps a press on a row's button through state updates,
+// and Windows without WSL is offered Install WSL, then Restart now: the start
+// screen's own page (ui/) in headless Chrome with a stand-in for the app
+// (ui/desktop.js), driven with real mouse events over the DevTools protocol.
+// No dependencies beyond Node (22 or later, for its WebSocket) and a Chrome
+// or Chromium; with OUT set, each WSL step is also saved as a screenshot there:
+//   CHROME=/path/to/chrome [OUT=/some/folder] node e2e/launcher-clicks.mjs
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -25,7 +26,7 @@ const standIn = `;(() => {
     state: () => Promise.resolve(null),
     signIn: call('signIn'), cancelSignIn: call('cancelSignIn'), open: call('open'), refresh: call('refresh'),
     signOut: call('signOut'), openWebsite: call('openWebsite'), createLocal: call('createLocal'),
-    resizeLocal: call('resizeLocal'), local: call('local'),
+    resizeLocal: call('resizeLocal'), local: call('local'), wsl: call('wsl'),
     onState: (fn) => { listener = fn; return Promise.resolve() },
   })
 })()`
@@ -116,6 +117,50 @@ async function pressStop(width, at, between) {
   return run('window.calls')
 }
 
+// Windows without WSL, at a step of adding it (local::WslSetupView).
+const wslState = (status, detail = null) => ({
+  screen: 'workspaces', busy: false, account: { name: 'Sam Example', email: 'sam@example.com' },
+  workspaces: [{ name: 'Studio', url: 'https://studio.example.com/' }], localAvailable: false, localError: null,
+  local: [], wslSetup: { status, detail },
+})
+
+// Shows `status`, presses the card's button if it has one (twice: the second
+// press comes before the app answers), and says what the card showed and what
+// the page asked of the app.
+async function wslStep(status, detail) {
+  await tab('Emulation.setDeviceMetricsOverride', { width: 600, height: 640, deviceScaleFactor: 2, mobile: false })
+  await tab('Page.navigate', { url: page })
+  await run(`new Promise((resolve) => { const ready = () => window.push ? resolve() : setTimeout(ready, 20); ready() })`)
+  await run(`window.push(${JSON.stringify(wslState(status, detail))})`)
+  await settle()
+  const shown = await run(`(() => {
+    const visible = (id) => !document.getElementById(id).hidden
+    return {
+      section: visible('local'), newWorkspace: visible('new-local'), progress: visible('wsl-setup-progress'),
+      button: visible('wsl-setup-button') ? document.getElementById('wsl-setup-button').textContent : null,
+      detail: visible('wsl-setup-detail') ? document.getElementById('wsl-setup-detail').textContent : null,
+    }
+  })()`)
+  if (process.env.OUT) {
+    fs.mkdirSync(process.env.OUT, { recursive: true })
+    const { data } = await tab('Page.captureScreenshot', { format: 'png' })
+    fs.writeFileSync(path.join(process.env.OUT, `wsl-${status}.png`), Buffer.from(data, 'base64'))
+  }
+  if (shown.button) {
+    const point = await run(`(() => {
+      const box = document.getElementById('wsl-setup-button').getBoundingClientRect()
+      return [box.x + box.width / 2, box.y + box.height / 2]
+    })()`)
+    for (let press = 0; press < 2; press += 1) {
+      await mouse('mouseMoved', point)
+      await mouse('mousePressed', point)
+      await mouse('mouseReleased', point)
+      await settle()
+    }
+  }
+  return { ...shown, calls: await run('window.calls') }
+}
+
 const failures = []
 const check = (what, actual, expected) => {
   try {
@@ -143,6 +188,25 @@ try {
       check(`${width} px: Stop moved ${moved} px under the pointer doesn't open the workspace`, calls, [])
     }
   }
+
+  // Windows without WSL: the section says so and offers to add it, never New workspace.
+  const offered = await wslStep('offered')
+  check('Without WSL, On this computer offers Install WSL and no New workspace',
+    [offered.section, offered.newWorkspace, offered.button], [true, false, 'Install WSL'])
+  check('Install WSL asks the app once, however often it is pressed before the app answers',
+    offered.calls, [['wsl', 'install']])
+  const declined = await wslStep('declined')
+  check('A No in Windows’ prompt says nothing changed and offers it again',
+    [declined.detail, declined.button, declined.calls], ['Windows didn’t get permission, so nothing changed.', 'Install WSL', [['wsl', 'install']]])
+  const installing = await wslStep('installing')
+  check('While WSL installs, the card shows it under way with nothing to press',
+    [installing.progress, installing.button, installing.calls], [true, null, []])
+  const restart = await wslStep('restart')
+  check('Once WSL is added, Restart now restarts Windows',
+    [restart.button, restart.calls], ['Restart now', [['wsl', 'restart-windows']]])
+  const failed = await wslStep('failed', 'The virtual machine could not be started.')
+  check('A failed install says why in WSL’s words and offers Try again',
+    [failed.detail, failed.button, failed.calls], ['The virtual machine could not be started.', 'Try again', [['wsl', 'install']]])
 } finally {
   socket.close()
   // Its profile goes once Chrome has stopped writing to it.

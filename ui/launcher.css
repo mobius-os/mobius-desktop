@@ -223,6 +223,13 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .resize-local-head { justify-content: space-between; flex-wrap: wrap; }
 .resize-local-title { flex: 1; margin: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 .local-error { text-align: left; max-width: none; margin: 0 0 10px; }
+/* Windows without WSL: Install WSL, then Restart now (launcher.js renderWslSetup). */
+.wsl-setup { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; }
+.wsl-setup-text { margin: 0; line-height: 1.5; }
+.wsl-setup-detail { color: var(--dim); font-size: 14px; line-height: 1.5; margin: 6px 0 0; overflow-wrap: anywhere; }
+.wsl-setup-detail.failed-detail { color: var(--danger); }
+.wsl-setup .primary.small { margin-top: 14px; }
+.wsl-setup .steps { margin-top: 14px; }
 
 /* Narrow windows (the app's is at least 380 px wide): the status and buttons
    go under the name, lined up with it. */

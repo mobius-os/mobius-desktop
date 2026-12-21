@@ -217,11 +217,75 @@ enum Phase {
     Notice(String),
 }
 
+/// Adding WSL from the start screen (Windows), and how far it got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WslSetup {
+    /// Offered; `declined` once the person said No in Windows' prompt.
+    Offered { declined: bool },
+    Installing,
+    /// Added: Windows must restart before WSL runs. `failed` says why the
+    /// app's Restart now didn't.
+    Restart { failed: Option<String> },
+    /// It didn't finish, in WSL's words.
+    Failed(String),
+}
+
+impl WslSetup {
+    fn view(&self) -> WslSetupView {
+        let (status, detail) = match self {
+            WslSetup::Offered { declined: false } => ("offered", None),
+            WslSetup::Offered { declined: true } => ("declined", None),
+            WslSetup::Installing => ("installing", None),
+            WslSetup::Restart { failed } => ("restart", failed.clone()),
+            WslSetup::Failed(reason) => ("failed", Some(reason.clone())),
+        };
+        WslSetupView { status, detail }
+    }
+
+    /// Whether Install WSL may begin: not while it runs, nor once it's done.
+    fn may_install(&self) -> bool {
+        matches!(self, WslSetup::Offered { .. } | WslSetup::Failed(_))
+    }
+
+    /// What it is once the installer ends.
+    fn after_install(result: Result<(), wsl::InstallError>) -> Self {
+        match result {
+            Ok(()) => WslSetup::Restart { failed: None },
+            Err(wsl::InstallError::Declined) => WslSetup::Offered { declined: true },
+            Err(wsl::InstallError::Failed(reason)) => WslSetup::Failed(reason),
+        }
+    }
+}
+
+/// What the start screen shows of adding WSL (ui/launcher.js).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WslSetupView {
+    /// "offered" | "declined" | "installing" | "restart" | "failed"
+    pub status: &'static str,
+    /// Why it failed, or why Restart now didn't restart.
+    pub detail: Option<String>,
+}
+
+struct AddingWsl {
+    wsl: wsl::Wsl,
+    state: Mutex<WslSetup>,
+}
+
+impl AddingWsl {
+    fn new(wsl: wsl::Wsl) -> Self {
+        Self { wsl, state: Mutex::new(WslSetup::Offered { declined: false }) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, WslSetup> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 pub struct Hosting {
     /// None where the app can't host workspaces (see `hosting_engine`).
     engine: Option<Engine>,
-    /// Why not, when the person can do something about it (WSL to install).
-    unavailable: Option<String>,
+    /// Windows without WSL: adding it from the start screen.
+    adding_wsl: Option<AddingWsl>,
     phases: Mutex<HashMap<String, Phase>>,
     machines: Mutex<Inventory>,
     /// What is known of each running workspace's owner, by workspace id.
@@ -312,14 +376,14 @@ impl Hosting {
     pub fn new(app: &AppHandle) -> Self {
         match hosting_engine(app) {
             Ok(engine) => Self::with(Some(engine)),
-            Err(unavailable) => Self { unavailable, ..Self::with(None) },
+            Err(missing) => Self { adding_wsl: missing.map(AddingWsl::new), ..Self::with(None) },
         }
     }
 
     fn with(engine: Option<Engine>) -> Self {
         Self {
             engine,
-            unavailable: None,
+            adding_wsl: None,
             phases: Mutex::default(),
             machines: Mutex::default(),
             setup: Mutex::default(),
@@ -333,10 +397,10 @@ impl Hosting {
         self.engine.is_some()
     }
 
-    /// Why this computer can't host workspaces, when it could once the person
-    /// adds something (WSL on Windows); None where it can, or never could.
-    pub fn unavailable(&self) -> Option<String> {
-        self.unavailable.clone()
+    /// Where this computer could host workspaces once WSL is added: how far
+    /// adding it from the start screen got. None where it can host, or never could.
+    pub fn wsl_setup(&self) -> Option<WslSetupView> {
+        self.adding_wsl.as_ref().map(|adding| adding.state().view())
     }
 
     /// Whether workspaces here are given a size, and can be resized (not on WSL).
@@ -482,23 +546,67 @@ impl Hosting {
 const MACOS_MIN: u32 = 13;
 
 /// What hosts workspaces here: Lima on a Mac, WSL on Windows. Err(None)
-/// where this computer can't (an Intel Mac, Linux), Err(Some(why)) where it
-/// could once the person adds WSL.
-fn hosting_engine(app: &AppHandle) -> Result<Engine, Option<String>> {
+/// where this computer can't (an Intel Mac, Linux), Err(Some(wsl)) where it
+/// could once WSL is added (the start screen offers to).
+fn hosting_engine(app: &AppHandle) -> Result<Engine, Option<wsl::Wsl>> {
     if cfg!(all(windows, target_arch = "x86_64")) {
-        return hosting_wsl(app).map(Engine::Wsl).map_err(Some);
+        let wsl = windows_wsl(app).ok_or(None)?;
+        return if wsl.installed() { Ok(Engine::Wsl(wsl)) } else { Err(Some(wsl)) };
     }
     hosting_lima(app).map(Engine::Lima).ok_or(None)
 }
 
-/// 64-bit Intel and AMD Windows with WSL from the Microsoft Store. Machines
-/// and the Linux download live in the app's local data folder.
-fn hosting_wsl(app: &AppHandle) -> Result<wsl::Wsl, String> {
+/// 64-bit Intel and AMD Windows hosts with WSL from the Microsoft Store.
+/// Machines and the Linux download live in the app's local data folder.
+fn windows_wsl(app: &AppHandle) -> Option<wsl::Wsl> {
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let data = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
-    let wsl = wsl::Wsl::new(system.join("System32").join("wsl.exe"), data.join("machines"), data.join("cache"));
-    wsl.check()?;
-    Ok(wsl)
+    let data = app.path().app_local_data_dir().ok()?;
+    Some(wsl::Wsl::new(system.join("System32").join("wsl.exe"), data.join("machines"), data.join("cache")))
+}
+
+/// Install WSL on the start screen: wsl.exe's installer, after Windows asks
+/// the person, in the background. Windows restarts before it's used, so this
+/// run of the app keeps offering no New workspace.
+pub fn spawn_install_wsl(app: &AppHandle) {
+    let Some(adding) = hosting(app).inner().adding_wsl.as_ref() else { return };
+    {
+        let mut state = adding.state();
+        if !state.may_install() {
+            return;
+        }
+        *state = WslSetup::Installing;
+    }
+    let wsl = adding.wsl.clone();
+    changed(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tauri::async_runtime::spawn_blocking(move || wsl.install())
+            .await
+            .unwrap_or_else(|error| Err(wsl::InstallError::Failed(error.to_string())));
+        if let Some(adding) = hosting(&app).adding_wsl.as_ref() {
+            *adding.state() = WslSetup::after_install(result);
+        }
+        changed(&app);
+    });
+}
+
+/// Restart now, once WSL is added. Programs with unsaved work may still hold
+/// Windows up, as when restarting from the Start menu.
+pub fn spawn_restart_for_wsl(app: &AppHandle) {
+    let Some(adding) = hosting(app).inner().adding_wsl.as_ref() else { return };
+    if !matches!(*adding.state(), WslSetup::Restart { .. }) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tauri::async_runtime::spawn_blocking(wsl::restart_windows)
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        if let (Err(reason), Some(adding)) = (result, hosting(&app).adding_wsl.as_ref()) {
+            *adding.state() = WslSetup::Restart { failed: Some(reason) };
+            changed(&app);
+        }
+    });
 }
 
 /// Apple silicon Macs on macOS 13 or later, with the app's own Lima.
@@ -1396,6 +1504,30 @@ mod tests {
             port: 41234,
             setup: machine::SETUP,
         }
+    }
+
+    #[test]
+    fn installing_wsl_goes_from_the_offer_to_a_restart() {
+        let offered = WslSetup::Offered { declined: false };
+        assert_eq!(offered.view(), WslSetupView { status: "offered", detail: None });
+        assert!(offered.may_install());
+        // Running, or done and waiting for Windows to restart: no second install.
+        assert!(!WslSetup::Installing.may_install());
+        let installed = WslSetup::after_install(Ok(()));
+        assert_eq!(installed, WslSetup::Restart { failed: None });
+        assert!(!installed.may_install());
+    }
+
+    #[test]
+    fn a_no_in_windows_prompt_offers_it_again_and_a_failure_says_why() {
+        let declined = WslSetup::after_install(Err(wsl::InstallError::Declined));
+        assert_eq!(declined.view().status, "declined");
+        assert!(declined.may_install());
+        let failed = WslSetup::after_install(Err(wsl::InstallError::Failed("No internet.".into())));
+        assert_eq!(failed.view(), WslSetupView { status: "failed", detail: Some("No internet.".into()) });
+        assert!(failed.may_install());
+        let unrestarted = WslSetup::Restart { failed: Some("Windows didn't restart.".into()) };
+        assert_eq!(unrestarted.view().detail.as_deref(), Some("Windows didn't restart."));
     }
 
     #[test]

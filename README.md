@@ -68,8 +68,11 @@ workspace (`wsl.rs`), imported from Debian 13's root filesystem (the official Do
 layer, downloaded from Docker Hub on the first New workspace and checked against its digest).
 `engine.rs` picks Lima or WSL; the rest of `local/` is the same on both.
 
-- Needs WSL from the Microsoft Store (`wsl --install --no-distribution`, as administrator,
-  then a restart). Without it the section says so.
+- Needs WSL from the Microsoft Store. Without it the section offers **Install WSL**: Windows
+  asks for permission, then the app runs `wsl --install --no-distribution` as administrator
+  with no window (`wsl.rs` `install`) and offers **Restart now**. A No in Windows' prompt
+  changes nothing and offers it again; a failure says why in WSL's words, with the manual
+  routes (Windows features and the Store, or the same command in PowerShell).
 - Processors and memory are WSL's own, shared by all its distributions (`.wslconfig`), so
   the form doesn't ask for them and there's no Resize; the disk grows as it fills.
 - All WSL distributions share one Linux VM and its network, where two Dockers would undo

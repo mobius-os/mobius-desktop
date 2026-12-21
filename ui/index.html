@@ -50,7 +50,13 @@
         </div>
         <button id="new-local" class="ghost" type="button">New workspace</button>
       </div>
-      <p id="local-unavailable" class="hint" hidden></p>
+      <div id="wsl-setup" class="wsl-setup" hidden aria-live="polite">
+        <p id="wsl-setup-text" class="wsl-setup-text"></p>
+        <p id="wsl-setup-detail" class="wsl-setup-detail" hidden></p>
+        <div id="wsl-setup-progress" class="steps" hidden><span class="step current"></span></div>
+        <button id="wsl-setup-button" class="primary small" type="button" hidden></button>
+        <p id="wsl-setup-hint" class="hint" hidden></p>
+      </div>
       <form id="new-local-form" class="new-local" hidden>
         <label for="new-local-name">Name</label>
         <div class="new-local-row">

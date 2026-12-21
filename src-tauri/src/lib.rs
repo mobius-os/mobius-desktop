@@ -99,6 +99,20 @@ fn launcher_local(webview: Webview, app: AppHandle, id: String, action: String) 
     }
 }
 
+/// Adds WSL on Windows ("install"), then restarts Windows ("restart-windows"),
+/// from the start screen's On this computer section (local::spawn_install_wsl).
+#[tauri::command]
+fn launcher_wsl(webview: Webview, app: AppHandle, action: String) {
+    if !from_launcher(&webview) {
+        return;
+    }
+    match action.as_str() {
+        "install" => local::spawn_install_wsl(&app),
+        "restart-windows" => local::spawn_restart_for_wsl(&app),
+        _ => {}
+    }
+}
+
 #[tauri::command]
 fn launcher_refresh(webview: Webview, app: AppHandle) {
     let listing = {
@@ -202,6 +216,7 @@ pub fn run() {
             launcher_create_local,
             launcher_resize_local,
             launcher_local,
+            launcher_wsl,
             native_sign_out,
             native_show_workspace_list,
             native_start_dictation,

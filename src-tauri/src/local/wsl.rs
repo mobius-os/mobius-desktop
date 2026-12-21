@@ -118,13 +118,26 @@ impl Wsl {
 
     /// Whether this computer has WSL the app can use: the one from the
     /// Microsoft Store (`wsl --version` only exists there), which runs systemd.
-    pub fn check(&self) -> Result<(), String> {
-        let installed = self.wsl.is_file()
-            && self.command(&["--version"]).output().is_ok_and(|output| output.status.success());
-        if installed {
-            Ok(())
-        } else {
-            Err("Hosting a workspace on this computer needs the Windows Subsystem for Linux. To add it, run “wsl --install --no-distribution” in PowerShell as administrator, restart Windows, then open Möbius again.".into())
+    pub fn installed(&self) -> bool {
+        self.wsl.is_file() && self.command(&["--version"]).output().is_ok_and(|output| output.status.success())
+    }
+
+    /// Adds WSL to this computer with wsl.exe's own installer (`wsl --install
+    /// --no-distribution`: the Store WSL and Windows' Virtual Machine
+    /// Platform), run as administrator once the person allows it in Windows'
+    /// own prompt, with no window. Its words go to a file in the app's cache
+    /// (an elevated program can't hand back its output). Blocks for the
+    /// minutes it takes; Windows must restart afterwards.
+    pub fn install(&self) -> Result<(), InstallError> {
+        std::fs::create_dir_all(&self.cache).map_err(|error| InstallError::Failed(error.to_string()))?;
+        let log = self.cache.join("wsl-install.log");
+        let _ = std::fs::remove_file(&log);
+        let code = elevated::run_hidden(&install_command_line(&self.wsl, &log));
+        let said = std::fs::read(&log).map(|bytes| decode(&bytes)).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        match code? {
+            0 => Ok(()),
+            code => Err(InstallError::Failed(install_failure(&said, code))),
         }
     }
 
@@ -358,6 +371,116 @@ fn failure_message(stdout: &str, stderr: &str) -> String {
     last(stderr).or_else(|| last(stdout)).unwrap_or_else(|| "WSL stopped without saying why.".into())
 }
 
+/// Why WSL wasn't added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    /// The person said No in Windows' prompt (or closed it): nothing changed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Declined,
+    /// It ran and didn't finish, in WSL's words when it left any.
+    Failed(String),
+}
+
+/// What cmd.exe runs as administrator: the installer, saying things in UTF-8
+/// (an elevated program doesn't get this app's environment, so WSL_UTF8 is
+/// set in it) into `log`. `/s` keeps the quotes inside exactly as written.
+fn install_command_line(wsl: &Path, log: &Path) -> String {
+    format!(
+        "/d /s /c \"set WSL_UTF8=1&& \"{}\" --install --no-distribution > \"{}\" 2>&1\"",
+        wsl.display(),
+        log.display()
+    )
+}
+
+/// The installer's last words, or its exit code when it left none.
+fn install_failure(said: &str, code: u32) -> String {
+    let last = said.lines().rev().map(str::trim).find(|line| !line.is_empty());
+    match last {
+        Some(line) => line.to_string(),
+        None => format!("WSL's installer stopped with code {code:#x}."),
+    }
+}
+
+/// Runs cmd.exe as administrator, which Windows asks the person about first.
+#[cfg(windows)]
+mod elevated {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED},
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+        UI::{
+            Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::SW_HIDE,
+        },
+    };
+
+    use super::InstallError;
+
+    fn wide(text: &str) -> Vec<u16> {
+        OsStr::new(text).encode_wide().chain(Some(0)).collect()
+    }
+
+    /// cmd.exe from System32 with `parameters`, hidden; its exit code once it ends.
+    pub fn run_hidden(parameters: &str) -> Result<u32, InstallError> {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let (verb, file, parameters) = (wide("runas"), wide(&format!(r"{system}\System32\cmd.exe")), wide(parameters));
+        // SAFETY: a zeroed SHELLEXECUTEINFOW is its documented empty value; the
+        // strings outlive the call, and the process handle is closed once read.
+        unsafe {
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            info.lpVerb = verb.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = parameters.as_ptr();
+            info.nShow = SW_HIDE;
+            if ShellExecuteExW(&mut info) == 0 {
+                let error = GetLastError();
+                return Err(if error == ERROR_CANCELLED {
+                    InstallError::Declined
+                } else {
+                    InstallError::Failed(format!("Windows couldn't start WSL's installer (error {error})."))
+                });
+            }
+            if info.hProcess.is_null() {
+                return Err(InstallError::Failed("Windows started WSL's installer but didn't say how it went.".into()));
+            }
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let mut code = 1u32;
+            let read = GetExitCodeProcess(info.hProcess, &mut code);
+            CloseHandle(info.hProcess);
+            if read == 0 {
+                return Err(InstallError::Failed("WSL's installer ended without saying how it went.".into()));
+            }
+            Ok(code)
+        }
+    }
+}
+
+/// Only Windows has WSL.
+#[cfg(not(windows))]
+mod elevated {
+    use super::InstallError;
+
+    pub fn run_hidden(_: &str) -> Result<u32, InstallError> {
+        Err(InstallError::Failed("WSL exists only on Windows.".into()))
+    }
+}
+
+/// Restarts Windows now, as the Start menu's Restart does: programs with
+/// unsaved work may still hold it up (`/t 0` doesn't force them).
+pub fn restart_windows() -> Result<(), String> {
+    let mut command = Command::new("shutdown.exe");
+    command.args(["/r", "/t", "0"]);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) | Err(_) => Err("Windows didn't restart. Restart it from the Start menu, then open Möbius again.".into()),
+    }
+}
+
 fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -495,6 +618,26 @@ mod tests {
         let encoded = encoded.split('\'').nth(3).unwrap();
         let script = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
         assert_eq!(script, super::super::machine::provision_script(41234));
+    }
+
+    #[test]
+    fn the_installer_runs_with_its_paths_quoted_and_its_words_kept() {
+        let line = install_command_line(
+            Path::new(r"C:\Windows\System32\wsl.exe"),
+            Path::new(r"C:\Users\Ana & Bo\AppData\Local\m\cache\wsl-install.log"),
+        );
+        // cmd.exe /s takes off only the outer quotes: each path stays quoted,
+        // so a space or & in the person's folder name stays part of the path.
+        assert_eq!(
+            line,
+            r#"/d /s /c "set WSL_UTF8=1&& "C:\Windows\System32\wsl.exe" --install --no-distribution > "C:\Users\Ana & Bo\AppData\Local\m\cache\wsl-install.log" 2>&1""#
+        );
+    }
+
+    #[test]
+    fn a_failed_install_says_the_installers_last_words_or_its_code() {
+        assert_eq!(install_failure("Installing…\nThe virtual machine could not be started.\n\n", 1), "The virtual machine could not be started.");
+        assert_eq!(install_failure("", 0x8007_0005), "WSL's installer stopped with code 0x80070005.");
     }
 
     #[test]
