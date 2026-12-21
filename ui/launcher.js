@@ -69,7 +69,8 @@ let resizing = null
 
 function render(state) {
   if (!state) return
-  if (state.localSizes) sizeBounds = state.localSizes
+  // None where workspaces aren't given a size (WSL on Windows): the form doesn't ask.
+  sizeBounds = state.localSizes || null
   const signedIn = state.screen === 'workspaces'
   $('start').hidden = signedIn
   $('workspaces').hidden = !signedIn
@@ -100,7 +101,10 @@ function render(state) {
 
   redraw($('list'), state.workspaces, row)
 
-  $('local').hidden = !state.localAvailable && local.length === 0
+  $('local').hidden = !state.localAvailable && local.length === 0 && !state.localUnavailable
+  // Why this computer can't host yet, and what to add (WSL on Windows).
+  $('local-unavailable').hidden = !state.localUnavailable
+  $('local-unavailable').textContent = state.localUnavailable || ''
   // An open form stays authoritative: a refresh must not offer New workspace
   // again, which would reset the sizes being chosen.
   $('new-local').hidden = !state.localAvailable || !$('new-local-form').hidden
@@ -347,6 +351,11 @@ function prepareResource(id, bound, unit) {
   }
 }
 
+const SIZED_HINT = $('new-local-hint').textContent
+// Windows: WSL's processors and memory are shared by all its Linux machines.
+const SHARED_HINT = 'It uses the processors and memory WSL gives Linux on this computer, and its disk grows as it fills. Its data stays on this computer. One workspace on this computer runs at a time. The first start downloads Linux and Möbius, which takes several minutes.'
+if (navigator.userAgent.includes('Windows')) $('new-local-name').value = 'My PC'
+
 function openNewLocal() {
   // Sizes are seeded only when a closed form opens, never over a draft.
   if (!$('new-local-form').hidden) return
@@ -359,6 +368,8 @@ function openNewLocal() {
     prepareResource('new-local-disk',
       { min: sizeBounds.min.diskGib, max: sizeBounds.max.diskGib, default: sizeBounds.default.diskGib }, ' GB')
   }
+  $('new-local-resources').hidden = !sizeBounds
+  $('new-local-hint').textContent = sizeBounds ? SIZED_HINT : SHARED_HINT
   $('new-local-form').hidden = false
   $('new-local').hidden = true
   $('new-local-name').select()
@@ -430,11 +441,12 @@ $('new-local-cancel').addEventListener('click', closeNewLocal)
 $('new-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
   const d = sizeBounds ? sizeBounds.default : { cpus: 2, memoryGib: 6, diskGib: 64 }
-  window.desktop.createLocal($('new-local-name').value, {
+  // Without sizes the app gives none (WSL): the defaults only fill the call.
+  window.desktop.createLocal($('new-local-name').value, sizeBounds ? {
     cpus: heldNumber($('new-local-cpus'), d.cpus),
     memoryGib: heldNumber($('new-local-memory'), d.memoryGib),
     diskGib: heldNumber($('new-local-disk'), d.diskGib),
-  })
+  } : d)
   closeNewLocal()
 })
 $('resize-local-cancel').addEventListener('click', closeResize)

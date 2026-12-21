@@ -50,6 +50,7 @@
         </div>
         <button id="new-local" class="ghost" type="button">New workspace</button>
       </div>
+      <p id="local-unavailable" class="hint" hidden></p>
       <form id="new-local-form" class="new-local" hidden>
         <label for="new-local-name">Name</label>
         <div class="new-local-row">
@@ -57,7 +58,7 @@
           <button class="primary small" type="submit">Create</button>
           <button id="new-local-cancel" class="link" type="button">Cancel</button>
         </div>
-        <div class="resources">
+        <div id="new-local-resources" class="resources">
           <div class="resource">
             <div class="resource-head">
               <label for="new-local-cpus">Processors</label>
@@ -83,7 +84,7 @@
             <div class="resource-scale"><span id="new-local-disk-min"></span><span id="new-local-disk-max"></span></div>
           </div>
         </div>
-        <p class="hint">The machine may use this much memory and these processors while running; the disk only grows as it fills, up to its size. Its data stays on this computer. The first start downloads Linux and Möbius, which takes several minutes.</p>
+        <p id="new-local-hint" class="hint">The machine may use this much memory and these processors while running; the disk only grows as it fills, up to its size. Its data stays on this computer. The first start downloads Linux and Möbius, which takes several minutes.</p>
       </form>
       <form id="resize-local-form" class="new-local resize-local" hidden aria-labelledby="resize-local-title">
         <div class="new-local-row resize-local-head">

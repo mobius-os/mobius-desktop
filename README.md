@@ -41,7 +41,7 @@ Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
   (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
   interface, compiled by `build.rs` on a Mac.
 
-## Workspaces on this computer (Apple silicon Macs, macOS 13 or later)
+## Workspaces on this computer (Apple silicon Macs on macOS 13 or later, and Windows with WSL)
 
 Besides the workspaces of the account, the list has an **On this computer** section: New
 workspace runs Möbius on this Mac, in its own private Linux machine. It is the same Möbius
@@ -60,6 +60,25 @@ the Mac's own virtualization. Nothing has to be installed: the app ships Lima
   mobius.you address (phone, webhooks) is next.
 - It needs macOS 13 or later (Lima's Apple virtualization and Rosetta for Linux). On older
   macOS, and on Intel Macs, the section isn't shown; the account's workspaces work as before.
+
+### On Windows
+
+The same Möbius and setup script (`provision.sh`), in a WSL 2 distribution of its own per
+workspace (`wsl.rs`), imported from Debian 13's root filesystem (the official Docker image's
+layer, downloaded from Docker Hub on the first New workspace and checked against its digest).
+`engine.rs` picks Lima or WSL; the rest of `local/` is the same on both.
+
+- Needs WSL from the Microsoft Store (`wsl --install --no-distribution`, as administrator,
+  then a restart). Without it the section says so.
+- Processors and memory are WSL's own, shared by all its distributions (`.wslconfig`), so
+  the form doesn't ask for them and there's no Resize; the disk grows as it fills.
+- All WSL distributions share one Linux VM and its network, where two Dockers would undo
+  each other's rules: one workspace on this computer runs at a time.
+- Windows' drives aren't mounted and Windows programs can't be run from inside
+  (`/etc/wsl.conf`). The port reaches Windows through WSL's localhost forwarding.
+- Machines live in the app's local data folder (`%LOCALAPPDATA%\you.mobius.desktop\machines`)
+  as `Mobius-m-<id>` in `wsl --list`. A process of the app's keeps a started one running,
+  also after the app quits.
 
 ## Limits (0.2.4)
 
