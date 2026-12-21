@@ -246,7 +246,6 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .drive-name { font-weight: 600; }
 .drive-free { font-size: 13px; color: var(--dim); }
 .drives-none { color: var(--danger); font-size: 14px; line-height: 1.5; margin: 10px 0 0; }
-.drives-none .link { color: var(--lavender); }
 /* Windows without WSL: Install WSL, then Restart now (launcher.js renderWslSetup). */
 .wsl-setup { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; }
 .wsl-setup-text { margin: 0; line-height: 1.5; }

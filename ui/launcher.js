@@ -147,15 +147,17 @@ const WSL_SETUP = {
   restart: { text: 'WSL is installed. Restart Windows to finish, then open Möbius again.', button: 'Restart now',
     action: 'restart-windows', hint: 'Save your work in other apps first.' },
   failed: { text: 'WSL couldn’t be installed.', button: 'Try again', action: 'install', hint: BY_YOURSELF },
-  'low-disk': { text: 'There isn’t enough free space to install WSL.', button: 'Install WSL', action: 'install',
-    hint: 'Windows decides where WSL goes, so space elsewhere doesn’t help. Free up space (Settings › System › Storage), then press Install WSL again.' },
+  'low-disk': { text: 'There isn’t enough free space to install WSL.', button: 'Install WSL', held: true,
+    hint: 'Windows decides where WSL goes, so space elsewhere doesn’t help. Free up space (Settings › System › Storage): this updates by itself.' },
   unfinished: { text: 'WSL still isn’t ready after the restart. Its installer last said:', button: 'Try again',
     action: 'install', hint: BY_YOURSELF },
 }
 let wslAction = null
+let wslStatus = null
 
 function renderWslSetup(setup) {
   const shown = setup && WSL_SETUP[setup.status]
+  wslStatus = shown ? setup.status : null
   $('wsl-setup').hidden = !shown
   if (!shown) return
   $('wsl-setup-text').textContent = shown.text
@@ -167,11 +169,29 @@ function renderWslSetup(setup) {
   $('wsl-setup-progress').hidden = !shown.progress
   $('wsl-setup-button').hidden = !shown.button
   $('wsl-setup-button').textContent = shown.button || ''
-  $('wsl-setup-button').disabled = false
-  wslAction = shown.action || null
+  // Short of space, Install WSL can't be pressed until there's room.
+  $('wsl-setup-button').disabled = !!shown.held
+  wslAction = shown.held ? null : shown.action || null
+  // How much room Windows' drive has, as just measured (low-disk says it already).
+  const space = setup.space && setup.status !== 'low-disk' ? setup.space : null
+  $('wsl-setup-space').hidden = !space
+  $('wsl-setup-space').textContent = space ? `WSL goes on ${space.drive}, Windows’ own drive, which has ${space.freeGib} GB free.` : ''
+
   $('wsl-setup-hint').hidden = !shown.hint
   $('wsl-setup-hint').textContent = shown.hint || ''
 }
+
+// The free space is measured each time the app sends its state: asked for
+// again every few seconds while it decides something on screen (Install WSL
+// held back, or a drive being chosen), and as soon as the window comes back,
+// so freeing space elsewhere shows here without pressing anything.
+function spaceMatters() {
+  const choosingDrive = !!driveChoice && !$('new-local-form').hidden
+  return wslStatus === 'low-disk' || choosingDrive
+}
+const checkSpace = () => window.desktop.wsl('check-space')
+setInterval(() => { if (spaceMatters()) checkSpace() }, 5000)
+window.addEventListener('focus', () => { if (!$('wsl-setup').hidden || spaceMatters()) checkSpace() })
 
 $('wsl-setup-button').addEventListener('click', () => {
   if (!wslAction) return
@@ -442,8 +462,8 @@ function renderDrives() {
   if (hadFocus) list.querySelector('[aria-checked="true"]')?.focus()
   const none = !choice.drives.some((drive) => drive.enough)
   $('new-local-drives-none').hidden = !none
-  $('new-local-drives-none-text').textContent =
-    `No drive has the ${choice.needsGib} GB free a workspace needs. Free up space on one (Settings › System › Storage).`
+  $('new-local-drives-none').textContent =
+    `No drive has the ${choice.needsGib} GB free a workspace needs. Free up space on one (Settings › System › Storage): this updates by itself.`
   $('new-local-create').disabled = !chosenDrive
 }
 
@@ -454,7 +474,7 @@ function openNewLocal() {
   // Starts on the app's suggestion, and asks for each drive's space now.
   chosenDrive = driveChoice?.suggested || null
   renderDrives()
-  window.desktop.refresh()
+  if (driveChoice) checkSpace()
   if (sizeBounds) {
     prepareResource('new-local-cpus',
       { min: sizeBounds.min.cpus, max: sizeBounds.max.cpus, default: sizeBounds.default.cpus }, '')
@@ -533,7 +553,6 @@ function heldNumber(input, fallback) {
 
 $('new-local').addEventListener('click', openNewLocal)
 $('new-local-cancel').addEventListener('click', closeNewLocal)
-$('new-local-drives-check').addEventListener('click', () => window.desktop.refresh())
 $('new-local-form').addEventListener('submit', (event) => {
   event.preventDefault()
   if (driveChoice && !chosenDrive) return

@@ -119,20 +119,20 @@ async function pressStop(width, at, between) {
 }
 
 // Windows without WSL, at a step of adding it (local::WslSetupView).
-const wslState = (status, detail = null) => ({
+const wslState = (status, detail = null, space = null) => ({
   screen: 'workspaces', busy: false, account: { name: 'Sam Example', email: 'sam@example.com' },
   workspaces: [{ name: 'Studio', url: 'https://studio.example.com/' }], localAvailable: false, localError: null,
-  local: [], wslSetup: { status, detail },
+  local: [], wslSetup: { status, detail, space },
 })
 
 // Shows `status`, presses the card's button if it has one (twice: the second
 // press comes before the app answers), and says what the card showed and what
 // the page asked of the app.
-async function wslStep(status, detail) {
+async function wslStep(status, detail, space) {
   await tab('Emulation.setDeviceMetricsOverride', { width: 600, height: 640, deviceScaleFactor: 2, mobile: false })
   await tab('Page.navigate', { url: page })
   await run(`new Promise((resolve) => { const ready = () => window.push ? resolve() : setTimeout(ready, 20); ready() })`)
-  await run(`window.push(${JSON.stringify(wslState(status, detail))})`)
+  await run(`window.push(${JSON.stringify(wslState(status, detail, space))})`)
   await settle()
   const shown = await run(`(() => {
     const visible = (id) => !document.getElementById(id).hidden
@@ -140,6 +140,8 @@ async function wslStep(status, detail) {
       section: visible('local'), newWorkspace: visible('new-local'), progress: visible('wsl-setup-progress'),
       button: visible('wsl-setup-button') ? document.getElementById('wsl-setup-button').textContent : null,
       detail: visible('wsl-setup-detail') ? document.getElementById('wsl-setup-detail').textContent : null,
+      space: visible('wsl-setup-space') ? document.getElementById('wsl-setup-space').textContent : null,
+      pressable: !document.getElementById('wsl-setup-button').disabled,
     }
   })()`)
   if (process.env.OUT) {
@@ -159,7 +161,9 @@ async function wslStep(status, detail) {
       await settle()
     }
   }
-  return { ...shown, calls: await run('window.calls') }
+  // What the presses asked; the space checks the screen makes by itself aside.
+  const calls = (await run('window.calls')).filter(([, action]) => action !== 'check-space')
+  return { ...shown, calls }
 }
 
 // Windows with WSL: New workspace offers the computer's drives (local::DriveChoice).
@@ -196,7 +200,7 @@ async function driveForm(state, presses) {
     chosen: [...document.querySelectorAll('#new-local-drives .drive[aria-checked="true"] .drive-name')].map((name) => name.textContent),
     disabled: [...document.querySelectorAll('#new-local-drives .drive:disabled .drive-name')].map((name) => name.textContent),
     create: !document.getElementById('new-local-create').disabled,
-    none: document.getElementById('new-local-drives-none').hidden ? null : document.getElementById('new-local-drives-none-text').textContent,
+    none: document.getElementById('new-local-drives-none').hidden ? null : document.getElementById('new-local-drives-none').textContent,
   }))()`)
   if (process.env.OUT) {
     await run(`document.getElementById('local').scrollIntoView()`)
@@ -205,8 +209,9 @@ async function driveForm(state, presses) {
     fs.mkdirSync(process.env.OUT, { recursive: true })
     fs.writeFileSync(path.join(process.env.OUT, `drives-${presses.join('-') || 'open'}-${state.localDrives.suggested || 'none'}.png`), Buffer.from(data, 'base64'))
   }
-  const calls = (await run('window.calls')).filter(([name]) => name === 'createLocal').map(([, , , drive]) => drive)
-  return { ...shown, calls }
+  const all = await run('window.calls')
+  const calls = all.filter(([name]) => name === 'createLocal').map(([, , , drive]) => drive)
+  return { ...shown, calls, checkedSpace: all.some(([name, action]) => name === 'wsl' && action === 'check-space') }
 }
 
 const failures = []
@@ -255,9 +260,24 @@ try {
   const failed = await wslStep('failed', 'The virtual machine could not be started.')
   check('A failed install says why in WSL’s words and offers Try again',
     [failed.detail, failed.button, failed.calls], ['The virtual machine could not be started.', 'Try again', [['wsl', 'install']]])
-  const lowDisk = await wslStep('low-disk', 'WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB.')
-  check('Too little space on Windows’ drive says how much WSL needs and lets Install WSL check again',
-    [lowDisk.detail, lowDisk.button, lowDisk.calls], ['WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB.', 'Install WSL', [['wsl', 'install']]])
+  const lowDisk = await wslStep('low-disk', 'WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB.',
+    { drive: 'C:', freeGib: 1, needsGib: 4, enough: false })
+  check('Short of space, the card says so once and its button stays disabled', [lowDisk.space, lowDisk.pressable], [null, false])
+  // Still on the short card: within a few seconds the screen asks for the space
+  // again by itself, and freed space turns Install WSL on without a press.
+  await run(`window.calls.length = 0`)
+  await run(`new Promise((resolve) => setTimeout(resolve, 5500))`)
+  const askedAgain = (await run('window.calls')).some(([name, action]) => name === 'wsl' && action === 'check-space')
+  await run(`window.push(${JSON.stringify(wslState('offered', null, { drive: 'C:', freeGib: 9, needsGib: 4, enough: true }))})`)
+  await settle()
+  const freed = await run(`!document.getElementById('wsl-setup-button').disabled`)
+  check('Short of space, the space is asked for again by itself, and freed space turns Install WSL on',
+    [askedAgain, freed], [true, true])
+  const roomy = await wslStep('offered', null, { drive: 'C:', freeGib: 37, needsGib: 4, enough: true })
+  check('With room, the card shows Windows’ drive’s free space and Install WSL can be pressed',
+    [roomy.space, roomy.calls], ['WSL goes on C:, Windows’ own drive, which has 37 GB free.', [['wsl', 'install']]])
+  check('Too little space on Windows’ drive says how much WSL needs, and Install WSL can’t be pressed',
+    [lowDisk.detail, lowDisk.button, lowDisk.calls], ['WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB.', 'Install WSL', []])
   const unfinished = await wslStep('unfinished', 'There is not enough space on the disk.')
   check('WSL still not ready after the restart shows what its installer last said and offers Try again',
     [unfinished.detail, unfinished.button, unfinished.calls], ['There is not enough space on the disk.', 'Try again', [['wsl', 'install']]])
@@ -266,8 +286,8 @@ try {
   const drives = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 120, enough: true },
     { name: 'E:', freeGib: 400, enough: true }]
   const opened = await driveForm(drivesState(drives, 'D:'), [])
-  check('New workspace starts on the suggested drive, with a full drive greyed out',
-    [opened.chosen, opened.disabled, opened.create, opened.none], [['D:'], ['C:'], true, null])
+  check('New workspace measures the drives at once and starts on the suggested one, a full drive greyed out',
+    [opened.checkedSpace, opened.chosen, opened.disabled, opened.create, opened.none], [true, ['D:'], ['C:'], true, null])
   const onE = await driveForm(drivesState(drives, 'D:'), ['C:', 'E:', 'Create'])
   check('A full drive can\u2019t be chosen; another can, and Create makes the workspace there',
     onE.calls, ['E:'])
@@ -275,7 +295,7 @@ try {
   const noRoom = await driveForm(drivesState(full, null), ['Create'])
   check('With no drive that has room, nothing is chosen, Create can\u2019t be pressed, and the form says why',
     [noRoom.chosen, noRoom.create, noRoom.calls, noRoom.none],
-    [[], false, [], 'No drive has the 16 GB free a workspace needs. Free up space on one (Settings \u203a System \u203a Storage).'])
+    [[], false, [], 'No drive has the 16 GB free a workspace needs. Free up space on one (Settings \u203a System \u203a Storage): this updates by itself.'])
 } finally {
   socket.close()
   // Its profile goes once Chrome has stopped writing to it.

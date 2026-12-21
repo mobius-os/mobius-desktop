@@ -76,7 +76,9 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
 - New workspace lists the computer's own drives with their free space; a drive with less than
   16 GB free can't be chosen, and the app checks again as it creates. On the drive holding the
   app's data the machine goes there, on any other in `<drive>:\Mobius workspaces\m-<id>`, with
-  the Linux download beside it. Install WSL checks Windows' own drive, where WSL always goes.
+  the Linux download beside it. The WSL card shows Windows' own drive's free space (WSL always
+  goes there) and holds Install WSL back while it's short; the start screen asks for the space
+  again every few seconds while it matters, and when its window comes back.
 - Processors and memory are WSL's own, shared by all its distributions (`.wslconfig`), so
   the form doesn't ask for them and there's no Resize; the disk grows as it fills.
 - All WSL distributions share one Linux VM and its network, where two Dockers would undo

@@ -109,7 +109,8 @@ fn launcher_local(webview: Webview, app: AppHandle, id: String, action: String) 
 }
 
 /// Adds WSL on Windows ("install"), then restarts Windows ("restart-windows"),
-/// from the start screen's On this computer section (local::spawn_install_wsl).
+/// from the start screen's On this computer section (local::spawn_install_wsl);
+/// "check-space" measures the drives' free space again (local::recheck_space).
 #[tauri::command]
 fn launcher_wsl(webview: Webview, app: AppHandle, action: String) {
     if !from_launcher(&webview) {
@@ -118,6 +119,7 @@ fn launcher_wsl(webview: Webview, app: AppHandle, action: String) {
     match action.as_str() {
         "install" => local::spawn_install_wsl(&app),
         "restart-windows" => local::spawn_restart_for_wsl(&app),
+        "check-space" => local::recheck_space(&app),
         _ => {}
     }
 }

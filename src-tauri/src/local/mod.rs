@@ -228,51 +228,47 @@ enum WslSetup {
     Restart { failed: Option<String> },
     /// It didn't finish, in WSL's words.
     Failed(String),
-    /// Too little free space on Windows' drive, where WSL always installs
-    /// (`wsl::NEEDS_FREE_GIB`): Install WSL checks again first.
-    LowDisk { free_gib: u64, drive: String },
     /// An install that said it ended well, and WSL still isn't ready after
     /// the restart: what its installer last said.
     Unfinished(String),
 }
 
 impl WslSetup {
-    /// Where adding WSL stands when the app opens without it: short of space,
-    /// or after an install that didn't take, or not tried yet.
+    /// Where adding WSL stands when the app opens without it: after an
+    /// install that didn't take, or not tried yet.
     fn on_opening(wsl: &wsl::Wsl) -> Self {
-        Self::low_disk(wsl.free_gib(), wsl.drive()).unwrap_or_else(|| match wsl.last_install() {
+        match wsl.last_install() {
             Some(said) => WslSetup::Unfinished(said),
             None => WslSetup::Offered { declined: false },
-        })
+        }
     }
 
-    /// LowDisk when `free_gib` is known and too little.
-    fn low_disk(free_gib: Option<u64>, drive: String) -> Option<Self> {
-        free_gib.filter(|free| *free < wsl::NEEDS_FREE_GIB).map(|free_gib| WslSetup::LowDisk { free_gib, drive })
-    }
-
-    fn view(&self) -> WslSetupView {
+    /// What the card shows, with Windows' drive's free space as just measured
+    /// (`space`): while Install WSL could begin, too little of it is said
+    /// first and holds Install WSL back ("low-disk").
+    fn view(&self, space: Option<WslSpace>) -> WslSetupView {
+        let space = space.filter(|_| self.may_install());
+        if let Some(short) = space.as_ref().filter(|space| !space.enough) {
+            let detail = format!(
+                "WSL installs on {}, Windows' own drive, and needs about {} GB free there. It has {} GB.",
+                short.drive, short.needs_gib, short.free_gib
+            );
+            return WslSetupView { status: "low-disk", detail: Some(detail), space };
+        }
         let (status, detail) = match self {
             WslSetup::Offered { declined: false } => ("offered", None),
             WslSetup::Offered { declined: true } => ("declined", None),
             WslSetup::Installing => ("installing", None),
             WslSetup::Restart { failed } => ("restart", failed.clone()),
             WslSetup::Failed(reason) => ("failed", Some(reason.clone())),
-            WslSetup::LowDisk { free_gib, drive } => (
-                "low-disk",
-                Some(format!(
-                    "WSL installs on {drive}, Windows' own drive, and needs about {} GB free there. It has {free_gib} GB.",
-                    wsl::NEEDS_FREE_GIB
-                )),
-            ),
             WslSetup::Unfinished(said) => ("unfinished", Some(said.clone())),
         };
-        WslSetupView { status, detail }
+        WslSetupView { status, detail, space }
     }
 
     /// Whether Install WSL may begin: not while it runs, nor once it's done.
     fn may_install(&self) -> bool {
-        matches!(self, WslSetup::Offered { .. } | WslSetup::Failed(_) | WslSetup::LowDisk { .. } | WslSetup::Unfinished(_))
+        matches!(self, WslSetup::Offered { .. } | WslSetup::Failed(_) | WslSetup::Unfinished(_))
     }
 
     /// What it is once the installer ends.
@@ -293,6 +289,36 @@ pub struct WslSetupView {
     /// Why it failed or isn't ready (the installer's words, or the free space
     /// short), or why Restart now didn't restart.
     pub detail: Option<String>,
+    /// Windows' drive's free space, while Install WSL could begin.
+    pub space: Option<WslSpace>,
+}
+
+/// The free space on Windows' drive, where WSL always installs, measured
+/// each time the start screen is given its state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslSpace {
+    pub drive: String,
+    pub free_gib: u64,
+    pub needs_gib: u64,
+    /// Whether it has what WSL needs (`wsl::NEEDS_FREE_GIB`); Install WSL waits otherwise.
+    pub enough: bool,
+}
+
+impl WslSpace {
+    /// None where the free space can't be told (not on Windows).
+    fn of(free_gib: Option<u64>, drive: String) -> Option<Self> {
+        free_gib.map(|free_gib| WslSpace {
+            drive,
+            free_gib,
+            needs_gib: wsl::NEEDS_FREE_GIB,
+            enough: free_gib >= wsl::NEEDS_FREE_GIB,
+        })
+    }
+
+    fn measured(wsl: &wsl::Wsl) -> Option<Self> {
+        Self::of(wsl.free_gib(), wsl.drive())
+    }
 }
 
 struct AddingWsl {
@@ -429,7 +455,7 @@ impl Hosting {
     /// Where this computer could host workspaces once WSL is added: how far
     /// adding it from the start screen got. None where it can host, or never could.
     pub fn wsl_setup(&self) -> Option<WslSetupView> {
-        self.adding_wsl.as_ref().map(|adding| adding.state().view())
+        self.adding_wsl.as_ref().map(|adding| adding.state().view(WslSpace::measured(&adding.wsl)))
     }
 
     /// Whether workspaces here are given a size, and can be resized (not on WSL).
@@ -597,6 +623,13 @@ fn windows_wsl(app: &AppHandle) -> Option<wsl::Wsl> {
     Some(wsl::Wsl::new(system.join("System32").join("wsl.exe"), data.join("machines"), data.join("cache")))
 }
 
+/// The start screen asks for the free space again (every few seconds while
+/// it's short, or a drive is being chosen, and when its window comes back):
+/// it's measured as the state is given.
+pub fn recheck_space(app: &AppHandle) {
+    changed(app);
+}
+
 /// Install WSL on the start screen: wsl.exe's installer, after Windows asks
 /// the person, in the background. Windows restarts before it's used, so this
 /// run of the app keeps offering no New workspace.
@@ -608,13 +641,14 @@ pub fn spawn_install_wsl(app: &AppHandle) {
             return;
         }
         // A full disk makes WSL's installer fail, sometimes while saying it
-        // succeeded: say so before Windows asks for anything.
-        *state = WslSetup::low_disk(adding.wsl.free_gib(), adding.wsl.drive()).unwrap_or(WslSetup::Installing);
-        if *state != WslSetup::Installing {
+        // succeeded: the card holds Install WSL back while space is short,
+        // and the space is measured once more here, as it may have run out.
+        if WslSpace::measured(&adding.wsl).is_some_and(|space| !space.enough) {
             drop(state);
             changed(app);
             return;
         }
+        *state = WslSetup::Installing;
     }
     let wsl = adding.wsl.clone();
     changed(app);
@@ -1659,18 +1693,31 @@ mod tests {
     }
 
     #[test]
-    fn too_little_free_space_is_said_before_installing_and_install_checks_again() {
-        assert_eq!(WslSetup::low_disk(None, "C:".into()), None);
-        assert_eq!(WslSetup::low_disk(Some(wsl::NEEDS_FREE_GIB), "C:".into()), None);
-        let low = WslSetup::low_disk(Some(1), "C:".into()).unwrap();
+    fn the_space_wsl_needs_is_shown_as_measured_and_too_little_holds_install_back() {
+        let offered = WslSetup::Offered { declined: false };
+        let roomy = WslSpace::of(Some(37), "C:".into());
+        let shown = offered.view(roomy.clone());
+        assert_eq!((shown.status, shown.space), ("offered", roomy));
+        let short = WslSpace::of(Some(1), "C:".into());
+        assert_eq!(short.as_ref().map(|space| space.enough), Some(false));
         assert_eq!(
-            low.view(),
+            offered.view(short.clone()),
             WslSetupView {
                 status: "low-disk",
-                detail: Some(format!("WSL installs on C:, Windows' own drive, and needs about {} GB free there. It has 1 GB.", wsl::NEEDS_FREE_GIB)),
+                detail: Some(format!(
+                    "WSL installs on C:, Windows' own drive, and needs about {} GB free there. It has 1 GB.",
+                    wsl::NEEDS_FREE_GIB
+                )),
+                space: short.clone(),
             }
         );
-        assert!(low.may_install());
+        // Freed space shows at the next measure: the offer is back.
+        assert_eq!(offered.view(WslSpace::of(Some(wsl::NEEDS_FREE_GIB), "C:".into())).status, "offered");
+        // Once it's installing or installed, the space no longer matters.
+        assert_eq!(WslSetup::Installing.view(short.clone()), WslSetupView { status: "installing", detail: None, space: None });
+        assert_eq!(WslSetup::Restart { failed: None }.view(short).status, "restart");
+        // Where it can't be told, nothing is held back.
+        assert_eq!(offered.view(None).status, "offered");
     }
 
     #[test]
@@ -1681,7 +1728,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("cache")).unwrap();
         std::fs::write(dir.join("cache").join("wsl-install.log"), "There is not enough space on the disk.\n").unwrap();
         let unfinished = WslSetup::on_opening(&wsl);
-        assert_eq!(unfinished.view(), WslSetupView { status: "unfinished", detail: Some("There is not enough space on the disk.".into()) });
+        assert_eq!(unfinished.view(None), WslSetupView { status: "unfinished", detail: Some("There is not enough space on the disk.".into()), space: None });
         assert!(unfinished.may_install());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1689,7 +1736,7 @@ mod tests {
     #[test]
     fn installing_wsl_goes_from_the_offer_to_a_restart() {
         let offered = WslSetup::Offered { declined: false };
-        assert_eq!(offered.view(), WslSetupView { status: "offered", detail: None });
+        assert_eq!(offered.view(None), WslSetupView { status: "offered", detail: None, space: None });
         assert!(offered.may_install());
         // Running, or done and waiting for Windows to restart: no second install.
         assert!(!WslSetup::Installing.may_install());
@@ -1701,13 +1748,13 @@ mod tests {
     #[test]
     fn a_no_in_windows_prompt_offers_it_again_and_a_failure_says_why() {
         let declined = WslSetup::after_install(Err(wsl::InstallError::Declined));
-        assert_eq!(declined.view().status, "declined");
+        assert_eq!(declined.view(None).status, "declined");
         assert!(declined.may_install());
         let failed = WslSetup::after_install(Err(wsl::InstallError::Failed("No internet.".into())));
-        assert_eq!(failed.view(), WslSetupView { status: "failed", detail: Some("No internet.".into()) });
+        assert_eq!(failed.view(None), WslSetupView { status: "failed", detail: Some("No internet.".into()), space: None });
         assert!(failed.may_install());
         let unrestarted = WslSetup::Restart { failed: Some("Windows didn't restart.".into()) };
-        assert_eq!(unrestarted.view().detail.as_deref(), Some("Windows didn't restart."));
+        assert_eq!(unrestarted.view(None).detail.as_deref(), Some("Windows didn't restart."));
     }
 
     #[test]
