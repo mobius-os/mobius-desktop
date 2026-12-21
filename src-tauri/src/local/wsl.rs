@@ -45,6 +45,11 @@ const DEBIAN_LAYER_SIZE: u64 = 49_503_992;
 /// Docker); Lima's own limit is ten minutes.
 const SETUP_WITHIN: Duration = Duration::from_secs(20 * 60);
 
+/// Free space, in GB, Install WSL needs on Windows' own drive, where WSL
+/// always goes (about 1 GB installed, with room for its download). A
+/// workspace's own space is asked of the drive it goes on, when it's made.
+pub const NEEDS_FREE_GIB: u64 = 4;
+
 /// Never a console window for wsl.exe (CREATE_NO_WINDOW).
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -130,14 +135,53 @@ impl Wsl {
     /// minutes it takes; Windows must restart afterwards.
     pub fn install(&self) -> Result<(), InstallError> {
         std::fs::create_dir_all(&self.cache).map_err(|error| InstallError::Failed(error.to_string()))?;
-        let log = self.cache.join("wsl-install.log");
+        let log = self.install_log();
         let _ = std::fs::remove_file(&log);
         let code = elevated::run_hidden(&install_command_line(&self.wsl, &log));
         let said = std::fs::read(&log).map(|bytes| decode(&bytes)).unwrap_or_default();
-        let _ = std::fs::remove_file(&log);
-        match code? {
-            0 => Ok(()),
-            code => Err(InstallError::Failed(install_failure(&said, code))),
+        match code {
+            // Its words are kept: when WSL still isn't ready after the restart,
+            // they are what's known of why (`last_install`).
+            Ok(0) => Ok(()),
+            result => {
+                let _ = std::fs::remove_file(&log);
+                Err(match result {
+                    Ok(code) => InstallError::Failed(install_failure(&said, code)),
+                    Err(error) => error,
+                })
+            }
+        }
+    }
+
+    fn install_log(&self) -> PathBuf {
+        self.cache.join("wsl-install.log")
+    }
+
+    /// What the last Install WSL that ended well said, while WSL still isn't
+    /// ready (its installer can say it succeeded when it didn't, as on a full
+    /// disk). None when there was none.
+    pub fn last_install(&self) -> Option<String> {
+        let said = decode(&std::fs::read(self.install_log()).ok()?);
+        Some(last_line(&said).unwrap_or_else(|| "Its installer left no message.".into()))
+    }
+
+    /// WSL is ready: the last install's words are no longer needed.
+    pub fn forget_install(&self) {
+        let _ = std::fs::remove_file(self.install_log());
+    }
+
+    /// Free space on Windows' own drive, where WSL installs, in whole GB;
+    /// None where it can't be told.
+    pub fn free_gib(&self) -> Option<u64> {
+        let existing = self.wsl.ancestors().find(|path| path.exists())?;
+        disk::free_bytes(existing).map(|bytes| bytes >> 30)
+    }
+
+    /// Windows' own drive, as Windows names it ("C:").
+    pub fn drive(&self) -> String {
+        match self.wsl.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
+            _ => "Windows' drive".into(),
         }
     }
 
@@ -394,10 +438,36 @@ fn install_command_line(wsl: &Path, log: &Path) -> String {
 
 /// The installer's last words, or its exit code when it left none.
 fn install_failure(said: &str, code: u32) -> String {
-    let last = said.lines().rev().map(str::trim).find(|line| !line.is_empty());
-    match last {
-        Some(line) => line.to_string(),
-        None => format!("WSL's installer stopped with code {code:#x}."),
+    last_line(said).unwrap_or_else(|| format!("WSL's installer stopped with code {code:#x}."))
+}
+
+fn last_line(said: &str) -> Option<String> {
+    said.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
+}
+
+/// How much a disk has free.
+#[cfg(windows)]
+mod disk {
+    use std::{os::windows::ffi::OsStrExt, path::Path};
+
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    /// What the person may still write on the disk holding `path` (quotas count).
+    pub fn free_bytes(path: &Path) -> Option<u64> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call; the
+        // totals not asked for may be null.
+        let read = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (read != 0).then_some(free)
+    }
+}
+
+/// Only Windows is asked (WSL exists only there).
+#[cfg(not(windows))]
+mod disk {
+    pub fn free_bytes(_: &std::path::Path) -> Option<u64> {
+        None
     }
 }
 
@@ -632,6 +702,22 @@ mod tests {
             line,
             r#"/d /s /c "set WSL_UTF8=1&& "C:\Windows\System32\wsl.exe" --install --no-distribution > "C:\Users\Ana & Bo\AppData\Local\m\cache\wsl-install.log" 2>&1""#
         );
+    }
+
+    #[test]
+    fn after_the_restart_the_last_installs_words_are_kept_until_wsl_is_ready() {
+        let dir = std::env::temp_dir().join(format!("mobius-wsl-last-install-{}", std::process::id()));
+        let wsl = Wsl::new(PathBuf::from("wsl.exe"), dir.join("machines"), dir.join("cache"));
+        assert_eq!(wsl.last_install(), None);
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let said: Vec<u8> = "Installing…\r\nThere is not enough space on the disk.\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(wsl.install_log(), said).unwrap();
+        assert_eq!(wsl.last_install().as_deref(), Some("There is not enough space on the disk."));
+        std::fs::write(wsl.install_log(), "").unwrap();
+        assert_eq!(wsl.last_install().as_deref(), Some("Its installer left no message."));
+        wsl.forget_install();
+        assert_eq!(wsl.last_install(), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

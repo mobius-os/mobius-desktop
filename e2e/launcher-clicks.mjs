@@ -207,6 +207,12 @@ try {
   const failed = await wslStep('failed', 'The virtual machine could not be started.')
   check('A failed install says why in WSL’s words and offers Try again',
     [failed.detail, failed.button, failed.calls], ['The virtual machine could not be started.', 'Try again', [['wsl', 'install']]])
+  const lowDisk = await wslStep('low-disk', 'WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB.')
+  check('Too little space on Windows’ drive says how much WSL needs and lets Install WSL check again',
+    [lowDisk.detail, lowDisk.button, lowDisk.calls], ['WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB.', 'Install WSL', [['wsl', 'install']]])
+  const unfinished = await wslStep('unfinished', 'There is not enough space on the disk.')
+  check('WSL still not ready after the restart shows what its installer last said and offers Try again',
+    [unfinished.detail, unfinished.button, unfinished.calls], ['There is not enough space on the disk.', 'Try again', [['wsl', 'install']]])
 } finally {
   socket.close()
   // Its profile goes once Chrome has stopped writing to it.

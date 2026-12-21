@@ -145,6 +145,10 @@ const WSL_SETUP = {
   restart: { text: 'WSL is installed. Restart Windows to finish, then open Möbius again.', button: 'Restart now',
     action: 'restart-windows', hint: 'Save your work in other apps first.' },
   failed: { text: 'WSL couldn’t be installed.', button: 'Try again', action: 'install', hint: BY_YOURSELF },
+  'low-disk': { text: 'There isn’t enough free space to install WSL.', button: 'Install WSL', action: 'install',
+    hint: 'Windows decides where WSL goes, so space elsewhere doesn’t help. Free up space (Settings › System › Storage), then press Install WSL again.' },
+  unfinished: { text: 'WSL still isn’t ready after the restart. Its installer last said:', button: 'Try again',
+    action: 'install', hint: BY_YOURSELF },
 }
 let wslAction = null
 
