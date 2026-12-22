@@ -18,18 +18,17 @@ import assert from 'node:assert/strict'
 const ui = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui')
 const CHROME = process.env.CHROME || 'google-chrome'
 
-// Records what the page asks of the app; window.push(state) sends it a state.
+// Records what the page asks of the app; window.push(state) sends it a state,
+// and is there once the page listens.
 const standIn = `;(() => {
-  let listener = null
   window.calls = []
   const call = (name) => (...args) => { window.calls.push([name, ...args]); return Promise.resolve(null) }
-  window.push = (state) => listener(state)
   window.desktop = Object.freeze({
     state: () => Promise.resolve(null),
     signIn: call('signIn'), cancelSignIn: call('cancelSignIn'), open: call('open'), refresh: call('refresh'),
     signOut: call('signOut'), openWebsite: call('openWebsite'), createLocal: call('createLocal'),
     resizeLocal: call('resizeLocal'), local: call('local'), wsl: call('wsl'),
-    onState: (fn) => { listener = fn; return Promise.resolve() },
+    onState: (fn) => { window.push = fn; return Promise.resolve() },
   })
 })()`
 
