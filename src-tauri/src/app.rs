@@ -63,9 +63,16 @@ pub struct LauncherState {
     pub workspaces: Vec<Workspace>,
     /// Whether this computer can host workspaces (local/mod.rs).
     pub local_available: bool,
+    /// Where it could once WSL is added (Windows): how far adding it from
+    /// here got. Filled in when published.
+    pub wsl_setup: Option<local::setup::SetupView>,
     /// The sizes a new local workspace may take, and the one to propose; set
-    /// when this computer can host. Filled in when published.
+    /// when this computer can host and gives workspaces a size (not on WSL).
+    /// Filled in when published.
     pub local_sizes: Option<local::machine::SizeBounds>,
+    /// The drives a new local workspace may go on, where it can choose (WSL);
+    /// filled in when published.
+    pub local_drives: Option<local::DriveChoice>,
     /// The workspaces this computer hosts; filled in when published.
     pub local: Vec<local::LocalView>,
     /// Why the last New workspace couldn't begin; filled in when published.
@@ -1189,9 +1196,9 @@ pub fn launcher_view(app: &AppHandle) -> LauncherState {
     let mut state = desktop(app).lock().state.clone();
     if state.screen == "workspaces" {
         state.local_available = app.state::<local::Hosting>().available();
-        if state.local_available {
-            state.local_sizes = Some(local::size_bounds());
-        }
+        state.wsl_setup = local::wsl_setup_view(app);
+        state.local_sizes = local::size_bounds(app);
+        state.local_drives = local::drive_choice(app);
         state.local = local::views(app);
         state.local_error = local::create_failed(app);
     }

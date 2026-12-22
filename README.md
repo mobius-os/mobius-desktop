@@ -41,7 +41,7 @@ Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
   (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
   interface, compiled by `build.rs` on a Mac.
 
-## Workspaces on this computer (Apple silicon Macs, macOS 13 or later)
+## Workspaces on this computer (Apple silicon Macs on macOS 13 or later, and Windows with WSL)
 
 Besides the workspaces of the account, the list has an **On this computer** section: New
 workspace runs Möbius on this Mac, in its own private Linux machine. It is the same Möbius
@@ -60,6 +60,64 @@ the Mac's own virtualization. Nothing has to be installed: the app ships Lima
   mobius.you address (phone, webhooks) is next.
 - It needs macOS 13 or later (Lima's Apple virtualization and Rosetta for Linux). On older
   macOS, and on Intel Macs, the section isn't shown; the account's workspaces work as before.
+
+### On Windows
+
+The same Möbius and setup script (`provision.sh`), in a WSL 2 distribution of its own per
+workspace (`wsl.rs`), imported from Debian 13's root filesystem (the official Docker image's
+layer, downloaded from Docker Hub on the first New workspace and checked against its digest).
+`engine.rs` picks Lima or WSL; the rest of `local/` is the same on both.
+
+- Needs WSL from the Microsoft Store. Until it works, the section is a setup wizard
+  (`setup.rs`) in four steps: **Check this PC**, **Choose a drive**, **Install**, **Restart**.
+  - The check asks Windows, without administrator rights (PowerShell, no window): its build
+    (19041 or later), virtualization (a running hypervisor, or the firmware setting), Virtual
+    Machine Platform, a pending restart, Windows' own drive's free space, and whether the WSL
+    program answers. It shows them as a checklist with a plain diagnosis: not installed, partly
+    installed (and which part is missing), a restart pending, ready, or something only the
+    person can fix (an old Windows, virtualization off in the firmware) with what to do.
+  - **Install WSL** (or **Finish installing WSL** for a partial install) needs about 3 GB free
+    on Windows' own drive, where WSL always goes (about 1.2 GB installed, plus its 0.4 GB
+    download and Windows Installer's working room), measured again as it's pressed (while it
+    can't be measured, Install waits and the card says how to add WSL by hand), and a
+    drive with 16 GB free for workspaces, picked from the computer's drives. Windows asks for
+    permission, then the app runs
+    `wsl --install --no-distribution` as administrator with no window (`wsl.rs` `install`).
+    Workspaces and the Linux download go on the chosen drive, and so does WSL's swap file
+    (`swapfile=` in `%USERPROFILE%\.wslconfig`, unless it's already set there).
+  - **Remove WSL and start over**, offered while something of WSL is there but not working,
+    asks first, then (as administrator) shuts WSL down, runs `wsl --uninstall` and turns off
+    Virtual Machine Platform and the Windows Subsystem for Linux feature; Windows then needs a
+    restart. Distributions' files stay on disk.
+  - **Restart now** follows an install or a removal. WSL ready without a restart offers
+    **Reopen Möbius**. A No in Windows' prompt changes nothing; a failure says why in WSL's
+    words, with the manual routes (Windows features and the Store, or the same command in
+    PowerShell). **Check again** asks Windows once more.
+- New workspace lists the computer's own drives with their free space, starting on the one
+  chosen in the setup; a drive with less than 16 GB free can't be chosen, and the app checks
+  again as it creates. On the drive holding the app's data the machine goes there, on any other
+  in `<drive>:\Mobius workspaces\m-<id>`, with the Linux download beside it. The start screen
+  asks for the space again every few seconds while it matters, and when its window comes back.
+- Processors and memory are WSL's own, shared by all its distributions (`.wslconfig`), so
+  the form doesn't ask for them and there's no Resize; the disk grows as it fills.
+- All WSL distributions share one Linux VM and its network, where two Dockers would undo
+  each other's rules: one workspace on this computer runs at a time. A start or a new
+  workspace is refused while another one runs or is still starting.
+- Stop ends the distribution without running anything in it, since any command in a stopped
+  one starts it again. WSL 2.6.2 and later shut it down cleanly, Möbius included; an older
+  WSL ends it at once.
+- A new workspace whose first boot was interrupted (no connection, say) is finished by its
+  next Start.
+- A workspace isn't as separate from the computer as on a Mac, where each has a virtual
+  machine of its own. Windows' drives aren't mounted and Windows programs can't be run from
+  inside (`/etc/wsl.conf`), but those are settings, not a boundary: all distributions share
+  WSL's virtual machine, and root in one can still
+  [mount a drive by hand](https://learn.microsoft.com/en-us/windows/wsl/wsl-config#automount-settings)
+  or change the settings, reaching the files the person can. New workspace says so.
+- The port reaches Windows through WSL's localhost forwarding.
+- Machines live in the app's local data folder (`%LOCALAPPDATA%\you.mobius.desktop\machines`)
+  as `Mobius-m-<id>` in `wsl --list`. A process of the app's keeps a started one running,
+  also after the app quits.
 
 ## Limits (0.2.4)
 

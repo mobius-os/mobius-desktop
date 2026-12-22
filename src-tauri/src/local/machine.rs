@@ -69,7 +69,8 @@ pub struct SizeBounds {
 /// Smallest Möbius is comfortable in.
 const MIN_CPUS: u32 = 2;
 const MIN_MEMORY_GIB: u32 = 4;
-const MIN_DISK_GIB: u32 = 16;
+/// Also the free space a new workspace needs on Windows, whose disks grow (wsl.rs).
+pub const MIN_DISK_GIB: u32 = 16;
 /// The disk only grows as it fills, up to its size, so a generous ceiling costs
 /// nothing until it's used.
 const MAX_DISK_GIB: u32 = 256;

@@ -54,11 +54,20 @@ fn launcher_open(webview: Webview, app: AppHandle, url: String) {
 
 /// Creates a workspace hosted on this computer (local/mod.rs), at the size
 /// chosen on the start screen. The size is held within what this computer can
-/// give when the workspace is made, so out-of-range values are safe.
+/// give when the workspace is made, so out-of-range values are safe. On
+/// Windows it goes on `drive`, which must still have room then (local::place_on).
 #[tauri::command]
-fn launcher_create_local(webview: Webview, app: AppHandle, name: String, cpus: u32, memory_gib: u32, disk_gib: u32) {
+fn launcher_create_local(
+    webview: Webview,
+    app: AppHandle,
+    name: String,
+    cpus: u32,
+    memory_gib: u32,
+    disk_gib: u32,
+    drive: Option<String>,
+) {
     if from_launcher(&webview) && app.state::<local::Hosting>().available() {
-        local::spawn_create(&app, name, local::machine::Size { cpus, memory_gib, disk_gib });
+        local::spawn_create(&app, name, local::machine::Size { cpus, memory_gib, disk_gib }, drive);
     }
 }
 
@@ -95,6 +104,26 @@ fn launcher_local(webview: Webview, app: AppHandle, id: String, action: String) 
         "delete" => local::confirm_delete(&app, id),
         "copy-setup-code" => local::copy_setup_code(&app, &id),
         "check-setup" => local::spawn_refresh(&app),
+        _ => {}
+    }
+}
+
+/// The WSL setup on the start screen's On this computer section (local::setup):
+/// "check" this PC again, "install" (or finish) with workspaces on `drive`,
+/// "remove" WSL to start over (asked first), "restart-windows", "reopen" the
+/// app once WSL is ready, and "check-space" to measure the drives again.
+#[tauri::command]
+fn launcher_wsl(webview: Webview, app: AppHandle, action: String, drive: Option<String>) {
+    if !from_launcher(&webview) {
+        return;
+    }
+    match action.as_str() {
+        "check" => local::spawn_check_wsl(&app),
+        "install" => local::spawn_install_wsl(&app, drive),
+        "remove" => local::confirm_remove_wsl(&app),
+        "restart-windows" => local::spawn_restart_for_wsl(&app),
+        "reopen" => local::reopen_for_wsl(&app),
+        "check-space" => local::recheck_space(&app),
         _ => {}
     }
 }
@@ -202,6 +231,7 @@ pub fn run() {
             launcher_create_local,
             launcher_resize_local,
             launcher_local,
+            launcher_wsl,
             native_sign_out,
             native_show_workspace_list,
             native_start_dictation,
@@ -213,6 +243,7 @@ pub fn run() {
             native::dictation::init(&handle);
             app.manage(app::Desktop::new(&handle));
             app.manage(local::Hosting::new(&handle));
+            local::spawn_check_wsl(&handle);
             // Installed builds register the link with the computer; this covers running from source.
             #[cfg(any(windows, target_os = "linux"))]
             let _ = app.deep_link().register_all();

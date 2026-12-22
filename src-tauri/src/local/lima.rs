@@ -156,16 +156,10 @@ impl Lima {
         self.run(&["delete", "--force", name]).map(|_| ())
     }
 
-    /// Runs a command as root inside a running machine and returns what it printed.
-    pub fn as_root(&self, name: &str, command: &[&str]) -> Result<String, String> {
-        // --workdir: the Mac's current folder isn't shared with the machine.
-        let mut args = vec!["shell", "--workdir", "/", name, "sudo"];
-        args.extend_from_slice(command);
-        self.run(&args)
-    }
-
-    /// Like `as_root`, but gives up after `within` (`run_within`).
+    /// Runs a command as root inside a running machine and returns what it
+    /// printed, giving up after `within` (`run_within`).
     pub fn as_root_within(&self, name: &str, command: &[&str], within: Duration) -> Result<String, String> {
+        // --workdir: the Mac's current folder isn't shared with the machine.
         let mut args = vec!["shell", "--workdir", "/", name, "sudo"];
         args.extend_from_slice(command);
         self.run_within(&args, within)

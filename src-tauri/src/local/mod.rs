@@ -1,10 +1,12 @@
 //! Workspaces hosted on this computer.
 //!
-//! Each one is Möbius running in its own private Linux machine (machine.rs,
-//! mobius-host.yaml), which Lima runs with the Mac's own virtualization
-//! (lima.rs). The app remembers which workspaces are its own
-//! (`localWorkspaces` in settings.json); Lima knows whether each machine is
-//! running. Machines keep running when the app quits, like a cloud workspace.
+//! Each one is Möbius running in its own Linux machine (machine.rs): on a Mac
+//! a virtual machine Lima runs with the Mac's own virtualization (lima.rs,
+//! mobius-host.yaml), on Windows a WSL distribution, which isn't as separate
+//! from the computer (wsl.rs); engine.rs picks. The app
+//! remembers which workspaces are its own (`localWorkspaces` in
+//! settings.json); the engine knows whether each machine is running. Machines
+//! keep running when the app quits, like a cloud workspace.
 //!
 //! For now a local workspace is reachable on this computer only, at
 //! http://127.0.0.1:<port>, and signs people in itself. Möbius creates its
@@ -13,16 +15,26 @@
 //! opens by itself only once Möbius says it has its owner. Reaching it from
 //! a phone comes with its mobius.you address.
 
+pub mod engine;
 pub mod lima;
 pub mod machine;
+pub mod setup;
+pub mod wsl;
 
-use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::app::{self, desktop};
-use lima::{Lima, Listing, Machine};
+use engine::Engine;
+use lima::{Listing, Machine};
 use machine::Size;
 
 const REGISTRY: &str = "localWorkspaces";
@@ -35,6 +47,9 @@ const GUEST_CALL_WITHIN: Duration = Duration::from_secs(30);
 /// How long opening a workspace waits for its sign-in pass before it opens
 /// and asks to sign in instead.
 const SIGN_IN_PASS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a start waits for WSL to be done with another workspace.
+const SETTLES_WITHIN: Duration = Duration::from_secs(5);
 const NAME_MAX: usize = 60;
 /// Under a running workspace whose machine still has an older setup script.
 const SETUP_PENDING: &str = "Stop and start it once to turn on Möbius updates.";
@@ -50,7 +65,8 @@ pub struct LocalWorkspace {
     pub machine: String,
     pub port: u16,
     /// Which setup script its machine has (`machine::SETUP`); 0 for one made
-    /// before the app kept count, which the next start brings up to date.
+    /// before the app kept count, or whose creation didn't get that far, which
+    /// the next start brings up to date or finishes.
     #[serde(default)]
     pub setup: u32,
 }
@@ -101,7 +117,7 @@ const START_STEPS: &[&str] = &["Starting the machine", "Starting Möbius"];
 const STOP_STEPS: &[&str] = &["Stopping Möbius", "Stopping the machine"];
 /// What creating one goes through (`create`).
 const CREATE_STEPS: &[&str] = &[
-    "Preparing a private Linux machine",
+    "Preparing a Linux machine",
     "Starting it and installing Docker",
     "Downloading Möbius, which takes several minutes",
     "Getting Möbius ready",
@@ -215,8 +231,10 @@ enum Phase {
 }
 
 pub struct Hosting {
-    /// None where the app can't host workspaces (see `hosting_lima`).
-    lima: Option<Lima>,
+    /// None where the app can't host workspaces (see `Hosting::new`).
+    engine: Option<Engine>,
+    /// Windows: setting WSL up from the start screen, and checking it works.
+    wsl_setup: Option<setup::Setup>,
     phases: Mutex<HashMap<String, Phase>>,
     machines: Mutex<Inventory>,
     /// What is known of each running workspace's owner, by workspace id.
@@ -231,6 +249,66 @@ pub struct Hosting {
     /// and Delete to cancel opens. Never taken on the main thread, which
     /// installs the view while it is held.
     installing: Mutex<()>,
+    /// One per workspace, held shared by each read inside its machine nobody
+    /// pressed Start for (`read_inside`): Stop and Delete wait for those.
+    reading: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// Which workspace is on its way to running, where only one may run at a
+    /// time (WSL). Held through a StartSlot.
+    starting: Mutex<Option<Starting>>,
+    /// Where only one may run at a time (WSL), held shared by each read inside
+    /// a machine for as long as it takes (`read_inside`), as it would start one
+    /// that has just stopped, and by a start from taking its slot until it
+    /// knows what runs (`ask_to_start`).
+    entering: tauri::async_runtime::RwLock<()>,
+}
+
+/// The workspace a StartSlot is held for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Starting {
+    /// None while a new workspace hasn't been given one yet.
+    id: Option<String>,
+    name: String,
+}
+
+/// The one start under way where only one workspace may run at a time: taken
+/// before looking at what runs, and kept until the machine shows as running or
+/// its failure has been looked into, so two starts never both find none.
+struct StartSlot<'a>(&'a Hosting);
+
+impl StartSlot<'_> {
+    /// A new workspace got its id.
+    fn is_for(&self, id: &str) {
+        if let Some(starting) = self.0.starting().as_mut() {
+            starting.id = Some(id.to_string());
+        }
+    }
+}
+
+impl Drop for StartSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.starting() = None;
+    }
+}
+
+/// Whether a workspace's machine may start now.
+enum Admission<'a> {
+    /// It may; the slot, where only one runs at a time, is kept until it has.
+    Go(Option<StartSlot<'a>>),
+    /// It may not, and why.
+    No(String),
+    /// The same workspace is already being started (a second press).
+    Already,
+}
+
+/// What a Start finds, which says what it has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartFrom {
+    /// The machine runs: only Möbius in it may have to be started.
+    Running,
+    Stopped,
+    /// Its creation was interrupted: it's finished and started anew, whether
+    /// it runs or not.
+    Unfinished,
 }
 
 /// What Lima said about the machines, kept in order: a look at Lima that began
@@ -304,24 +382,40 @@ pub struct OpenTicket {
 }
 
 impl Hosting {
+    /// Lima on a Mac; on Windows WSL once its program answers, with the
+    /// setup wizard checking the rest in the background (`spawn_check_wsl`).
     pub fn new(app: &AppHandle) -> Self {
-        Self::with(hosting_lima(app))
+        let wsl = if cfg!(all(windows, target_arch = "x86_64")) { windows_wsl(app) } else { None };
+        let engine = match &wsl {
+            Some(wsl) => wsl.installed().then(|| Engine::Wsl(wsl.clone())),
+            None => hosting_lima(app).map(Engine::Lima),
+        };
+        Self { wsl_setup: wsl.map(setup::Setup::new), ..Self::with(engine) }
     }
 
-    fn with(lima: Option<Lima>) -> Self {
+    fn with(engine: Option<Engine>) -> Self {
         Self {
-            lima,
+            engine,
+            wsl_setup: None,
             phases: Mutex::default(),
             machines: Mutex::default(),
             setup: Mutex::default(),
             create_failed: Mutex::default(),
             stops: Mutex::default(),
             installing: Mutex::default(),
+            reading: Mutex::default(),
+            starting: Mutex::default(),
+            entering: tauri::async_runtime::RwLock::default(),
         }
     }
 
     pub fn available(&self) -> bool {
-        self.lima.is_some()
+        self.engine.is_some()
+    }
+
+    /// Whether workspaces here are given a size, and can be resized (not on WSL).
+    pub fn sizes(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::sizes)
     }
 
     fn phases(&self) -> std::sync::MutexGuard<'_, HashMap<String, Phase>> {
@@ -365,6 +459,160 @@ impl Hosting {
         let installing = self.installing();
         let stops = self.stops().get(&ticket.id).copied().unwrap_or(0);
         (stops == ticket.stops).then_some(installing)
+    }
+
+    fn starting(&self) -> std::sync::MutexGuard<'_, Option<Starting>> {
+        self.starting.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn one_running_at_a_time(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::one_running_at_a_time)
+    }
+
+    /// Takes the one start there may be at a time (None where several may
+    /// run), or says which workspace has it. Before looking at what runs.
+    fn take_slot(&self, id: Option<&str>, name: &str) -> Result<Option<StartSlot<'_>>, Starting> {
+        if !self.one_running_at_a_time() {
+            return Ok(None);
+        }
+        let mut starting = self.starting();
+        if let Some(other) = starting.as_ref() {
+            return Err(other.clone());
+        }
+        *starting = Some(Starting { id: id.map(str::to_string), name: name.to_string() });
+        Ok(Some(StartSlot(self)))
+    }
+
+    /// Asks whether the machine of workspace `id` (None: a new one) may start:
+    /// takes the slot first, then `look`s at what runs. Where only one runs at
+    /// a time, it waits for the reads already inside a machine and holds back
+    /// the next ones until it knows, so none of them starts a machine it saw
+    /// stopped: those it held back are refused by what it saw (`read_inside`).
+    /// One the app gave up on may still start its machine, so while WSL isn't
+    /// done with it that's a No too. Asked before looking: once WSL is done,
+    /// what it started shows.
+    async fn ask_to_start(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        look: impl Future<Output = Result<(), String>>,
+        workspaces: impl FnOnce() -> Vec<LocalWorkspace>,
+    ) -> Admission<'_> {
+        let _entering = if self.one_running_at_a_time() { Some(self.entering.write().await) } else { None };
+        let slot = self.take_slot(id, name);
+        let workspaces = workspaces();
+        let entering = if matches!(slot, Ok(Some(_))) { self.still_entering(id, &workspaces).await } else { Ok(None) };
+        let looked = look.await.and(entering);
+        let entering = looked.clone().ok().flatten();
+        match (self.admit_start(id, slot, looked.map(drop), &workspaces), entering) {
+            (Admission::Go(_), Some(machine)) => {
+                let name = workspaces.iter().find(|item| item.machine == machine).map(|item| item.name.as_str());
+                Admission::No(format!(
+                    "WSL hasn't finished with “{}” yet and may still start it. Try again in a moment; if this stays, restart Windows.",
+                    name.unwrap_or("a deleted workspace")
+                ))
+            }
+            (admission, _) => admission,
+        }
+    }
+
+    /// The machine of another workspace than `id` that WSL may still start
+    /// (`Engine::still_entering`), after a moment for it to be done, as right
+    /// after a Stop. One last seen running isn't waited for: it's likely what
+    /// has to be stopped first.
+    async fn still_entering(&self, id: Option<&str>, workspaces: &[LocalWorkspace]) -> Result<Option<String>, String> {
+        let own = workspaces.iter().find(|item| Some(item.id.as_str()) == id).map(|item| item.machine.as_str());
+        let deadline = std::time::Instant::now() + SETTLES_WITHIN;
+        loop {
+            let entering = self.engine.as_ref().map_or(Ok(None), |engine| engine.still_entering(own))?;
+            let Some(machine) = entering else { return Ok(None) };
+            if self.machines().get(&machine) == Some(Machine::Running) || std::time::Instant::now() >= deadline {
+                return Ok(Some(machine));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Whether workspace `id` (None: a new one) may start, from the slot it
+    /// asked for and the look at the machines that followed. Where only one
+    /// runs at a time, not knowing what runs is a No.
+    fn admit_start<'a>(
+        &self,
+        id: Option<&str>,
+        slot: Result<Option<StartSlot<'a>>, Starting>,
+        looked: Result<(), String>,
+        workspaces: &[LocalWorkspace],
+    ) -> Admission<'a> {
+        const ONE: &str = "on Windows, one workspace on this computer runs at a time.";
+        let slot = match slot {
+            Ok(None) => return Admission::Go(None),
+            Ok(slot) => slot,
+            Err(other) if id.is_some() && other.id.as_deref() == id => return Admission::Already,
+            Err(other) => return Admission::No(format!("“{}” is still starting: {ONE}", other.name)),
+        };
+        if let Err(reason) = looked {
+            return Admission::No(format!("It isn't clear whether another workspace is running. {reason}"));
+        }
+        let machines = self.machines();
+        let running = workspaces
+            .iter()
+            .find(|item| Some(item.id.as_str()) != id && machines.get(&item.machine) == Some(Machine::Running));
+        match running {
+            Some(running) => Admission::No(format!("Stop “{}” first: {ONE}", running.name)),
+            None => Admission::Go(slot),
+        }
+    }
+
+    /// What an admitted Start of `item` finds, with its slot; None when it's
+    /// already under way, and why when it wasn't admitted. That holds for a
+    /// workspace last seen running too: it may have stopped since, and on WSL
+    /// any command in a stopped machine starts it.
+    fn start_from<'a>(
+        &self,
+        item: &LocalWorkspace,
+        admission: Admission<'a>,
+    ) -> Result<Option<(StartFrom, Option<StartSlot<'a>>)>, String> {
+        let slot = match admission {
+            Admission::Go(slot) => slot,
+            Admission::No(reason) => return Err(reason),
+            Admission::Already => return Ok(None),
+        };
+        let from = if self.engine.as_ref().is_some_and(|engine| engine.unfinished(item.setup)) {
+            StartFrom::Unfinished
+        } else if self.machines().get(&item.machine) == Some(Machine::Running) {
+            StartFrom::Running
+        } else {
+            StartFrom::Stopped
+        };
+        Ok(Some((from, slot)))
+    }
+
+    fn reading(&self, id: &str) -> Arc<RwLock<()>> {
+        self.reading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id.to_string()).or_default().clone()
+    }
+
+    /// Runs `read` inside the workspace's machine only while it runs and isn't
+    /// being stopped or deleted, asked as `read` begins: on WSL any command in
+    /// a stopped machine starts it again, and Möbius with it. The machine may
+    /// still stop before `read` gets there, so no other workspace is let
+    /// start until it's done, nor is it run once one was. None when it wasn't
+    /// run. Blocks for as long as `read` does.
+    fn read_inside<T>(&self, id: &str, machine: &str, read: impl FnOnce() -> T) -> Option<T> {
+        let _entering = self.one_running_at_a_time().then(|| self.entering.blocking_read());
+        if self.starting().as_ref().is_some_and(|starting| starting.id.as_deref() != Some(id)) {
+            return None;
+        }
+        let reading = self.reading(id);
+        let _reading = reading.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let going = matches!(self.phases().get(id), Some(Phase::Busy { status: "stopping" | "deleting", .. }));
+        let running = self.machines().get(machine) == Some(Machine::Running);
+        (running && !going).then(read)
+    }
+
+    /// Waits for the reads already inside the workspace's machine. Called once
+    /// the workspace is marked as stopping or deleting, so no other begins.
+    fn wait_for_reads(&self, id: &str) {
+        drop(self.reading(id).write().unwrap_or_else(|poisoned| poisoned.into_inner()));
     }
 
     /// Records what one check learned, against what is known now rather than
@@ -461,9 +709,171 @@ impl Hosting {
 /// Lima's Apple virtualization (vmType vz) and Rosetta for Linux need macOS 13.
 const MACOS_MIN: u32 = 13;
 
+/// 64-bit Intel and AMD Windows hosts with WSL from the Microsoft Store.
+/// Machines and the Linux download live in the app's local data folder.
+fn windows_wsl(app: &AppHandle) -> Option<wsl::Wsl> {
+    let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let data = app.path().app_local_data_dir().ok()?;
+    Some(wsl::Wsl::new(system.join("System32").join("wsl.exe"), data.join("machines"), data.join("cache")))
+}
+
+/// The start screen asks for the free space again (every few seconds while
+/// it decides something, and when its window comes back): it's measured as
+/// the state is given.
+pub fn recheck_space(app: &AppHandle) {
+    changed(app);
+}
+
+/// Where the person keeps workspaces on Windows: the drive chosen in the WSL
+/// setup, which New workspace starts on while it has room.
+const WSL_DRIVE: &str = "wslDrive";
+
+/// What the start screen shows of setting WSL up; None where there's
+/// nothing to set up (a Mac, or WSL ready and in use).
+pub fn wsl_setup_view(app: &AppHandle) -> Option<setup::SetupView> {
+    let hosting = hosting(app).inner();
+    let setup = hosting.wsl_setup.as_ref()?;
+    let drives = choice_of(&setup.wsl().drives(), &preferred_drives(app));
+    setup.view(hosting.engine.is_some(), setup.wsl().free_gib(), Some(drives))
+}
+
+/// The drives a choice starts on, in order: the one chosen in the WSL setup,
+/// then the app's own.
+fn preferred_drives(app: &AppHandle) -> Vec<String> {
+    let chosen: Option<String> = desktop(app).lock().store.get(WSL_DRIVE);
+    let app_drive = std::env::current_exe().ok().and_then(|exe| wsl::drive_name(&exe));
+    chosen.into_iter().chain(app_drive).collect()
+}
+
+/// Checks this PC for WSL in the background (at start, after an install,
+/// removal or Check again).
+pub fn spawn_check_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    if !setup.begin_check() {
+        return;
+    }
+    changed(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { check_wsl(&app).await });
+}
+
+async fn check_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    let wsl = setup.wsl().clone();
+    let probe = tauri::async_runtime::spawn_blocking(move || wsl.probe()).await.unwrap_or_default();
+    setup.checked(probe);
+    changed(app);
+}
+
+/// Installs WSL, or finishes a partial install, after Windows asks the
+/// person; workspaces go on `drive`, which must have room, and WSL's swap
+/// file too. A check follows, which usually finds a restart is next.
+pub fn spawn_install_wsl(app: &AppHandle, drive: Option<String>) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    let base = match place_on(&setup.wsl().drives(), drive.as_deref()) {
+        Ok(base) => base,
+        Err(reason) => {
+            setup.failed(reason);
+            changed(app);
+            return;
+        }
+    };
+    // Windows' drive is measured again as Install is pressed: WSL goes on
+    // only when it still has room.
+    if !setup.begin_install(setup.wsl().free_gib()) {
+        changed(app);
+        return;
+    }
+    desktop(app).lock().store.set(WSL_DRIVE, drive);
+    changed(app);
+    let config = app.path().home_dir().ok().map(|home| home.join(".wslconfig"));
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(setup) = hosting(&app).inner().wsl_setup.as_ref() else { return };
+        let wsl = setup.wsl().clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let result = wsl.install();
+            // Not on Windows' own drive: WSL's swap file goes there too. A
+            // swap file left in Temp isn't a reason to fail the install.
+            if result.is_ok() && wsl::drive_name(&base).is_some_and(|drive| drive != wsl.drive()) {
+                if let Some(config) = config {
+                    let _ = wsl::Wsl::put_swap_file(&config, &base);
+                }
+            }
+            result
+        })
+        .await
+        .unwrap_or_else(|error| Err(wsl::InstallError::Failed(error.to_string())));
+        setup.ended(result);
+        check_wsl(&app).await;
+    });
+}
+
+/// Remove WSL and start over: asked first, in a dialog of the app's own.
+pub fn confirm_remove_wsl(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let handle = app.clone();
+    let mut dialog = app
+        .dialog()
+        .message("This uninstalls the WSL program and turns off Virtual Machine Platform and the Windows Subsystem for Linux feature, then Windows needs a restart. Other Linux distributions on this PC, and apps that use WSL such as Docker Desktop, stop working until WSL is installed again; their files stay on disk. Workspaces on this computer can't run until then either.")
+        .title("Remove WSL and start over?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Remove WSL".into(), "Cancel".into()));
+    if let Some(window) = app.get_window(app::MAIN_WINDOW) {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(move |confirmed| {
+        if confirmed {
+            tauri::async_runtime::spawn(async move { remove_wsl(&handle).await });
+        }
+    });
+}
+
+async fn remove_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    if !setup.begin_remove() {
+        changed(app);
+        return;
+    }
+    changed(app);
+    let wsl = setup.wsl().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || wsl.remove())
+        .await
+        .unwrap_or_else(|error| Err(wsl::InstallError::Failed(error.to_string())));
+    setup.ended(result);
+    check_wsl(app).await;
+}
+
+/// Restart now, while Windows waits for one to finish WSL. Programs with
+/// unsaved work may still hold Windows up, as from the Start menu.
+pub fn spawn_restart_for_wsl(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().wsl_setup.as_ref() else { return };
+    if !setup.awaits_restart() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tauri::async_runtime::spawn_blocking(wsl::restart_windows)
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        if let (Err(reason), Some(setup)) = (result, hosting(&app).inner().wsl_setup.as_ref()) {
+            setup.failed(reason);
+            changed(&app);
+        }
+    });
+}
+
+/// Reopens the app once WSL is ready without a restart: this run decided at
+/// its start that it couldn't host workspaces.
+pub fn reopen_for_wsl(app: &AppHandle) {
+    if wsl_setup_view(app).is_some_and(|view| view.step == "ready") {
+        app.restart();
+    }
+}
+
 /// Apple silicon Macs on macOS 13 or later, with the app's own Lima.
 /// Development builds can point MOBIUS_LIMACTL at another limactl.
-fn hosting_lima(app: &AppHandle) -> Option<Lima> {
+fn hosting_lima(app: &AppHandle) -> Option<lima::Lima> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || macos_major()? < MACOS_MIN {
         return None;
     }
@@ -474,7 +884,7 @@ fn hosting_lima(app: &AppHandle) -> Option<Lima> {
         bundled
     }?;
     let home = app.path().home_dir().ok()?.join(".mobius-desktop/lima");
-    limactl.is_file().then(|| Lima::new(limactl, home))
+    limactl.is_file().then(|| lima::Lima::new(limactl, home))
 }
 
 /// The Mac's major version (13 for macOS 13.6), as `sw_vers` reports it.
@@ -637,16 +1047,19 @@ pub async fn sign_in(app: &AppHandle, url: &str) -> SignIn {
     let Some(id) = id_for(app, url) else { return SignIn::Ask };
     let Some(item) = find(app, &id) else { return SignIn::Ask };
     let owner_answer = update_setup(app, &item).await;
+    // No answer can also mean its machine stopped since it was last seen
+    // running. Where minting would start it again (WSL), that's asked first.
+    if owner_answer.is_none() && hosting(app).one_running_at_a_time() && look(app).await.is_err() {
+        return SignIn::KeepLauncher;
+    }
     // No point minting when Möbius just said it has no owner: its setup code is
     // shown instead. Otherwise — it has one, or couldn't be reached — try the
     // ordinary mint; it signs in an existing owner and creates none.
     let pass = if owner_answer == Some(true) {
         None
     } else {
-        let machine_name = item.machine;
-        blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN, false)))
+        reading_inside(app, &item, |engine, machine| mint_pass(engine, machine, SIGN_IN_PASS_WITHIN, false))
             .await
-            .ok()
             .flatten()
     };
     decide_sign_in(owner_answer, pass)
@@ -659,11 +1072,7 @@ pub async fn sign_in(app: &AppHandle, url: &str) -> SignIn {
 /// a managed-SSO workspace, or a mint that stalled); Create then leaves the
 /// launcher showing the setup code instead of opening the setup form.
 async fn bootstrap_sign_in(app: &AppHandle, item: &LocalWorkspace) -> Option<String> {
-    let machine_name = item.machine.clone();
-    blocking_value(app, move |lima| Ok(mint_pass(lima, &machine_name, SIGN_IN_PASS_WITHIN, true)))
-        .await
-        .ok()
-        .flatten()
+    reading_inside(app, item, |engine, machine| mint_pass(engine, machine, SIGN_IN_PASS_WITHIN, true)).await.flatten()
 }
 
 /// Mints the pass with the backend Möbius chose when it started (it records
@@ -687,13 +1096,13 @@ exec timeout 8 python3 -m app.desktop_sign_in "$@""#;
 /// owner when there is none yet. Only Create sets it; merely opening a machine
 /// never does, so an ordinary Open of an unconfigured machine creates no owner
 /// and leaves its setup code intact (`app.desktop_sign_in`).
-fn mint_pass(lima: &Lima, machine_name: &str, within: Duration, create: bool) -> Option<String> {
+fn mint_pass(engine: &Engine, machine_name: &str, within: Duration, create: bool) -> Option<String> {
     let mut command = vec!["docker", "exec", "--user", "mobius", "mobius", "sh", "-c", MINT];
     if create {
         // `sh -c SCRIPT $0 $1` makes "$@" the module's arguments (here --create).
         command.extend(["mobius-desktop-sign-in", "--create"]);
     }
-    let out = lima.as_root_within(machine_name, &command, within).ok()?;
+    let out = engine.as_root_within(machine_name, &command, within).ok()?;
     let pass = out.trim();
     (!pass.is_empty() && !pass.contains(char::is_whitespace)).then(|| pass.to_string())
 }
@@ -715,14 +1124,21 @@ pub fn spawn_refresh(app: &AppHandle) {
     tauri::async_runtime::spawn(async move { refresh(&app).await });
 }
 
-async fn refresh(app: &AppHandle) {
-    let Some(lima) = hosting(app).lima.clone() else { return };
+/// Asks Lima how the machines are now, or says why it couldn't tell.
+async fn look(app: &AppHandle) -> Result<(), String> {
     let look = hosting(app).machines().look();
-    if let Ok(Ok(listing)) = tauri::async_runtime::spawn_blocking(move || lima.machines()).await {
-        if hosting(app).machines().keep_list(look, listing) {
-            changed(app);
-        }
+    let listing = blocking_value(app, |engine| engine.machines()).await?;
+    if hosting(app).machines().keep_list(look, listing) {
+        changed(app);
     }
+    Ok(())
+}
+
+async fn refresh(app: &AppHandle) {
+    if !hosting(app).available() {
+        return;
+    }
+    let _ = look(app).await;
     let running: Vec<LocalWorkspace> = {
         let machines = hosting(app).machines().machines.clone();
         registry(app).into_iter().filter(|item| machines.get(&item.machine) == Some(&Machine::Running)).collect()
@@ -761,13 +1177,12 @@ async fn update_setup(app: &AppHandle, item: &LocalWorkspace) -> Option<bool> {
     let answer = needs_owner(item.port).await;
     let before = hosting(app).setup().get(&item.id).cloned();
     let code = if Setup::needs_code(before.as_ref(), answer) {
-        let machine_name = item.machine.clone();
         // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
-        let read = blocking_value(app, move |lima| {
-            lima.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
-        })
-        .await;
-        read.ok().and_then(|text| setup_code(&text))
+        let command = ["docker", "exec", "mobius", "cat", "/data/setup-code"];
+        reading_inside(app, item, move |engine, machine| engine.as_root_within(machine, &command, GUEST_CALL_WITHIN))
+            .await
+            .and_then(Result::ok)
+            .and_then(|text| setup_code(&text))
     } else {
         None
     };
@@ -784,12 +1199,16 @@ fn setup_code(text: &str) -> Option<String> {
     shaped.then(|| code.to_string())
 }
 
-/// Puts a workspace's setup code on the Mac's clipboard.
+/// Puts a workspace's setup code on the clipboard.
 pub fn copy_setup_code(app: &AppHandle, id: &str) {
     use std::io::Write;
     let Some(Setup::Code(code)) = hosting(app).setup().get(id).cloned() else { return };
-    let copied = std::process::Command::new("/usr/bin/pbcopy")
-        .stdin(std::process::Stdio::piped())
+    let mut command = std::process::Command::new(if cfg!(windows) { "clip.exe" } else { "/usr/bin/pbcopy" });
+    command.stdin(std::process::Stdio::piped());
+    // No console window for clip.exe (CREATE_NO_WINDOW).
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let copied = command
         .spawn()
         .and_then(|mut child| {
             child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(code.as_bytes()))?;
@@ -800,18 +1219,38 @@ pub fn copy_setup_code(app: &AppHandle, id: &str) {
     }
 }
 
-async fn blocking(app: &AppHandle, call: impl FnOnce(&Lima) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+async fn blocking(app: &AppHandle, call: impl FnOnce(&Engine) -> Result<(), String> + Send + 'static) -> Result<(), String> {
     blocking_value(app, call).await
 }
 
 async fn blocking_value<T: Send + 'static>(
     app: &AppHandle,
-    call: impl FnOnce(&Lima) -> Result<T, String> + Send + 'static,
+    call: impl FnOnce(&Engine) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let lima = hosting(app).lima.clone().ok_or("This computer can't host workspaces.")?;
-    tauri::async_runtime::spawn_blocking(move || call(&lima))
+    let engine = hosting(app).engine.clone().ok_or("This computer can't host workspaces.")?;
+    tauri::async_runtime::spawn_blocking(move || call(&engine))
         .await
         .map_err(|_| "The app stopped while working on the workspace.".to_string())?
+}
+
+/// Reads something inside the workspace's machine without ever starting it
+/// (`Hosting::read_inside`). Bound `read`: Stop waits for it.
+async fn reading_inside<T: Send + 'static>(
+    app: &AppHandle,
+    item: &LocalWorkspace,
+    read: impl FnOnce(&Engine, &str) -> T + Send + 'static,
+) -> Option<T> {
+    let (handle, id, machine) = (app.clone(), item.id.clone(), item.machine.clone());
+    blocking_value(app, move |engine| Ok(hosting(&handle).read_inside(&id, &machine, || read(engine, &machine))))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Waits off the main thread for `Hosting::wait_for_reads`.
+async fn wait_for_reads(app: &AppHandle, id: &str) {
+    let (handle, id) = (app.clone(), id.to_string());
+    let _ = tauri::async_runtime::spawn_blocking(move || hosting(&handle).wait_for_reads(&id)).await;
 }
 
 /// Lines on the app's output (the terminal under `npm start`) for one start or
@@ -891,23 +1330,118 @@ fn new_id() -> String {
 
 /// The sizes a new local workspace may take on this computer, and the one the
 /// start screen proposes (ui/launcher.js shows these as the form's limits).
-pub fn size_bounds() -> machine::SizeBounds {
-    machine::SizeBounds::for_host()
+/// None where workspaces aren't given a size (WSL): the form doesn't ask.
+pub fn size_bounds(app: &AppHandle) -> Option<machine::SizeBounds> {
+    hosting(app).sizes().then(machine::SizeBounds::for_host)
 }
 
-/// Creates a workspace on this computer at the chosen `size` and opens it once
-/// Möbius answers, unless its setup code has to be copied first: then the start
+/// Asks whether the machine of workspace `id` (None: a new one) may start
+/// (`Hosting::ask_to_start`).
+async fn ask_to_start<'a>(app: &'a AppHandle, id: Option<&str>, name: &str) -> Admission<'a> {
+    hosting(app).inner().ask_to_start(id, name, look(app), || registry(app)).await
+}
+
+/// What the New workspace form offers where workspaces can go on any drive
+/// (WSL): each of the computer's drives, whether it has room, and the one to
+/// start on. None where they can't (Lima).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveChoice {
+    /// The free space a new workspace needs on its drive, in GB.
+    pub needs_gib: u32,
+    pub drives: Vec<DriveView>,
+    /// The drive the form starts on: none when no drive has room.
+    pub suggested: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveView {
+    pub name: String,
+    pub free_gib: u64,
+    /// Whether it has the room a workspace needs; the form can't choose it otherwise.
+    pub enough: bool,
+}
+
+pub fn drive_choice(app: &AppHandle) -> Option<DriveChoice> {
+    let drives = hosting(app).engine.as_ref()?.drives()?;
+    Some(choice_of(&drives, &preferred_drives(app)))
+}
+
+/// Each drive with whether it has room, starting on the first of
+/// `preferred` that has, or else on the one with the most free space that does.
+fn choice_of(drives: &[wsl::Drive], preferred: &[String]) -> DriveChoice {
+    let roomy = |drive: &&wsl::Drive| drive.free_gib >= u64::from(machine::MIN_DISK_GIB);
+    let suggested = preferred
+        .iter()
+        .find_map(|name| drives.iter().filter(roomy).find(|drive| name.eq_ignore_ascii_case(&drive.name)))
+        .or_else(|| drives.iter().filter(roomy).max_by_key(|drive| drive.free_gib))
+        .map(|drive| drive.name.clone());
+    DriveChoice {
+        needs_gib: machine::MIN_DISK_GIB,
+        drives: drives
+            .iter()
+            .map(|drive| DriveView { name: drive.name.clone(), free_gib: drive.free_gib, enough: roomy(&drive) })
+            .collect(),
+        suggested,
+    }
+}
+
+/// Where a workspace on drive `chosen` goes, asked again as it's made (space
+/// changes), or why it can't go there.
+fn place_on(drives: &[wsl::Drive], chosen: Option<&str>) -> Result<PathBuf, String> {
+    let chosen = chosen.ok_or("Choose a drive for it.")?;
+    let drive = drives
+        .iter()
+        .find(|drive| drive.name.eq_ignore_ascii_case(chosen))
+        .ok_or_else(|| format!("{chosen} isn't there any more. Choose another drive."))?;
+    let needs = machine::MIN_DISK_GIB;
+    if drive.free_gib < u64::from(needs) {
+        return Err(format!(
+            "{} has {} GB free, and a workspace needs {needs} GB. Choose another drive or free up space.",
+            drive.name, drive.free_gib
+        ));
+    }
+    Ok(drive.base.clone())
+}
+
+/// Creates a workspace on this computer at the chosen `size` (on `drive`,
+/// where workspaces can go on any drive: WSL) and opens it once Möbius
+/// answers, unless its setup code has to be copied first: then the start
 /// screen shows it.
-pub fn spawn_create(app: &AppHandle, name: String, size: Size) {
+pub fn spawn_create(app: &AppHandle, name: String, size: Size, drive: Option<String>) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { create(&app, name, size).await });
+    tauri::async_runtime::spawn(async move { create(&app, name, size, drive).await });
 }
 
-async fn create(app: &AppHandle, name: String, size: Size) {
+async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>) {
     if !hosting(app).available() {
         return;
     }
     let name = clean_name(&name);
+    // Made and started in one go, so only while no other one runs or starts
+    // (WSL). The slot is kept to the end of this, whichever way it goes.
+    let slot = match ask_to_start(app, None, &name).await {
+        Admission::Go(slot) => slot,
+        Admission::No(reason) => {
+            *hosting(app).create_failed() = Some(format!("The workspace wasn't created. {reason}"));
+            changed(app);
+            return;
+        }
+        Admission::Already => return,
+    };
+    // Never on a drive without room, whatever the start screen sent.
+    let base = match hosting(app).engine.as_ref().and_then(Engine::drives) {
+        None => None,
+        Some(drives) => match place_on(&drives, drive.as_deref()) {
+            Ok(base) => Some(base),
+            Err(reason) => {
+                *hosting(app).create_failed() = Some(format!("The workspace wasn't created. {reason}"));
+                changed(app);
+                return;
+            }
+        },
+    };
     // Never beyond what this computer can give, whatever the start screen sent.
     let size = size.clamped(&machine::SizeBounds::for_host());
     // Saved first, so a workspace that fails halfway can still be seen and
@@ -916,7 +1450,7 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
         let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
         let id = new_id();
-        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, setup: machine::SETUP };
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, setup: 0 };
         list.push(item.clone());
         Ok(item)
     });
@@ -929,6 +1463,9 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     }
     changed(app);
     let Ok(item) = reserved else { return };
+    if let Some(slot) = &slot {
+        slot.is_for(&item.id);
+    }
     let (id, port) = (item.id.clone(), item.port);
     let ticket = hosting(app).ticket(&id);
     let Size { cpus, memory_gib, disk_gib } = size;
@@ -937,15 +1474,16 @@ async fn create(app: &AppHandle, name: String, size: Size) {
         format_args!("creating: {cpus} CPUs, {memory_gib} GiB memory, {disk_gib} GiB disk, port {port}"),
     );
 
-    let definition = machine::definition(size, port);
     let machine_name = item.machine.clone();
-    let mut result = blocking(app, move |lima| lima.create(&machine_name, &definition)).await;
+    let mut result = blocking(app, move |engine| engine.create(&machine_name, size, port, base.as_deref())).await;
     if result.is_ok() {
+        // Only now: until then a Start has to finish it first.
+        remember_setup(app, &id, &progress);
         progress.note("machine created; starting it and installing Docker");
         hosting(app).step_at(&id, "creating", CREATE_STEPS, 1);
         changed(app);
         let machine_name = item.machine.clone();
-        result = blocking(app, move |lima| lima.start(&machine_name)).await;
+        result = blocking(app, move |engine| engine.start(&machine_name)).await;
         if result.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
         }
@@ -982,12 +1520,12 @@ async fn create(app: &AppHandle, name: String, size: Size) {
     }
 }
 
-/// "My Mac" when empty; at most NAME_MAX characters, on one line.
+/// "My Mac" ("My PC" on Windows) when empty; at most NAME_MAX characters, on one line.
 fn clean_name(name: &str) -> String {
     let one_line: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let short: String = one_line.chars().take(NAME_MAX).collect();
     if short.is_empty() {
-        "My Mac".into()
+        if cfg!(windows) { "My PC" } else { "My Mac" }.into()
     } else {
         short
     }
@@ -1002,9 +1540,24 @@ pub fn spawn_start(app: &AppHandle, id: String, open: bool) {
 
 async fn start(app: &AppHandle, id: &str, open: bool) {
     let Some(item) = find(app, id) else { return };
-    // What Lima says now, not at the last look: a running machine isn't started again.
-    refresh(app).await;
-    let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
+    // Looks at what Lima says now, not at the last look: a running machine
+    // isn't started again. Where only one may run, the slot this got is kept to
+    // the end, when the machine shows as running or its failure was looked into.
+    let admission = ask_to_start(app, Some(id), &item.name).await;
+    // As remembered now: a creation may have just finished it.
+    let Some(item) = find(app, id) else { return };
+    let (from, _slot) = match hosting(app).inner().start_from(&item, admission) {
+        Ok(Some(start)) => start,
+        Ok(None) => return,
+        Err(reason) => {
+            if let Some(before) = hosting(app).begin_from(id, "starting", "Starting…") {
+                hosting(app).end_unchanged(id, before, Some(reason));
+            }
+            changed(app);
+            return;
+        }
+    };
+    let (running, unfinished) = (from == StartFrom::Running, from == StartFrom::Unfinished);
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
     }
@@ -1017,22 +1570,36 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     if running {
         // Möbius may be stopped in a running machine (a Stop whose machine
         // didn't stop): docker doesn't bring back a container it was told to
-        // stop, so start it. A no-op when it runs; one that isn't made yet
-        // is left to the machine's own service, as before.
+        // stop, so start it. A no-op when it runs. One that isn't made yet is
+        // left to the machine's own service, once its setup got through: on
+        // WSL the start this runs from may have failed in it.
         progress.note("machine already running; starting Möbius in it");
         let machine_name = item.machine.clone();
-        let started = blocking_value(app, move |lima| {
-            lima.as_root_within(&machine_name, &["docker", "start", "mobius"], GUEST_CALL_WITHIN)
+        let started = blocking_value(app, move |engine| {
+            engine.as_root_within(&machine_name, &["docker", "start", "mobius"], GUEST_CALL_WITHIN)
         })
         .await;
         if let Err(reason) = started {
             progress.note(format_args!("Möbius wasn't started: {reason}"));
+            let machine_name = item.machine.clone();
+            result = blocking(app, move |engine| engine.set_up_again(&machine_name)).await;
         }
     } else {
-        bring_setup_up_to_date(app, &item, &progress).await;
-        progress.note("starting the machine");
-        let machine_name = item.machine.clone();
-        result = blocking(app, move |lima| lima.start(&machine_name)).await;
+        if unfinished {
+            progress.note("finishing the machine, whose creation was interrupted");
+            let (machine_name, port) = (item.machine.clone(), item.port);
+            result = blocking(app, move |engine| engine.finish(&machine_name, port)).await;
+            if result.is_ok() {
+                remember_setup(app, id, &progress);
+            }
+        } else {
+            bring_setup_up_to_date(app, &item, &progress).await;
+        }
+        if result.is_ok() {
+            progress.note("starting the machine");
+            let machine_name = item.machine.clone();
+            result = blocking(app, move |engine| engine.start(&machine_name)).await;
+        }
         if result.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
             progress.note("machine started");
@@ -1042,7 +1609,9 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     }
     if result.is_ok() {
         progress.note(format_args!("waiting for Möbius on port {}", item.port));
-        result = wait_ready(item.port, READY_WITHIN, &progress, || {}).await;
+        // One just finished downloads Möbius now, as a new one does.
+        let within = if unfinished { FIRST_READY_WITHIN } else { READY_WITHIN };
+        result = wait_ready(item.port, within, &progress, || {}).await;
     }
     progress.end(&result);
     let ready = result.is_ok();
@@ -1066,19 +1635,22 @@ async fn bring_setup_up_to_date(app: &AppHandle, item: &LocalWorkspace, progress
     }
     progress.note(format_args!("giving the machine setup {} (it had {})", machine::SETUP, item.setup));
     let (machine_name, port) = (item.machine.clone(), item.port);
-    match blocking(app, move |lima| lima.reprovision(&machine_name, port)).await {
-        Ok(()) => {
-            let saved = update_registry(app, |list| {
-                if let Some(entry) = list.iter_mut().find(|entry| entry.id == item.id) {
-                    entry.setup = machine::SETUP;
-                }
-                Ok(())
-            });
-            if let Err(reason) = saved {
-                progress.note(format_args!("the new setup wasn't remembered: {reason}"));
-            }
-        }
+    match blocking(app, move |engine| engine.reprovision(&machine_name, port)).await {
+        Ok(()) => remember_setup(app, &item.id, progress),
         Err(reason) => progress.note(format_args!("the setup wasn't updated: {reason}")),
+    }
+}
+
+/// Remembers that the workspace's machine has the current setup.
+fn remember_setup(app: &AppHandle, id: &str, progress: &Progress) {
+    let saved = update_registry(app, |list| {
+        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+            entry.setup = machine::SETUP;
+        }
+        Ok(())
+    });
+    if let Err(reason) = saved {
+        progress.note(format_args!("the new setup wasn't remembered: {reason}"));
     }
 }
 
@@ -1109,33 +1681,22 @@ async fn stop(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "stopping", "Stopping…") {
         return;
     }
-    hosting(app).step_at(id, "stopping", STOP_STEPS, 0);
+    let mobius_first = hosting(app).engine.as_ref().is_some_and(Engine::stops_mobius_first);
+    hosting(app).step_at(id, "stopping", STOP_STEPS, if mobius_first { 0 } else { 1 });
     // An open Start promised earlier must not show the stopped workspace.
     hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
     let progress = Progress::begin(&item, "stopping");
-    // Möbius first, so it shuts down in its own time (docker's 10 s) before
-    // the machine goes. A machine that doesn't run, or a Möbius that is
-    // already gone, has nothing to stop here: the machine is stopped anyway.
-    let machine_name = item.machine.clone();
-    // Bounded: a guest call that never returns must not keep the machine running.
-    let stopped = blocking_value(app, move |lima| {
-        lima.as_root_within(&machine_name, &["docker", "stop", "mobius"], GUEST_CALL_WITHIN)
+    wait_for_reads(app, id).await;
+    let (handle, row, machine_name) = (app.clone(), id.to_string(), item.machine.clone());
+    let result = blocking(app, move |engine| {
+        stop_machine(engine, &machine_name, &progress, || {
+            hosting(&handle).step_at(&row, "stopping", STOP_STEPS, 1);
+            changed(&handle);
+        })
     })
     .await;
-    match stopped {
-        Ok(_) => progress.note("Möbius stopped"),
-        Err(reason) => progress.note(format_args!("Möbius wasn't stopped first: {reason}")),
-    }
-    hosting(app).step_at(id, "stopping", STOP_STEPS, 1);
-    changed(app);
-    let machine_name = item.machine.clone();
-    let result = blocking(app, move |lima| lima.stop(&machine_name)).await;
-    match &result {
-        Ok(()) => progress.note("machine stopped"),
-        Err(reason) => progress.note(format_args!("failed: {reason}")),
-    }
     // Kept before the row stops being busy, so no older or failed look at
     // Lima can show it running again.
     if result.is_ok() {
@@ -1143,6 +1704,28 @@ async fn stop(app: &AppHandle, id: &str) {
     }
     hosting(app).end(id, result);
     refresh(app).await;
+}
+
+/// Stops a workspace's machine: Möbius in it first, where that can't start a
+/// machine that has already stopped, so it shuts down in its own time (docker's
+/// 10 s). `then` is called before the machine itself is stopped.
+fn stop_machine(engine: &Engine, name: &str, progress: &Progress, then: impl FnOnce()) -> Result<(), String> {
+    if engine.stops_mobius_first() {
+        // A Möbius that is already gone has nothing to stop here: the machine
+        // is stopped anyway. Bounded: a guest call that never returns must not
+        // keep the machine running.
+        match engine.as_root_within(name, &["docker", "stop", "mobius"], GUEST_CALL_WITHIN) {
+            Ok(_) => progress.note("Möbius stopped"),
+            Err(reason) => progress.note(format_args!("Möbius wasn't stopped first: {reason}")),
+        }
+        then();
+    }
+    let result = engine.stop(name);
+    match &result {
+        Ok(()) => progress.note("machine stopped"),
+        Err(reason) => progress.note(format_args!("failed: {reason}")),
+    }
+    result
 }
 
 fn close_if_open(app: &AppHandle, item: &LocalWorkspace) {
@@ -1177,7 +1760,7 @@ async fn resize(app: &AppHandle, id: &str, ask: ResizeRequest) {
     // What Lima says now, read within this attempt: whether it runs, and how
     // big its settings make it. A failed read isn't taken for the present size.
     let look = hosting(app).machines().look();
-    let listing = blocking_value(app, |lima| lima.machines()).await.ok();
+    let listing = blocking_value(app, |engine| engine.machines()).await.ok();
     if let Some(listing) = &listing {
         hosting(app).machines().keep_list(look, listing.clone());
     }
@@ -1206,7 +1789,7 @@ async fn resize(app: &AppHandle, id: &str, ask: ResizeRequest) {
 
     if running {
         let machine_name = item.machine.clone();
-        if let Err(reason) = blocking(app, move |lima| lima.stop(&machine_name)).await {
+        if let Err(reason) = blocking(app, move |engine| engine.stop(&machine_name)).await {
             progress.end(&Err(reason.clone()));
             hosting(app).end(id, Err(format!("Its size wasn't changed: it couldn't be stopped. {reason}")));
             refresh(app).await;
@@ -1219,7 +1802,7 @@ async fn resize(app: &AppHandle, id: &str, ask: ResizeRequest) {
     }
 
     let machine_name = item.machine.clone();
-    let refused = blocking(app, move |lima| lima.resize(&machine_name, size)).await.err();
+    let refused = blocking(app, move |engine| engine.resize(&machine_name, size)).await.err();
     // Its size from now on, even if the look below fails; unknown after a
     // failed edit, until Lima is asked again (Resize isn't offered meanwhile).
     hosting(app).machines().keep_size(&item.machine, refused.is_none().then_some(size));
@@ -1235,7 +1818,7 @@ async fn resize(app: &AppHandle, id: &str, ask: ResizeRequest) {
         hosting(app).step(id, "resizing", detail);
         changed(app);
         let machine_name = item.machine.clone();
-        started = blocking(app, move |lima| lima.start(&machine_name)).await;
+        started = blocking(app, move |engine| engine.start(&machine_name)).await;
         if started.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
             progress.note(format_args!("machine started; waiting for Möbius on port {}", item.port));
@@ -1282,15 +1865,16 @@ async fn delete(app: &AppHandle, id: &str) {
     hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
+    wait_for_reads(app, id).await;
     // Asked now, not taken from the last look (empty before the first one):
     // the row is forgotten only once the machine is deleted or surely gone.
     // When that can't be told, nothing is deleted or forgotten and Delete can
     // be tried again.
     let machine_name = item.machine.clone();
-    let result = match blocking_value(app, move |lima| lima.has(&machine_name)).await {
+    let result = match blocking_value(app, move |engine| engine.has(&machine_name)).await {
         Ok(true) => {
             let machine_name = item.machine.clone();
-            blocking(app, move |lima| lima.delete(&machine_name)).await
+            blocking(app, move |engine| engine.delete(&machine_name)).await
         }
         Ok(false) => Ok(()),
         Err(reason) => Err(format!("Nothing was deleted: it isn't clear whether its Linux machine exists. {reason}")),
@@ -1320,6 +1904,39 @@ mod tests {
             port: 41234,
             setup: machine::SETUP,
         }
+    }
+
+    fn drive(name: &str, free_gib: u64) -> wsl::Drive {
+        wsl::Drive { name: name.into(), free_gib, base: PathBuf::from(format!("{name}/Mobius workspaces")) }
+    }
+
+    #[test]
+    fn the_form_starts_on_the_apps_drive_when_it_has_room_or_else_the_roomiest() {
+        let drives = [drive("C:", 3), drive("D:", 120), drive("E:", 400)];
+        let on_d = choice_of(&drives, &["D:".into()]);
+        assert_eq!(on_d.suggested.as_deref(), Some("D:"));
+        assert_eq!(on_d.needs_gib, machine::MIN_DISK_GIB);
+        let enough: Vec<bool> = on_d.drives.iter().map(|drive| drive.enough).collect();
+        assert_eq!(enough, [false, true, true]);
+        // The app's drive is full: the roomiest drive with room.
+        assert_eq!(choice_of(&drives, &["C:".into()]).suggested.as_deref(), Some("E:"));
+        // No drive has room: none to start on.
+        assert_eq!(choice_of(&[drive("C:", 3), drive("D:", 15)], &["D:".into()]).suggested, None);
+    }
+
+    #[test]
+    fn a_workspace_is_only_made_on_a_drive_that_still_has_room() {
+        let drives = [drive("C:", 3), drive("D:", 120)];
+        assert_eq!(place_on(&drives, Some("d:")), Ok(PathBuf::from("D:/Mobius workspaces")));
+        assert_eq!(
+            place_on(&drives, Some("C:")),
+            Err(format!(
+                "C: has 3 GB free, and a workspace needs {} GB. Choose another drive or free up space.",
+                machine::MIN_DISK_GIB
+            ))
+        );
+        assert_eq!(place_on(&drives, Some("F:")), Err("F: isn't there any more. Choose another drive.".into()));
+        assert_eq!(place_on(&drives, None), Err("Choose a drive for it.".into()));
     }
 
     #[test]
@@ -1585,11 +2202,314 @@ mod tests {
         assert!(hosting.hold(&ticket).is_none());
     }
 
+    /// Hosting on WSL, whose wsl.exe is never run by the test.
+    fn on_wsl() -> Hosting {
+        Hosting::with(Some(Engine::Wsl(wsl::Wsl::new("wsl.exe".into(), "machines".into(), "cache".into()))))
+    }
+
+    /// Asks as `ask_to_start` does, the look at the machines having ended as `looked`.
+    fn asks<'a>(hosting: &'a Hosting, id: Option<&str>, name: &str, looked: Result<(), String>) -> Admission<'a> {
+        let workspaces = ["a", "b"].map(|id| LocalWorkspace {
+            id: id.into(),
+            name: id.to_uppercase(),
+            machine: format!("m-{id}"),
+            ..item()
+        });
+        tauri::async_runtime::block_on(hosting.ask_to_start(id, name, async { looked }, || workspaces.to_vec()))
+    }
+
+    #[test]
+    fn a_start_not_yet_running_keeps_every_other_one_out_on_wsl() {
+        let hosting = on_wsl();
+        // A starts: WSL's list doesn't have it running until its setup is done.
+        let Admission::Go(slot) = asks(&hosting, Some("a"), "A", Ok(())) else { panic!("A may start") };
+        for new_or_b in [None, Some("b")] {
+            let Admission::No(reason) = asks(&hosting, new_or_b, "B", Ok(())) else { panic!("two at once") };
+            assert!(reason.starts_with("“A” is still starting"), "{reason}");
+        }
+        // Pressed twice, it's one start.
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::Already));
+        // Once it runs, it's what has to be stopped first.
+        hosting.machines().keep_change("m-a", Machine::Running);
+        drop(slot);
+        let Admission::No(reason) = asks(&hosting, Some("b"), "B", Ok(())) else { panic!("two at once") };
+        assert!(reason.starts_with("Stop “A” first"), "{reason}");
+        // A No keeps no slot: with A stopped, B may start.
+        hosting.machines().keep_change("m-a", Machine::Stopped);
+        assert!(matches!(asks(&hosting, Some("b"), "B", Ok(())), Admission::Go(Some(_))));
+    }
+
+    #[test]
+    fn a_workspace_being_created_keeps_every_start_out_on_wsl() {
+        let hosting = on_wsl();
+        let Admission::Go(Some(slot)) = asks(&hosting, None, "New", Ok(())) else { panic!("it may be created") };
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::No(_)));
+        slot.is_for("n");
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::No(_)));
+        assert!(matches!(asks(&hosting, Some("n"), "New", Ok(())), Admission::Already));
+        // It failed: the next one may start.
+        drop(slot);
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::Go(Some(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_last_seen_running_isnt_started_while_wsl_cant_say_what_runs() {
+        let _running = lima::tests::running_scripts();
+        let a = LocalWorkspace { id: "a".into(), name: "A".into(), machine: "m-a".into(), ..item() };
+        // What a Start of A finds, its look at the machines being wsl.exe's own answer.
+        let start = |hosting: &Hosting| {
+            let slot = hosting.take_slot(Some("a"), "A");
+            let look = hosting.machines().look();
+            let looked = hosting.engine.as_ref().unwrap().machines().map(|listing| {
+                hosting.machines().keep_list(look, listing);
+            });
+            let admission = hosting.admit_start(Some("a"), slot, looked, std::slice::from_ref(&a));
+            hosting.start_from(&a, admission).map(|start| start.map(|(from, slot)| (from, slot.is_some())))
+        };
+        // A was running; it has stopped since, and the list fails: nothing is
+        // done with it, and the next workspace can ask.
+        let failing = Hosting::with(Some(Engine::Wsl(wsl::tests::stand_in("start-list-fails", "exit 255"))));
+        failing.machines().keep_change("m-a", Machine::Running);
+        assert!(start(&failing).unwrap_err().contains("WSL couldn't list its machines."));
+        assert_eq!(failing.machines().get("m-a"), Some(Machine::Running));
+        assert!(failing.starting().is_none());
+        // The list says it stopped: a whole start. That it runs: only Möbius in
+        // it. Both keep the slot.
+        let stopped = r#"case "$*" in *--running*) ;; *) echo Mobius-m-a ;; esac"#;
+        for (name, says, from) in
+            [("start-stopped", stopped, StartFrom::Stopped), ("start-running", "echo Mobius-m-a", StartFrom::Running)]
+        {
+            let hosting = Hosting::with(Some(Engine::Wsl(wsl::tests::stand_in(name, says))));
+            hosting.machines().keep_change("m-a", Machine::Running);
+            assert_eq!(start(&hosting), Ok(Some((from, true))));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_sends_nothing_into_a_wsl_machine_that_may_have_stopped() {
+        let _running = lima::tests::running_scripts();
+        let progress = Progress::begin(&item(), "stopping");
+        // The row said Running, but the machine has stopped: any command in it
+        // would start it.
+        let wsl = wsl::tests::stand_in("stop-stale", r#"echo "$*" >> "$here/calls""#);
+        let calls = wsl::tests::calls(&wsl);
+        assert_eq!(stop_machine(&Engine::Wsl(wsl), "m-1", &progress, || panic!("only one step")), Ok(()));
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "--terminate Mobius-m-1\n");
+        // On a Mac, where it can't, Möbius is stopped first.
+        let mut steps = 0;
+        let lima =
+            lima::tests::stand_in("stop-mac", r#"case "$*" in *"docker stop mobius"*|stop*) ;; *) exit 1 ;; esac"#);
+        assert_eq!(stop_machine(&Engine::Lima(lima), "m-1", &progress, || steps += 1), Ok(()));
+        assert_eq!(steps, 1);
+    }
+
+    #[test]
+    fn only_a_wsl_machine_that_was_never_finished_has_to_be_before_it_starts() {
+        let wsl = on_wsl().engine.unwrap();
+        assert!(wsl.unfinished(0));
+        assert!(!wsl.unfinished(machine::SETUP));
+        // On a Mac 0 is a machine of an older version, which starts as it is.
+        let mac = Engine::Lima(lima::Lima::new("limactl".into(), "home".into()));
+        assert!(!mac.unfinished(0));
+    }
+
+    #[test]
+    fn nothing_starts_on_wsl_while_what_runs_cant_be_told() {
+        let hosting = on_wsl();
+        let failed = Err("WSL couldn't list its machines.".into());
+        let Admission::No(reason) = asks(&hosting, Some("a"), "A", failed) else { panic!("not knowing what runs") };
+        assert!(reason.contains("WSL couldn't list its machines."));
+        // Several may run on a Mac, and a failed look never held a start back there.
+        let mac = Hosting::with(None);
+        assert!(matches!(asks(&mac, Some("a"), "A", Err("no".into())), Admission::Go(None)));
+        assert!(matches!(asks(&mac, Some("b"), "B", Ok(())), Admission::Go(None)));
+    }
+
+    #[test]
+    fn a_read_held_until_after_stop_never_starts_the_machine_again() {
+        let hosting = Hosting::with(None);
+        hosting.machines().keep_change("m-a", Machine::Running);
+        // A refresh heard "no owner yet" from the running workspace, and Stop
+        // begins before its read of the setup code does.
+        assert!(hosting.begin("a", "stopping", "Stopping…"));
+        hosting.wait_for_reads("a");
+        assert_eq!(hosting.read_inside("a", "m-a", || panic!("read while stopping")), None::<()>);
+        // Stop has returned: still not, whatever the refresh saw before.
+        hosting.machines().keep_change("m-a", Machine::Stopped);
+        hosting.end("a", Ok(()));
+        assert_eq!(hosting.read_inside("a", "m-a", || panic!("read after Stop")), None::<()>);
+        // Started again, it's read as before; a Stop that failed leaves it running.
+        hosting.machines().keep_change("m-a", Machine::Running);
+        assert_eq!(hosting.read_inside("a", "m-a", || "code"), Some("code"));
+        hosting.end("a", Err("WSL didn't answer.".into()));
+        assert_eq!(hosting.read_inside("a", "m-a", || "code"), Some("code"));
+    }
+
+    /// Two workspaces on WSL, A last seen running. The stand-in says A runs
+    /// only once a command in it started it, after `first`.
+    #[cfg(unix)]
+    fn a_was_running(name: &str, first: &str) -> (Arc<Hosting>, PathBuf, [LocalWorkspace; 2]) {
+        let wsl = wsl::tests::stand_in(
+            name,
+            &r#"echo "$*" >> "$here/calls"
+case "$*" in
+  *--running*) cat "$here/running" 2>/dev/null || true ;;
+  *--list*) printf 'Mobius-m-a\nMobius-m-b\n' ;;
+  *) cat > /dev/null; FIRST echo Mobius-m-a > "$here/running" ;;
+esac"#
+                .replace("FIRST", first),
+        );
+        let calls = wsl::tests::calls(&wsl);
+        let hosting = Arc::new(Hosting::with(Some(Engine::Wsl(wsl))));
+        hosting.machines().keep_change("m-a", Machine::Running);
+        let workspaces = [("a", "A"), ("b", "B")].map(|(id, name)| LocalWorkspace {
+            id: id.into(),
+            name: name.into(),
+            machine: format!("m-{id}"),
+            ..item()
+        });
+        (hosting, calls, workspaces)
+    }
+
+    /// A Start of B, its look at the machines being wsl.exe's own answer.
+    #[cfg(unix)]
+    fn starts_b<'a>(hosting: &'a Hosting, workspaces: &[LocalWorkspace]) -> Admission<'a> {
+        let look = async {
+            let look = hosting.machines().look();
+            let listing = hosting.engine.as_ref().unwrap().machines()?;
+            hosting.machines().keep_list(look, listing);
+            Ok(())
+        };
+        tauri::async_runtime::block_on(hosting.ask_to_start(Some("b"), "B", look, || workspaces.to_vec()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_waits_for_an_open_that_may_start_its_own_workspace_on_wsl() {
+        let _running = lima::tests::running_scripts();
+        let (hosting, calls, workspaces) = a_was_running("open-paused", "");
+        // Open of A saw it running and is about to sign in, when A stops
+        // outside the app and Start is pressed on B.
+        let (inside, is_inside) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        let opening = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || {
+                hosting.read_inside("a", "m-a", || {
+                    inside.send(()).unwrap();
+                    goes_on.recv().unwrap();
+                    mint_pass(hosting.engine.as_ref().unwrap(), "m-a", Duration::from_secs(10), false)
+                })
+            })
+        };
+        is_inside.recv().unwrap();
+        let starting = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || match starts_b(&hosting, &workspaces) {
+                Admission::No(reason) => reason,
+                _ => panic!("two at once"),
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!calls.exists(), "B looked at what runs before A's command: {:?}", std::fs::read_to_string(&calls));
+        go_on.send(()).unwrap();
+        // The command started A: B sees it, and is refused.
+        let reason = starting.join().unwrap();
+        assert!(reason.starts_with("Stop “A” first"), "{reason}");
+        assert!(opening.join().unwrap().is_some());
+        assert!(hosting.starting().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_never_starts_its_own_workspace_once_another_may_start_on_wsl() {
+        let _running = lima::tests::running_scripts();
+        let (hosting, calls, workspaces) = a_was_running("open-after", "");
+        let Admission::Go(Some(slot)) = starts_b(&hosting, &workspaces) else { panic!("A has stopped") };
+        // B isn't running yet, and even an older look that still has A running
+        // lets nothing into A.
+        for seen in [Machine::Stopped, Machine::Running] {
+            assert_eq!(hosting.machines().get("m-a"), Some(seen));
+            assert_eq!(hosting.read_inside("a", "m-a", || panic!("read during B's start")), None::<()>);
+            hosting.machines().keep_change("m-a", Machine::Running);
+        }
+        assert!(!std::fs::read_to_string(calls).unwrap().contains("--exec"));
+        // B's own reads go on during its start, which ends with one.
+        hosting.machines().keep_change("m-b", Machine::Running);
+        assert_eq!(hosting.read_inside("b", "m-b", || "code"), Some("code"));
+        drop(slot);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_given_up_on_keeps_other_starts_out_until_wsl_is_done_with_it() {
+        let _running = lima::tests::running_scripts();
+        // A is stopping as its sign-in is asked for: WSL waits for that, lists
+        // it as stopped meanwhile, and then starts it.
+        let (hosting, calls, workspaces) = a_was_running(
+            "open-given-up",
+            r#"for _ in $(seq 200); do [ -e "$here/settle" ] && break; sleep 0.05; done; "#,
+        );
+        let mint = || mint_pass(hosting.engine.as_ref().unwrap(), "m-a", Duration::from_millis(300), false);
+        assert_eq!(hosting.read_inside("a", "m-a", mint), Some(None));
+        // A fresh list doesn't have A, but B isn't let start.
+        let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("WSL may still start A") };
+        assert!(reason.starts_with("WSL hasn't finished with “A” yet"), "{reason}");
+        assert_eq!(hosting.machines().get("m-a"), Some(Machine::Stopped));
+        assert!(hosting.starting().is_none());
+        // Nor once the app was closed and opened again, still before WSL is
+        // done. (A last seen running only so that this doesn't wait for it.)
+        let Some(Engine::Wsl(wsl)) = &hosting.engine else { unreachable!() };
+        let hosting = Hosting::with(Some(Engine::Wsl(wsl::tests::reopened(wsl))));
+        hosting.machines().keep_change("m-a", Machine::Running);
+        let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("WSL may still start A") };
+        assert!(reason.starts_with("WSL hasn't finished with “A” yet"), "{reason}");
+        // WSL goes on and starts A: a Start of B waits for that, and sees it.
+        std::fs::write(calls.with_file_name("settle"), "").unwrap();
+        let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("two at once") };
+        assert!(reason.starts_with("Stop “A” first"), "{reason}");
+        // With A stopped, B may start.
+        std::fs::remove_file(calls.with_file_name("running")).unwrap();
+        assert!(matches!(starts_b(&hosting, &workspaces), Admission::Go(Some(_))));
+    }
+
+    #[test]
+    fn stop_waits_for_a_read_already_inside_its_own_machine_only() {
+        let hosting = Arc::new(Hosting::with(None));
+        hosting.machines().keep_change("m-a", Machine::Running);
+        let (inside, is_inside) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let reader = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || {
+                hosting.read_inside("a", "m-a", || {
+                    inside.send(()).unwrap();
+                    finished.recv().unwrap();
+                })
+            })
+        };
+        is_inside.recv().unwrap();
+        assert!(hosting.begin("a", "stopping", "Stopping…"));
+        let stopping = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || hosting.wait_for_reads("a"))
+        };
+        // Another workspace's Stop isn't held up.
+        hosting.wait_for_reads("b");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        finish.send(()).unwrap();
+        stopping.join().unwrap();
+        assert_eq!(reader.join().unwrap(), Some(()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_stalled_sign_in_pass_is_given_up_on_so_the_window_asks_to_sign_in() {
         let _running = lima::tests::running_scripts();
-        let lima = lima::tests::stand_in("mint-hangs", "sleep 30 &\nwait");
+        let lima = Engine::Lima(lima::tests::stand_in("mint-hangs", "sleep 30 &\nwait"));
         let began = std::time::Instant::now();
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(1), false), None);
         assert!(began.elapsed() < Duration::from_secs(5), "took {:?}", began.elapsed());
@@ -1601,12 +2521,12 @@ mod tests {
         let _running = lima::tests::running_scripts();
         // limactl shell --workdir / m-1 sudo docker exec --user mobius mobius sh -c MINT
         let as_mobius = r#"[ "$6 $7 $8 $9 ${10} ${11} ${12}" = "docker exec --user mobius mobius sh -c" ] || exit 1"#;
-        let lima = lima::tests::stand_in("mint-user", &format!("{as_mobius}\necho ' pass-1 '"));
+        let lima = Engine::Lima(lima::tests::stand_in("mint-user", &format!("{as_mobius}\necho ' pass-1 '")));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false).as_deref(), Some("pass-1"));
         // Anything but one opaque word is no pass.
-        let lima = lima::tests::stand_in("mint-words", "echo 'no owner yet'");
+        let lima = Engine::Lima(lima::tests::stand_in("mint-words", "echo 'no owner yet'"));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false), None);
-        let lima = lima::tests::stand_in("mint-fails", "echo 'level=fatal msg=\"exit 2\"' >&2\nexit 2");
+        let lima = Engine::Lima(lima::tests::stand_in("mint-fails", "echo 'level=fatal msg=\"exit 2\"' >&2\nexit 2"));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false), None);
     }
 
@@ -1617,13 +2537,13 @@ mod tests {
         // Create passes --create, so the backend may bootstrap the owner; the
         // argument reaches the module (after the whole MINT script's own args).
         let wants_create = r#"case " $* " in *" --create "*) echo ' pass-create ' ;; *) exit 1 ;; esac"#;
-        let lima = lima::tests::stand_in("mint-create", wants_create);
+        let lima = Engine::Lima(lima::tests::stand_in("mint-create", wants_create));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), true).as_deref(), Some("pass-create"));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false), None);
         // Ordinary open never passes --create, so an unconfigured machine keeps
         // its setup code; a backend that refuses without --create mints nothing.
         let refuses_without_create = r#"case " $* " in *" --create "*) exit 1 ;; *) echo ' pass-open ' ;; esac"#;
-        let lima = lima::tests::stand_in("mint-open", refuses_without_create);
+        let lima = Engine::Lima(lima::tests::stand_in("mint-open", refuses_without_create));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), false).as_deref(), Some("pass-open"));
         assert_eq!(mint_pass(&lima, "m-1", Duration::from_secs(10), true), None);
     }
