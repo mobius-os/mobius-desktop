@@ -246,6 +246,47 @@ pub struct Hosting {
     /// One per workspace, held shared by each read inside its machine nobody
     /// pressed Start for (`read_inside`): Stop and Delete wait for those.
     reading: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// Which workspace is on its way to running, where only one may run at a
+    /// time (WSL). Held through a StartSlot.
+    starting: Mutex<Option<Starting>>,
+}
+
+/// The workspace a StartSlot is held for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Starting {
+    /// None while a new workspace hasn't been given one yet.
+    id: Option<String>,
+    name: String,
+}
+
+/// The one start under way where only one workspace may run at a time: taken
+/// before looking at what runs, and kept until the machine shows as running or
+/// its failure has been looked into, so two starts never both find none.
+struct StartSlot<'a>(&'a Hosting);
+
+impl StartSlot<'_> {
+    /// A new workspace got its id.
+    fn is_for(&self, id: &str) {
+        if let Some(starting) = self.0.starting().as_mut() {
+            starting.id = Some(id.to_string());
+        }
+    }
+}
+
+impl Drop for StartSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.starting() = None;
+    }
+}
+
+/// Whether a workspace's machine may start now.
+enum Admission<'a> {
+    /// It may; the slot, where only one runs at a time, is kept until it has.
+    Go(Option<StartSlot<'a>>),
+    /// It may not, and why.
+    No(String),
+    /// The same workspace is already being started (a second press).
+    Already,
 }
 
 /// What Lima said about the machines, kept in order: a look at Lima that began
@@ -341,6 +382,7 @@ impl Hosting {
             stops: Mutex::default(),
             installing: Mutex::default(),
             reading: Mutex::default(),
+            starting: Mutex::default(),
         }
     }
 
@@ -394,6 +436,58 @@ impl Hosting {
         let installing = self.installing();
         let stops = self.stops().get(&ticket.id).copied().unwrap_or(0);
         (stops == ticket.stops).then_some(installing)
+    }
+
+    fn starting(&self) -> std::sync::MutexGuard<'_, Option<Starting>> {
+        self.starting.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn one_running_at_a_time(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::one_running_at_a_time)
+    }
+
+    /// Takes the one start there may be at a time (None where several may
+    /// run), or says which workspace has it. Before looking at what runs.
+    fn take_slot(&self, id: Option<&str>, name: &str) -> Result<Option<StartSlot<'_>>, Starting> {
+        if !self.one_running_at_a_time() {
+            return Ok(None);
+        }
+        let mut starting = self.starting();
+        if let Some(other) = starting.as_ref() {
+            return Err(other.clone());
+        }
+        *starting = Some(Starting { id: id.map(str::to_string), name: name.to_string() });
+        Ok(Some(StartSlot(self)))
+    }
+
+    /// Whether workspace `id` (None: a new one) may start, from the slot it
+    /// asked for and the look at the machines that followed. Where only one
+    /// runs at a time, not knowing what runs is a No.
+    fn admit_start<'a>(
+        &self,
+        id: Option<&str>,
+        slot: Result<Option<StartSlot<'a>>, Starting>,
+        looked: Result<(), String>,
+        workspaces: &[LocalWorkspace],
+    ) -> Admission<'a> {
+        const ONE: &str = "on Windows, one workspace on this computer runs at a time.";
+        let slot = match slot {
+            Ok(None) => return Admission::Go(None),
+            Ok(slot) => slot,
+            Err(other) if id.is_some() && other.id.as_deref() == id => return Admission::Already,
+            Err(other) => return Admission::No(format!("“{}” is still starting: {ONE}", other.name)),
+        };
+        if let Err(reason) = looked {
+            return Admission::No(format!("It isn't clear whether another workspace is running. {reason}"));
+        }
+        let machines = self.machines();
+        let running = workspaces
+            .iter()
+            .find(|item| Some(item.id.as_str()) != id && machines.get(&item.machine) == Some(Machine::Running));
+        match running {
+            Some(running) => Admission::No(format!("Stop “{}” first: {ONE}", running.name)),
+            None => Admission::Go(slot),
+        }
     }
 
     fn reading(&self, id: &str) -> Arc<RwLock<()>> {
@@ -922,14 +1016,21 @@ pub fn spawn_refresh(app: &AppHandle) {
     tauri::async_runtime::spawn(async move { refresh(&app).await });
 }
 
-async fn refresh(app: &AppHandle) {
-    let Some(engine) = hosting(app).engine.clone() else { return };
+/// Asks Lima how the machines are now, or says why it couldn't tell.
+async fn look(app: &AppHandle) -> Result<(), String> {
     let look = hosting(app).machines().look();
-    if let Ok(Ok(listing)) = tauri::async_runtime::spawn_blocking(move || engine.machines()).await {
-        if hosting(app).machines().keep_list(look, listing) {
-            changed(app);
-        }
+    let listing = blocking_value(app, |engine| engine.machines()).await?;
+    if hosting(app).machines().keep_list(look, listing) {
+        changed(app);
     }
+    Ok(())
+}
+
+async fn refresh(app: &AppHandle) {
+    if !hosting(app).available() {
+        return;
+    }
+    let _ = look(app).await;
     let running: Vec<LocalWorkspace> = {
         let machines = hosting(app).machines().machines.clone();
         registry(app).into_iter().filter(|item| machines.get(&item.machine) == Some(&Machine::Running)).collect()
@@ -1126,17 +1227,13 @@ pub fn size_bounds(app: &AppHandle) -> Option<machine::SizeBounds> {
     hosting(app).sizes().then(machine::SizeBounds::for_host)
 }
 
-/// Why `id` can't start now, where only one workspace runs at a time (WSL):
-/// the one that runs, named. None when it can.
-fn another_runs(app: &AppHandle, id: Option<&str>) -> Option<String> {
-    if !hosting(app).engine.as_ref().is_some_and(Engine::one_running_at_a_time) {
-        return None;
-    }
-    let machines = hosting(app).machines().machines.clone();
-    let running = registry(app)
-        .into_iter()
-        .find(|item| Some(item.id.as_str()) != id && machines.get(&item.machine) == Some(&Machine::Running))?;
-    Some(format!("Stop “{}” first: on Windows, one workspace on this computer runs at a time.", running.name))
+/// Asks whether the machine of workspace `id` (None: a new one) may start:
+/// takes the slot first, then looks at what runs.
+async fn ask_to_start<'a>(app: &'a AppHandle, id: Option<&str>, name: &str) -> Admission<'a> {
+    let hosting = hosting(app).inner();
+    let slot = hosting.take_slot(id, name);
+    let looked = look(app).await;
+    hosting.admit_start(id, slot, looked, &registry(app))
 }
 
 /// What the New workspace form offers where workspaces can go on any drive
@@ -1217,16 +1314,17 @@ async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>
         return;
     }
     let name = clean_name(&name);
-    // Made and started in one go, so only while no other one runs (WSL), as
-    // the engine says now.
-    if hosting(app).engine.as_ref().is_some_and(Engine::one_running_at_a_time) {
-        refresh(app).await;
-        if let Some(reason) = another_runs(app, None) {
+    // Made and started in one go, so only while no other one runs or starts
+    // (WSL). The slot is kept to the end of this, whichever way it goes.
+    let slot = match ask_to_start(app, None, &name).await {
+        Admission::Go(slot) => slot,
+        Admission::No(reason) => {
             *hosting(app).create_failed() = Some(format!("The workspace wasn't created. {reason}"));
             changed(app);
             return;
         }
-    }
+        Admission::Already => return,
+    };
     // Never on a drive without room, whatever the start screen sent.
     let base = match hosting(app).engine.as_ref().and_then(Engine::drives) {
         None => None,
@@ -1260,6 +1358,9 @@ async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>
     }
     changed(app);
     let Ok(item) = reserved else { return };
+    if let Some(slot) = &slot {
+        slot.is_for(&item.id);
+    }
     let (id, port) = (item.id.clone(), item.port);
     let ticket = hosting(app).ticket(&id);
     let Size { cpus, memory_gib, disk_gib } = size;
@@ -1332,17 +1433,21 @@ pub fn spawn_start(app: &AppHandle, id: String, open: bool) {
 
 async fn start(app: &AppHandle, id: &str, open: bool) {
     let Some(item) = find(app, id) else { return };
-    // What Lima says now, not at the last look: a running machine isn't started again.
-    refresh(app).await;
+    // Looks at what Lima says now, not at the last look: a running machine
+    // isn't started again. Where only one may run, the slot this got is kept to
+    // the end, when the machine shows as running or its failure was looked into.
+    let admission = ask_to_start(app, Some(id), &item.name).await;
     let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
-    if !running {
-        if let Some(reason) = another_runs(app, Some(id)) {
+    match &admission {
+        Admission::Already => return,
+        Admission::No(reason) if !running => {
             if let Some(before) = hosting(app).begin_from(id, "starting", "Starting…") {
-                hosting(app).end_unchanged(id, before, Some(reason));
+                hosting(app).end_unchanged(id, before, Some(reason.clone()));
             }
             changed(app);
             return;
         }
+        Admission::Go(_) | Admission::No(_) => {}
     }
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
@@ -1957,6 +2062,69 @@ mod tests {
         drop(held);
         stopping.join().unwrap();
         assert!(hosting.hold(&ticket).is_none());
+    }
+
+    /// Hosting on WSL, whose wsl.exe is never run by the test.
+    fn on_wsl() -> Hosting {
+        Hosting::with(Some(Engine::Wsl(wsl::Wsl::new("wsl.exe".into(), "machines".into(), "cache".into()))))
+    }
+
+    /// Asks as `ask_to_start` does, the look at the machines having ended as `looked`.
+    fn asks<'a>(hosting: &'a Hosting, id: Option<&str>, name: &str, looked: Result<(), String>) -> Admission<'a> {
+        let workspaces = ["a", "b"].map(|id| LocalWorkspace {
+            id: id.into(),
+            name: id.to_uppercase(),
+            machine: format!("m-{id}"),
+            ..item()
+        });
+        let slot = hosting.take_slot(id, name);
+        hosting.admit_start(id, slot, looked, &workspaces)
+    }
+
+    #[test]
+    fn a_start_not_yet_running_keeps_every_other_one_out_on_wsl() {
+        let hosting = on_wsl();
+        // A starts: WSL's list doesn't have it running until its setup is done.
+        let Admission::Go(slot) = asks(&hosting, Some("a"), "A", Ok(())) else { panic!("A may start") };
+        for new_or_b in [None, Some("b")] {
+            let Admission::No(reason) = asks(&hosting, new_or_b, "B", Ok(())) else { panic!("two at once") };
+            assert!(reason.starts_with("“A” is still starting"), "{reason}");
+        }
+        // Pressed twice, it's one start.
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::Already));
+        // Once it runs, it's what has to be stopped first.
+        hosting.machines().keep_change("m-a", Machine::Running);
+        drop(slot);
+        let Admission::No(reason) = asks(&hosting, Some("b"), "B", Ok(())) else { panic!("two at once") };
+        assert!(reason.starts_with("Stop “A” first"), "{reason}");
+        // A No keeps no slot: with A stopped, B may start.
+        hosting.machines().keep_change("m-a", Machine::Stopped);
+        assert!(matches!(asks(&hosting, Some("b"), "B", Ok(())), Admission::Go(Some(_))));
+    }
+
+    #[test]
+    fn a_workspace_being_created_keeps_every_start_out_on_wsl() {
+        let hosting = on_wsl();
+        let Admission::Go(Some(slot)) = asks(&hosting, None, "New", Ok(())) else { panic!("it may be created") };
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::No(_)));
+        slot.is_for("n");
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::No(_)));
+        assert!(matches!(asks(&hosting, Some("n"), "New", Ok(())), Admission::Already));
+        // It failed: the next one may start.
+        drop(slot);
+        assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::Go(Some(_))));
+    }
+
+    #[test]
+    fn nothing_starts_on_wsl_while_what_runs_cant_be_told() {
+        let hosting = on_wsl();
+        let failed = Err("WSL couldn't list its machines.".into());
+        let Admission::No(reason) = asks(&hosting, Some("a"), "A", failed) else { panic!("not knowing what runs") };
+        assert!(reason.contains("WSL couldn't list its machines."));
+        // Several may run on a Mac, and a failed look never held a start back there.
+        let mac = Hosting::with(None);
+        assert!(matches!(asks(&mac, Some("a"), "A", Err("no".into())), Admission::Go(None)));
+        assert!(matches!(asks(&mac, Some("b"), "B", Ok(())), Admission::Go(None)));
     }
 
     #[test]
