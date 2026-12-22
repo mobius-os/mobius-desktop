@@ -139,7 +139,7 @@ pub struct SetupView {
 
 impl Setup {
     pub fn new(wsl: wsl::Wsl) -> Self {
-        let state = State { probe: None, activity: Activity::Checking, last: Last::Nothing, problem: None };
+        let state = State { probe: None, activity: Activity::Idle, last: Last::Nothing, problem: None };
         Self { wsl, state: Mutex::new(state) }
     }
 
@@ -151,10 +151,12 @@ impl Setup {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Begins a check unless something is under way; false when it can't.
+    /// Begins a check unless something is under way, another check included:
+    /// each one ends (`checked`) before the next begins, so none can end an
+    /// install or removal that followed it. False when it can't.
     pub fn begin_check(&self) -> bool {
         let mut state = self.state();
-        if matches!(state.activity, Activity::Installing | Activity::Removing) {
+        if state.activity != Activity::Idle {
             return false;
         }
         state.activity = Activity::Checking;
@@ -472,6 +474,29 @@ mod tests {
         assert_eq!(setup.view(false, Some(37), None).unwrap().step, "installing");
         // Not twice.
         assert!(!setup.begin_install(Some(37)));
+    }
+
+    #[test]
+    fn one_check_at_a_time_so_none_ends_an_install_that_followed_another() {
+        let missing = wsl::Probe { program: false, vmp: Some(2), ..ready() };
+        // The first check, as the app opens.
+        let setup = Setup::new(wsl::Wsl::new("wsl.exe".into(), "machines".into(), "cache".into()));
+        assert_eq!(setup.view(false, Some(37), None).unwrap().step, "checking");
+        assert!(setup.begin_check());
+        // Check again, pressed meanwhile: it's the same check.
+        assert!(!setup.begin_check());
+        setup.checked(missing.clone());
+        // Check again, pressed twice before the start screen heard back.
+        assert!(setup.begin_check());
+        assert!(!setup.begin_check());
+        setup.checked(missing.clone());
+        assert!(setup.begin_install(Some(37)));
+        assert!(!setup.begin_check());
+        // The check that follows an install is the only one too.
+        setup.ended(Ok(()));
+        assert!(!setup.begin_check());
+        setup.checked(missing);
+        assert!(setup.begin_check());
     }
 
     #[test]
