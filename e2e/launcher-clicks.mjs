@@ -1,9 +1,12 @@
-// The workspace list keeps a press on a row's button through state updates:
-// the start screen's own page (ui/) in headless Chrome with a stand-in for
-// the app (ui/desktop.js), driven with real mouse events over the DevTools
-// protocol. No dependencies beyond Node (22 or later, for its WebSocket) and
-// a Chrome or Chromium:
-//   CHROME=/path/to/chrome node e2e/launcher-clicks.mjs
+// The workspace list keeps a press on a row's button through state updates;
+// Windows without WSL working is walked through setting it up (check this PC,
+// choose a drive, install or finish, restart; or remove and start over); and
+// Windows with WSL chooses a drive with room for a new workspace: the start
+// screen's own page (ui/) in headless Chrome with a stand-in for the app
+// (ui/desktop.js), driven with real mouse events over the DevTools protocol.
+// No dependencies beyond Node (22 or later, for its WebSocket) and a Chrome
+// or Chromium; with OUT set, each WSL step is also saved as a screenshot there:
+//   CHROME=/path/to/chrome [OUT=/some/folder] node e2e/launcher-clicks.mjs
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -25,7 +28,7 @@ const standIn = `;(() => {
     state: () => Promise.resolve(null),
     signIn: call('signIn'), cancelSignIn: call('cancelSignIn'), open: call('open'), refresh: call('refresh'),
     signOut: call('signOut'), openWebsite: call('openWebsite'), createLocal: call('createLocal'),
-    resizeLocal: call('resizeLocal'), local: call('local'),
+    resizeLocal: call('resizeLocal'), local: call('local'), wsl: call('wsl'),
     onState: (fn) => { listener = fn; return Promise.resolve() },
   })
 })()`
@@ -116,6 +119,131 @@ async function pressStop(width, at, between) {
   return run('window.calls')
 }
 
+// Windows setting up WSL, at one step (local::setup::SetupView).
+const CHECKS = {
+  version: { label: 'Windows version', state: 'ok', value: 'Build 22631' },
+  virtualization: { label: 'Virtualization', state: 'ok', value: 'On' },
+  space: { label: 'Space for WSL on Windows’ drive', state: 'ok', value: '37 GB free' },
+  program: { label: 'WSL program', state: 'bad', value: 'Not installed' },
+  platform: { label: 'Virtual Machine Platform', state: 'ok', value: 'On' },
+}
+const DRIVES = { needsGib: 16, suggested: 'D:', drives: [{ name: 'C:', freeGib: 3, enough: false },
+  { name: 'D:', freeGib: 120, enough: true }, { name: 'E:', freeGib: 400, enough: true }] }
+const setupView = (step, more = {}) => ({
+  step, headline: '', detail: null, failure: false, checks: [], installLabel: null, systemRoomy: false,
+  canRemove: false, drives: null, ...more,
+})
+const NOTHING = 'This computer can host a workspace once it has the Windows Subsystem for Linux (WSL).'
+const PARTIAL = 'WSL is partly installed: the WSL program is missing.'
+const partialView = (more = {}) => setupView('setup', {
+  headline: PARTIAL, checks: Object.values(CHECKS), installLabel: 'Finish installing WSL', systemRoomy: true,
+  canRemove: true, drives: DRIVES, ...more,
+})
+const wslState = (view) => ({
+  screen: 'workspaces', busy: false, account: { name: 'Sam Example', email: 'sam@example.com' },
+  workspaces: [{ name: 'Studio', url: 'https://studio.example.com/' }], localAvailable: false, localError: null,
+  local: [], wslSetup: view,
+})
+
+// Shows `view`, presses each of `presses` (a selector; the main button is
+// pressed twice, the second press coming before the app answers), and says
+// what the card showed and what the page asked of the app.
+async function wslStep(view, presses = [], shot = view.step) {
+  await tab('Emulation.setDeviceMetricsOverride', { width: 600, height: 900, deviceScaleFactor: 2, mobile: false })
+  await tab('Page.navigate', { url: page })
+  await run(`new Promise((resolve) => { const ready = () => window.push ? resolve() : setTimeout(ready, 20); ready() })`)
+  await run(`window.push(${JSON.stringify(wslState(view))})`)
+  await settle()
+  const press = async (selector) => {
+    const point = await run(`(() => {
+      const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
+      return [box.x + box.width / 2, box.y + box.height / 2]
+    })()`)
+    await mouse('mouseMoved', point)
+    await mouse('mousePressed', point)
+    await mouse('mouseReleased', point)
+    await settle()
+  }
+  for (const selector of presses) {
+    await press(selector)
+    if (selector === '#wsl-setup-button') await press(selector)
+  }
+  const shown = await run(`(() => {
+    const visible = (id) => !document.getElementById(id).hidden
+    const text = (id) => visible(id) ? document.getElementById(id).textContent : null
+    return {
+      section: visible('local'), newWorkspace: visible('new-local'), progress: visible('wsl-setup-progress'),
+      headline: text('wsl-setup-text'), detail: text('wsl-setup-detail'),
+      failure: document.getElementById('wsl-setup-detail').classList.contains('failed-detail'),
+      button: text('wsl-setup-button'), pressable: !document.getElementById('wsl-setup-button').disabled,
+      remove: visible('wsl-remove'), check: visible('wsl-check'), hint: text('wsl-setup-hint'),
+      steps: visible('wsl-steps') ? [...document.querySelectorAll('#wsl-steps li')].map((item) => item.className || '-') : null,
+      checks: visible('wsl-checks') ? [...document.querySelectorAll('#wsl-checks .check')].map((item) => item.className) : null,
+      drives: visible('wsl-drive-section') ? [...document.querySelectorAll('#wsl-drives .drive')].map((drive) =>
+        drive.querySelector('.drive-name').textContent + (drive.disabled ? ' full' : '') + (drive.getAttribute('aria-checked') === 'true' ? ' chosen' : '')) : null,
+      none: text('wsl-drives-none'),
+    }
+  })()`)
+  if (process.env.OUT) {
+    fs.mkdirSync(process.env.OUT, { recursive: true })
+    await run(`document.getElementById('local').scrollIntoView()`)
+    await settle()
+    const { data } = await tab('Page.captureScreenshot', { format: 'png' })
+    fs.writeFileSync(path.join(process.env.OUT, `wsl-${shot}.png`), Buffer.from(data, 'base64'))
+  }
+  // What the presses asked; the space checks the screen makes by itself aside.
+  const calls = (await run('window.calls')).filter(([, action]) => action !== 'check-space')
+  return { ...shown, calls }
+}
+
+// Windows with WSL: New workspace offers the computer's drives (local::DriveChoice).
+const drivesState = (drives, suggested) => ({
+  screen: 'workspaces', busy: false, account: { name: 'Sam Example', email: 'sam@example.com' },
+  workspaces: [], localAvailable: true, localSizes: null, localError: null, local: [],
+  localDrives: { needsGib: 16, drives, suggested },
+})
+
+// Opens New workspace on `state`, presses each of `presses` (drive names, or
+// 'Create'), and says what the form showed and asked of the app.
+async function driveForm(state, presses) {
+  await tab('Emulation.setDeviceMetricsOverride', { width: 600, height: 700, deviceScaleFactor: 2, mobile: false })
+  await tab('Page.navigate', { url: page })
+  await run(`new Promise((resolve) => { const ready = () => window.push ? resolve() : setTimeout(ready, 20); ready() })`)
+  await run(`window.push(${JSON.stringify(state)})`)
+  await settle()
+  const press = async (selector) => {
+    const point = await run(`(() => {
+      const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
+      return [box.x + box.width / 2, box.y + box.height / 2]
+    })()`)
+    await mouse('mouseMoved', point)
+    await mouse('mousePressed', point)
+    await mouse('mouseReleased', point)
+    await settle()
+  }
+  await press('#new-local')
+  for (const name of presses) {
+    if (name === 'Create') await press('#new-local-create')
+    else await press(`#new-local-drives .drive:nth-child(${state.localDrives.drives.findIndex((drive) => drive.name === name) + 1})`)
+  }
+  const shown = await run(`(() => ({
+    chosen: [...document.querySelectorAll('#new-local-drives .drive[aria-checked="true"] .drive-name')].map((name) => name.textContent),
+    disabled: [...document.querySelectorAll('#new-local-drives .drive:disabled .drive-name')].map((name) => name.textContent),
+    create: !document.getElementById('new-local-create').disabled,
+    none: document.getElementById('new-local-drives-none').hidden ? null : document.getElementById('new-local-drives-none').textContent,
+  }))()`)
+  if (process.env.OUT) {
+    await run(`document.getElementById('local').scrollIntoView()`)
+    await settle()
+    const { data } = await tab('Page.captureScreenshot', { format: 'png' })
+    fs.mkdirSync(process.env.OUT, { recursive: true })
+    fs.writeFileSync(path.join(process.env.OUT, `drives-${presses.join('-') || 'open'}-${state.localDrives.suggested || 'none'}.png`), Buffer.from(data, 'base64'))
+  }
+  const all = await run('window.calls')
+  const calls = all.filter(([name]) => name === 'createLocal').map(([, , , drive]) => drive)
+  return { ...shown, calls, checkedSpace: all.some(([name, action]) => name === 'wsl' && action === 'check-space') }
+}
+
 const failures = []
 const check = (what, actual, expected) => {
   try {
@@ -143,6 +271,103 @@ try {
       check(`${width} px: Stop moved ${moved} px under the pointer doesn't open the workspace`, calls, [])
     }
   }
+
+  // Windows setting up WSL: the wizard, never New workspace.
+  const checking = await wslStep(setupView('checking', { headline: 'Checking this PC for WSL…' }))
+  check('First the app checks this PC: step 1 under way, nothing to press, no New workspace',
+    [checking.section, checking.newWorkspace, checking.progress, checking.steps, checking.button, checking.remove],
+    [true, false, true, ['current', '-', '-', '-'], null, false])
+
+  const partial = await wslStep(partialView(), ['#wsl-setup-button'], 'partial')
+  check('A partial install says what is missing, lists what Windows said, and offers to finish or start over',
+    [partial.headline, partial.checks, partial.steps, partial.button, partial.remove, partial.check],
+    [PARTIAL, ['check ok', 'check ok', 'check ok', 'check bad', 'check ok'], ['done', 'current', '-', '-'],
+      'Finish installing WSL', true, true])
+  check('The drive for workspaces starts on the suggested one, a full drive greyed out',
+    partial.drives, ['C: full', 'D: chosen', 'E:'])
+  check('Finish installing asks the app once, with the drive chosen, however often it is pressed',
+    partial.calls, [['wsl', 'install', 'D:']])
+  const wslOnE = await wslStep(partialView(), ['#wsl-drives .drive:nth-child(1)', '#wsl-drives .drive:nth-child(3)', '#wsl-setup-button'], 'partial-e')
+  check('A full drive can’t be chosen; another can, and the install puts workspaces there',
+    [wslOnE.drives, wslOnE.calls], [['C: full', 'D:', 'E: chosen'], [['wsl', 'install', 'E:']]])
+  const removing = await wslStep(partialView(), ['#wsl-remove', '#wsl-check'], 'partial-remove')
+  check('Remove WSL and start over, and Check again, ask the app (it asks the person first)',
+    removing.calls, [['wsl', 'remove'], ['wsl', 'check']])
+
+  const nothing = await wslStep(setupView('setup', { headline: NOTHING, checks: Object.values(CHECKS),
+    installLabel: 'Install WSL', systemRoomy: true, drives: DRIVES }), ['#wsl-setup-button'], 'nothing')
+  check('Nothing installed offers Install WSL and no removal',
+    [nothing.headline, nothing.button, nothing.remove, nothing.calls], [NOTHING, 'Install WSL', false, [['wsl', 'install', 'D:']]])
+
+  const SHORT = 'WSL installs on C:, Windows’ own drive, and needs about 3 GB free there. It has 1 GB. Free up space (Settings › System › Storage): this updates by itself.'
+  const shortView = setupView('setup', { headline: NOTHING, detail: SHORT, failure: true, installLabel: 'Install WSL',
+    systemRoomy: false, drives: DRIVES, checks: [CHECKS.version, CHECKS.virtualization,
+      { label: 'Space for WSL on Windows’ drive', state: 'bad', value: '1 GB free, needs 3 GB' }, CHECKS.program,
+      { ...CHECKS.platform, state: 'bad', value: 'Off' }] })
+  const short = await wslStep(shortView, ['#wsl-setup-button'], 'short')
+  check('Short of space on Windows’ drive, the card says how much and Install WSL can’t be pressed',
+    [short.detail, short.failure, short.pressable, short.calls], [SHORT, true, false, []])
+  // Still on the short card: within a few seconds the screen asks for the space
+  // again by itself, and freed space turns Install WSL on without a press.
+  await run(`window.calls.length = 0`)
+  await run(`new Promise((resolve) => setTimeout(resolve, 5500))`)
+  const askedAgain = (await run('window.calls')).some(([name, action]) => name === 'wsl' && action === 'check-space')
+  await run(`window.push(${JSON.stringify(wslState({ ...shortView, detail: null, failure: false, systemRoomy: true }))})`)
+  await settle()
+  const freed = await run(`!document.getElementById('wsl-setup-button').disabled`)
+  check('Short of space, the space is asked for again by itself, and freed space turns Install WSL on',
+    [askedAgain, freed], [true, true])
+  const noDrive = await wslStep(partialView({ drives: { needsGib: 16, suggested: null,
+    drives: [{ name: 'C:', freeGib: 9, enough: false }, { name: 'D:', freeGib: 12, enough: false }] } }),
+  ['#wsl-setup-button'], 'no-drive')
+  check('With no drive that has room for workspaces, Install can’t be pressed and the card says why',
+    [noDrive.pressable, noDrive.calls, noDrive.none],
+    [false, [], 'No drive has the 16 GB free a workspace needs. Free up space on one (Settings › System › Storage): this updates by itself.'])
+
+  const declined = await wslStep(partialView({ detail: 'Windows didn’t get permission, so nothing changed.' }), [], 'declined')
+  check('A No in Windows’ prompt is a note, not a failure, and Finish installing is offered again',
+    [declined.detail, declined.failure, declined.button], ['Windows didn’t get permission, so nothing changed.', false, 'Finish installing WSL'])
+  const failed = await wslStep(partialView({ detail: 'WSL’s installer last said: There is not enough space on the disk.', failure: true }), [], 'failed')
+  check('A failed install says why in WSL’s words and how to add WSL by hand',
+    [failed.detail, failed.failure, failed.hint.startsWith('You can also add it yourself')],
+    ['WSL’s installer last said: There is not enough space on the disk.', true, true])
+
+  const installing = await wslStep(setupView('installing', { headline: 'Installing WSL… This takes a few minutes. Keep Möbius open.' }))
+  check('While WSL installs, step 3 is under way with nothing to press',
+    [installing.progress, installing.steps, installing.button, installing.remove, installing.check, installing.drives],
+    [true, ['done', 'done', 'current', '-'], null, false, false, null])
+  const removingNow = await wslStep(setupView('removing', { headline: 'Removing WSL…' }))
+  check('While WSL is removed, the card shows it under way without the setup steps',
+    [removingNow.progress, removingNow.steps, removingNow.button], [true, null, null])
+  const restart = await wslStep(setupView('restart', { headline: 'Restart Windows to finish setting up WSL, then open Möbius again.',
+    checks: [CHECKS.version, { label: 'Restart', state: 'wait', value: 'Windows is waiting for one' }] }), ['#wsl-setup-button'])
+  check('Once WSL is installed, step 4 restarts Windows',
+    [restart.steps, restart.button, restart.checks, restart.calls],
+    [['done', 'done', 'done', 'current'], 'Restart now', ['check ok', 'check wait'], [['wsl', 'restart-windows'], ['wsl', 'restart-windows']]])
+  const blocked = await wslStep(setupView('blocked', { headline: 'This PC can’t run WSL yet.', failure: true,
+    detail: 'Virtualization is turned off in this PC’s firmware (BIOS or UEFI).',
+    checks: [CHECKS.version, { label: 'Virtualization', state: 'bad', value: 'Off in the PC’s firmware' }] }), ['#wsl-check'])
+  check('Something only the person can fix says what to do and offers Check again, not Install',
+    [blocked.failure, blocked.button, blocked.check, blocked.checks, blocked.calls],
+    [true, null, true, ['check ok', 'check bad'], [['wsl', 'check']]])
+  const ready = await wslStep(setupView('ready', { headline: 'WSL is ready. Reopen Möbius to start using it.' }), ['#wsl-setup-button'])
+  check('WSL ready without a restart offers to reopen Möbius',
+    [ready.steps, ready.button, ready.calls[0]], [['done', 'done', 'done', 'done'], 'Reopen Möbius', ['wsl', 'reopen']])
+
+  // Windows with WSL: New workspace chooses a drive, and only one with room.
+  const drives = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 120, enough: true },
+    { name: 'E:', freeGib: 400, enough: true }]
+  const opened = await driveForm(drivesState(drives, 'D:'), [])
+  check('New workspace measures the drives at once and starts on the suggested one, a full drive greyed out',
+    [opened.checkedSpace, opened.chosen, opened.disabled, opened.create, opened.none], [true, ['D:'], ['C:'], true, null])
+  const onE = await driveForm(drivesState(drives, 'D:'), ['C:', 'E:', 'Create'])
+  check('A full drive can\u2019t be chosen; another can, and Create makes the workspace there',
+    onE.calls, ['E:'])
+  const full = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 9, enough: false }]
+  const noRoom = await driveForm(drivesState(full, null), ['Create'])
+  check('With no drive that has room, nothing is chosen, Create can\u2019t be pressed, and the form says why',
+    [noRoom.chosen, noRoom.create, noRoom.calls, noRoom.none],
+    [[], false, [], 'No drive has the 16 GB free a workspace needs. Free up space on one (Settings \u203a System \u203a Storage): this updates by itself.'])
 } finally {
   socket.close()
   // Its profile goes once Chrome has stopped writing to it.

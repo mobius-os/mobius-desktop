@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launcher-wsl"
+description = "Enables the launcher_wsl command without any pre-configured scope."
+commands.allow = ["launcher_wsl"]
+
+[[permission]]
+identifier = "deny-launcher-wsl"
+description = "Denies the launcher_wsl command without any pre-configured scope."
+commands.deny = ["launcher_wsl"]

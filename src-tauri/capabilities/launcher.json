@@ -15,6 +15,7 @@
     "allow-launcher-open-website",
     "allow-launcher-create-local",
     "allow-launcher-resize-local",
-    "allow-launcher-local"
+    "allow-launcher-local",
+    "allow-launcher-wsl"
   ]
 }
