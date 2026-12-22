@@ -237,9 +237,10 @@ impl Wsl {
     }
 
     /// Free space on Windows' own drive, where WSL installs, in whole GB;
-    /// None where it can't be told.
+    /// None where it can't be told. Asked of the nearest folder: Windows
+    /// can't measure through a file, and wsl.exe is one once WSL is there.
     pub fn free_gib(&self) -> Option<u64> {
-        let existing = self.wsl.ancestors().find(|path| path.exists())?;
+        let existing = self.wsl.ancestors().find(|path| path.is_dir())?;
         disk::free_bytes(existing).map(|bytes| bytes >> 30)
     }
 
