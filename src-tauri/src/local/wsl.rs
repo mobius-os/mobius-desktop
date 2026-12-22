@@ -369,6 +369,9 @@ impl Wsl {
     }
 
     /// Deletes the machine and its disk: the workspace's data goes with it.
+    /// Its folder goes only once WSL no longer has the machine: unregistered
+    /// now, or surely not listed (a list that failed is an error, and nothing
+    /// is deleted).
     pub fn delete(&self, name: &str) -> Result<(), String> {
         if self.machines()?.machines.contains_key(name) {
             self.run(&["--unregister", &distro(name)])?;
@@ -393,18 +396,27 @@ impl Wsl {
     }
 
     /// Every machine of the app's, by name, and whether it runs. Sizes are
-    /// never given: Resize isn't offered on Windows.
+    /// never given: Resize isn't offered on Windows. `--all` also lists the
+    /// ones WSL is still importing or removing, which it otherwise leaves out.
     pub fn machines(&self) -> Result<Listing, String> {
-        let all = self.names(&["--list", "--quiet"])?;
-        let running = self.names(&["--list", "--running", "--quiet"])?;
+        let all = self.names(&["--list", "--all", "--quiet"], says_none_installed)?;
+        let running = self.names(&["--list", "--running", "--quiet"], says_without_an_error)?;
         Ok(listing(&all, &running))
     }
 
-    /// Names wsl.exe lists, as it printed them. It fails when there are none
-    /// (and says so in the computer's language): only not running at all is an error.
-    fn names(&self, args: &[&str]) -> Result<String, String> {
+    /// Names wsl.exe lists, as it printed them. Some versions fail when there
+    /// are none, which `says_none` tells from what they said; any other
+    /// failure is an error, never an empty list.
+    fn names(&self, args: &[&str], says_none: fn(&str) -> bool) -> Result<String, String> {
         let output = self.command(args).output().map_err(|error| format!("Couldn't run WSL: {error}"))?;
-        Ok(decode(&output.stdout))
+        let (stdout, stderr) = (decode(&output.stdout), decode(&output.stderr));
+        if output.status.success() {
+            Ok(stdout)
+        } else if says_none(&format!("{stdout}\n{stderr}")) {
+            Ok(String::new())
+        } else {
+            Err(format!("WSL couldn't list its machines. {}", failure_message(&stdout, &stderr)))
+        }
     }
 
     /// Whether the machine exists: listed by WSL, or its folder is still there.
@@ -490,6 +502,20 @@ fn listing(all: &str, running: &str) -> Listing {
         listing.machines.insert(name, machine);
     }
     listing
+}
+
+/// Whether a list that failed says WSL has no distributions. The message is in
+/// the computer's language, but the commands it suggests never are (Locked in
+/// WSL's Resources.resw); older versions point to the Store instead.
+fn says_none_installed(said: &str) -> bool {
+    said.contains("--list --online") || said.contains("aka.ms/wslstore")
+}
+
+/// Whether a list of the running ones that failed says, in whatever language,
+/// that none runs: it said something, and not an error, which WSL always gives
+/// with its code ("Error code: Wsl/Service/...").
+fn says_without_an_error(said: &str) -> bool {
+    !said.trim().is_empty() && !said.contains("Wsl/")
 }
 
 /// The setup script for `port` and the unit that runs it, written into the machine.
@@ -859,8 +885,78 @@ fn download_layer(to: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A Wsl whose wsl.exe is the shell script `body`, in a folder of its own.
+    /// Held with `lima::tests::running_scripts`, as any test that runs a script.
+    #[cfg(unix)]
+    pub(crate) fn stand_in(name: &str, body: &str) -> Wsl {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-wsl-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wsl = dir.join("wsl.exe");
+        std::fs::write(&wsl, format!("#!/bin/sh\nhere='{}'\n{body}\n", dir.display())).unwrap();
+        std::fs::set_permissions(&wsl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Wsl::new(wsl, dir.join("machines"), dir.join("cache"))
+    }
+
+    /// A machine's folder with its disk in it, as an import leaves it.
+    #[cfg(unix)]
+    fn with_disk(wsl: &Wsl, name: &str) -> PathBuf {
+        let folder = wsl.home.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let disk = folder.join("ext4.vhdx");
+        std::fs::write(&disk, "the workspace's data").unwrap();
+        disk
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_failed_deletes_nothing() {
+        let _running = super::super::lima::tests::running_scripts();
+        // Silent, or with a reason: either way it isn't "no distributions".
+        for (name, says) in [("list-silent", ""), ("list-error", "echo 'Error code: Wsl/Service/E_UNEXPECTED'")] {
+            let wsl = stand_in(name, &format!("echo \"$*\" >> \"$here/calls\"\n{says}\nexit 255"));
+            let disk = with_disk(&wsl, "m-1");
+            assert!(wsl.has("m-1").unwrap_err().starts_with("WSL couldn't list its machines."));
+            assert!(wsl.delete("m-1").is_err());
+            assert!(disk.exists());
+            let calls = std::fs::read_to_string(wsl.wsl.with_file_name("calls")).unwrap();
+            assert!(!calls.contains("--unregister"), "{calls}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_goes_once_wsl_no_longer_has_the_machine() {
+        let _running = super::super::lima::tests::running_scripts();
+        // Not listed: an empty list, or a version that fails to say there are none.
+        let none = "echo \"Keine Distributionen. 'wsl.exe --list --online'\"\nexit 255";
+        for (name, says) in [("list-empty", "exit 0"), ("list-none", none)] {
+            let wsl = stand_in(name, says);
+            let disk = with_disk(&wsl, "m-1");
+            assert_eq!(wsl.has("m-1"), Ok(true));
+            assert_eq!(wsl.delete("m-1"), Ok(()));
+            assert!(!disk.exists());
+            assert_eq!(wsl.has("m-1"), Ok(false));
+        }
+        // Still registered, and WSL refuses to unregister it: its disk stays.
+        let listed = "case \"$*\" in\n--list*) echo Mobius-m-1 ;;\n*) echo 'Error code: Wsl/Service/E_ACCESSDENIED'; exit 255 ;;\nesac";
+        let wsl = stand_in("unregister-fails", listed);
+        let disk = with_disk(&wsl, "m-1");
+        assert!(wsl.delete("m-1").is_err());
+        assert!(disk.exists());
+    }
+
+    #[test]
+    fn none_running_is_told_from_an_error_in_any_language() {
+        assert!(says_without_an_error("Es sind keine ausgeführten Distributionen vorhanden.\n"));
+        assert!(!says_without_an_error("Schwerwiegender Fehler\nFehlercode: Wsl/Service/E_UNEXPECTED\n"));
+        assert!(!says_without_an_error("\n"));
+        assert!(!says_none_installed("Es sind keine ausgeführten Distributionen vorhanden.\n"));
+    }
 
     #[test]
     fn only_the_apps_own_distributions_are_its_machines() {
