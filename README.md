@@ -103,6 +103,9 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
 - All WSL distributions share one Linux VM and its network, where two Dockers would undo
   each other's rules: one workspace on this computer runs at a time. A start or a new
   workspace is refused while another one runs or is still starting.
+- Stop ends the distribution without running anything in it, since any command in a stopped
+  one starts it again. WSL 2.6.2 and later shut it down cleanly, Möbius included; an older
+  WSL ends it at once.
 - A new workspace whose first boot was interrupted (no connection, say) is finished by its
   next Start.
 - A workspace isn't as separate from the computer as on a Mac, where each has a virtual

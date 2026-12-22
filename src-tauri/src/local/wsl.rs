@@ -387,6 +387,10 @@ impl Wsl {
         self.script(name, &script, Duration::from_secs(120)).map(|_| ())
     }
 
+    /// Ends the machine, never starting it: nothing to do when it's stopped.
+    /// WSL 2.6.2 and later shut systemd down first (`systemctl poweroff`, with
+    /// ten seconds for it), which stops Docker and Möbius in turn; an older one
+    /// ends them at once.
     pub fn stop(&self, name: &str) -> Result<(), String> {
         self.run(&["--terminate", &distro(name)]).map(|_| ())
     }
@@ -920,6 +924,12 @@ pub(crate) mod tests {
         std::fs::write(&wsl, format!("#!/bin/sh\nhere='{}'\n{body}\n", dir.display())).unwrap();
         std::fs::set_permissions(&wsl, std::fs::Permissions::from_mode(0o755)).unwrap();
         Wsl::new(wsl, dir.join("machines"), dir.join("cache"))
+    }
+
+    /// Where a stand-in that keeps what it's asked keeps it.
+    #[cfg(unix)]
+    pub(crate) fn calls(wsl: &Wsl) -> PathBuf {
+        wsl.wsl.with_file_name("calls")
     }
 
     /// A machine's folder with its disk in it, as an import leaves it.

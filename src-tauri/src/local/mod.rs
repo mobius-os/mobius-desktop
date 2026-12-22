@@ -1618,34 +1618,22 @@ async fn stop(app: &AppHandle, id: &str) {
     if !hosting(app).begin(id, "stopping", "Stopping…") {
         return;
     }
-    hosting(app).step_at(id, "stopping", STOP_STEPS, 0);
+    let mobius_first = hosting(app).engine.as_ref().is_some_and(Engine::stops_mobius_first);
+    hosting(app).step_at(id, "stopping", STOP_STEPS, if mobius_first { 0 } else { 1 });
     // An open Start promised earlier must not show the stopped workspace.
     hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
     let progress = Progress::begin(&item, "stopping");
     wait_for_reads(app, id).await;
-    // Möbius first, so it shuts down in its own time (docker's 10 s) before
-    // the machine goes. A machine that doesn't run, or a Möbius that is
-    // already gone, has nothing to stop here: the machine is stopped anyway.
-    let machine_name = item.machine.clone();
-    // Bounded: a guest call that never returns must not keep the machine running.
-    let stopped = blocking_value(app, move |engine| {
-        engine.as_root_within(&machine_name, &["docker", "stop", "mobius"], GUEST_CALL_WITHIN)
+    let (handle, row, machine_name) = (app.clone(), id.to_string(), item.machine.clone());
+    let result = blocking(app, move |engine| {
+        stop_machine(engine, &machine_name, &progress, || {
+            hosting(&handle).step_at(&row, "stopping", STOP_STEPS, 1);
+            changed(&handle);
+        })
     })
     .await;
-    match stopped {
-        Ok(_) => progress.note("Möbius stopped"),
-        Err(reason) => progress.note(format_args!("Möbius wasn't stopped first: {reason}")),
-    }
-    hosting(app).step_at(id, "stopping", STOP_STEPS, 1);
-    changed(app);
-    let machine_name = item.machine.clone();
-    let result = blocking(app, move |engine| engine.stop(&machine_name)).await;
-    match &result {
-        Ok(()) => progress.note("machine stopped"),
-        Err(reason) => progress.note(format_args!("failed: {reason}")),
-    }
     // Kept before the row stops being busy, so no older or failed look at
     // Lima can show it running again.
     if result.is_ok() {
@@ -1653,6 +1641,28 @@ async fn stop(app: &AppHandle, id: &str) {
     }
     hosting(app).end(id, result);
     refresh(app).await;
+}
+
+/// Stops a workspace's machine: Möbius in it first, where that can't start a
+/// machine that has already stopped, so it shuts down in its own time (docker's
+/// 10 s). `then` is called before the machine itself is stopped.
+fn stop_machine(engine: &Engine, name: &str, progress: &Progress, then: impl FnOnce()) -> Result<(), String> {
+    if engine.stops_mobius_first() {
+        // A Möbius that is already gone has nothing to stop here: the machine
+        // is stopped anyway. Bounded: a guest call that never returns must not
+        // keep the machine running.
+        match engine.as_root_within(name, &["docker", "stop", "mobius"], GUEST_CALL_WITHIN) {
+            Ok(_) => progress.note("Möbius stopped"),
+            Err(reason) => progress.note(format_args!("Möbius wasn't stopped first: {reason}")),
+        }
+        then();
+    }
+    let result = engine.stop(name);
+    match &result {
+        Ok(()) => progress.note("machine stopped"),
+        Err(reason) => progress.note(format_args!("failed: {reason}")),
+    }
+    result
 }
 
 fn close_if_open(app: &AppHandle, item: &LocalWorkspace) {
@@ -2212,6 +2222,25 @@ mod tests {
             hosting.machines().keep_change("m-a", Machine::Running);
             assert_eq!(start(&hosting), Ok(Some((from, true))));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_sends_nothing_into_a_wsl_machine_that_may_have_stopped() {
+        let _running = lima::tests::running_scripts();
+        let progress = Progress::begin(&item(), "stopping");
+        // The row said Running, but the machine has stopped: any command in it
+        // would start it.
+        let wsl = wsl::tests::stand_in("stop-stale", r#"echo "$*" >> "$here/calls""#);
+        let calls = wsl::tests::calls(&wsl);
+        assert_eq!(stop_machine(&Engine::Wsl(wsl), "m-1", &progress, || panic!("only one step")), Ok(()));
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "--terminate Mobius-m-1\n");
+        // On a Mac, where it can't, Möbius is stopped first.
+        let mut steps = 0;
+        let lima =
+            lima::tests::stand_in("stop-mac", r#"case "$*" in *"docker stop mobius"*|stop*) ;; *) exit 1 ;; esac"#);
+        assert_eq!(stop_machine(&Engine::Lima(lima), "m-1", &progress, || steps += 1), Ok(()));
+        assert_eq!(steps, 1);
     }
 
     #[test]

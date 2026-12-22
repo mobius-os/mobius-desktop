@@ -56,6 +56,13 @@ impl Engine {
         }
     }
 
+    /// Whether Stop stops Möbius inside the machine before the machine. Not on
+    /// WSL, where a command in a machine that has already stopped starts it,
+    /// and Docker with it: ending a distribution shuts it down (`Wsl::stop`).
+    pub fn stops_mobius_first(&self) -> bool {
+        matches!(self, Engine::Lima(_))
+    }
+
     /// Whether a machine remembered with setup `setup` was never finished
     /// (`Wsl::finish`), so it can't start before it is. Lima's definition has
     /// everything from the start; there 0 is a machine made by an older version.
