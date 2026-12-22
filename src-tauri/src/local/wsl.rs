@@ -385,11 +385,8 @@ impl Wsl {
         }
     }
 
-    /// Runs a command as root inside a machine and returns what it printed.
-    pub fn as_root(&self, name: &str, command: &[&str]) -> Result<String, String> {
-        self.as_root_within(name, command, Duration::from_secs(10 * 60))
-    }
-
+    /// Runs a command as root inside a machine and returns what it printed,
+    /// giving up after `within`. A stopped machine is started by this.
     pub fn as_root_within(&self, name: &str, command: &[&str], within: Duration) -> Result<String, String> {
         let line: Vec<String> = command.iter().map(|arg| quote(arg)).collect();
         self.script(name, &format!("exec {}\n", line.join(" ")), within)

@@ -20,7 +20,12 @@ pub mod machine;
 pub mod setup;
 pub mod wsl;
 
-use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -238,6 +243,9 @@ pub struct Hosting {
     /// and Delete to cancel opens. Never taken on the main thread, which
     /// installs the view while it is held.
     installing: Mutex<()>,
+    /// One per workspace, held shared by each read inside its machine nobody
+    /// pressed Start for (`read_inside`): Stop and Delete wait for those.
+    reading: Mutex<HashMap<String, Arc<RwLock<()>>>>,
 }
 
 /// What Lima said about the machines, kept in order: a look at Lima that began
@@ -332,6 +340,7 @@ impl Hosting {
             create_failed: Mutex::default(),
             stops: Mutex::default(),
             installing: Mutex::default(),
+            reading: Mutex::default(),
         }
     }
 
@@ -385,6 +394,28 @@ impl Hosting {
         let installing = self.installing();
         let stops = self.stops().get(&ticket.id).copied().unwrap_or(0);
         (stops == ticket.stops).then_some(installing)
+    }
+
+    fn reading(&self, id: &str) -> Arc<RwLock<()>> {
+        self.reading.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id.to_string()).or_default().clone()
+    }
+
+    /// Runs `read` inside the workspace's machine only while it runs and isn't
+    /// being stopped or deleted, asked as `read` begins: on WSL any command in
+    /// a stopped machine starts it again, and Möbius with it. None when it
+    /// wasn't run. Blocks for as long as `read` does.
+    fn read_inside<T>(&self, id: &str, machine: &str, read: impl FnOnce() -> T) -> Option<T> {
+        let reading = self.reading(id);
+        let _reading = reading.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let going = matches!(self.phases().get(id), Some(Phase::Busy { status: "stopping" | "deleting", .. }));
+        let running = self.machines().get(machine) == Some(Machine::Running);
+        (running && !going).then(read)
+    }
+
+    /// Waits for the reads already inside the workspace's machine. Called once
+    /// the workspace is marked as stopping or deleting, so no other begins.
+    fn wait_for_reads(&self, id: &str) {
+        drop(self.reading(id).write().unwrap_or_else(|poisoned| poisoned.into_inner()));
     }
 
     /// Records what one check learned, against what is known now rather than
@@ -825,10 +856,8 @@ pub async fn sign_in(app: &AppHandle, url: &str) -> SignIn {
     let pass = if owner_answer == Some(true) {
         None
     } else {
-        let machine_name = item.machine;
-        blocking_value(app, move |engine| Ok(mint_pass(engine, &machine_name, SIGN_IN_PASS_WITHIN, false)))
+        reading_inside(app, &item, |engine, machine| mint_pass(engine, machine, SIGN_IN_PASS_WITHIN, false))
             .await
-            .ok()
             .flatten()
     };
     decide_sign_in(owner_answer, pass)
@@ -841,11 +870,7 @@ pub async fn sign_in(app: &AppHandle, url: &str) -> SignIn {
 /// a managed-SSO workspace, or a mint that stalled); Create then leaves the
 /// launcher showing the setup code instead of opening the setup form.
 async fn bootstrap_sign_in(app: &AppHandle, item: &LocalWorkspace) -> Option<String> {
-    let machine_name = item.machine.clone();
-    blocking_value(app, move |engine| Ok(mint_pass(engine, &machine_name, SIGN_IN_PASS_WITHIN, true)))
-        .await
-        .ok()
-        .flatten()
+    reading_inside(app, item, |engine, machine| mint_pass(engine, machine, SIGN_IN_PASS_WITHIN, true)).await.flatten()
 }
 
 /// Mints the pass with the backend Möbius chose when it started (it records
@@ -943,13 +968,12 @@ async fn update_setup(app: &AppHandle, item: &LocalWorkspace) -> Option<bool> {
     let answer = needs_owner(item.port).await;
     let before = hosting(app).setup().get(&item.id).cloned();
     let code = if Setup::needs_code(before.as_ref(), answer) {
-        let machine_name = item.machine.clone();
         // Saved by Möbius in its data folder (backend/app/setup_code.py); readable by root only.
-        let read = blocking_value(app, move |engine| {
-            engine.as_root(&machine_name, &["docker", "exec", "mobius", "cat", "/data/setup-code"])
-        })
-        .await;
-        read.ok().and_then(|text| setup_code(&text))
+        let command = ["docker", "exec", "mobius", "cat", "/data/setup-code"];
+        reading_inside(app, item, move |engine, machine| engine.as_root_within(machine, &command, GUEST_CALL_WITHIN))
+            .await
+            .and_then(Result::ok)
+            .and_then(|text| setup_code(&text))
     } else {
         None
     };
@@ -998,6 +1022,26 @@ async fn blocking_value<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || call(&engine))
         .await
         .map_err(|_| "The app stopped while working on the workspace.".to_string())?
+}
+
+/// Reads something inside the workspace's machine without ever starting it
+/// (`Hosting::read_inside`). Bound `read`: Stop waits for it.
+async fn reading_inside<T: Send + 'static>(
+    app: &AppHandle,
+    item: &LocalWorkspace,
+    read: impl FnOnce(&Engine, &str) -> T + Send + 'static,
+) -> Option<T> {
+    let (handle, id, machine) = (app.clone(), item.id.clone(), item.machine.clone());
+    blocking_value(app, move |engine| Ok(hosting(&handle).read_inside(&id, &machine, || read(engine, &machine))))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Waits off the main thread for `Hosting::wait_for_reads`.
+async fn wait_for_reads(app: &AppHandle, id: &str) {
+    let (handle, id) = (app.clone(), id.to_string());
+    let _ = tauri::async_runtime::spawn_blocking(move || hosting(&handle).wait_for_reads(&id)).await;
 }
 
 /// Lines on the app's output (the terminal under `npm start`) for one start or
@@ -1410,6 +1454,7 @@ async fn stop(app: &AppHandle, id: &str) {
     close_if_open(app, &item);
     changed(app);
     let progress = Progress::begin(&item, "stopping");
+    wait_for_reads(app, id).await;
     // Möbius first, so it shuts down in its own time (docker's 10 s) before
     // the machine goes. A machine that doesn't run, or a Möbius that is
     // already gone, has nothing to stop here: the machine is stopped anyway.
@@ -1577,6 +1622,7 @@ async fn delete(app: &AppHandle, id: &str) {
     hosting(app).cancel_opens(id);
     close_if_open(app, &item);
     changed(app);
+    wait_for_reads(app, id).await;
     // Asked now, not taken from the last look (empty before the first one):
     // the row is forgotten only once the machine is deleted or surely gone.
     // When that can't be told, nothing is deleted or forgotten and Delete can
@@ -1911,6 +1957,56 @@ mod tests {
         drop(held);
         stopping.join().unwrap();
         assert!(hosting.hold(&ticket).is_none());
+    }
+
+    #[test]
+    fn a_read_held_until_after_stop_never_starts_the_machine_again() {
+        let hosting = Hosting::with(None);
+        hosting.machines().keep_change("m-a", Machine::Running);
+        // A refresh heard "no owner yet" from the running workspace, and Stop
+        // begins before its read of the setup code does.
+        assert!(hosting.begin("a", "stopping", "Stopping…"));
+        hosting.wait_for_reads("a");
+        assert_eq!(hosting.read_inside("a", "m-a", || panic!("read while stopping")), None::<()>);
+        // Stop has returned: still not, whatever the refresh saw before.
+        hosting.machines().keep_change("m-a", Machine::Stopped);
+        hosting.end("a", Ok(()));
+        assert_eq!(hosting.read_inside("a", "m-a", || panic!("read after Stop")), None::<()>);
+        // Started again, it's read as before; a Stop that failed leaves it running.
+        hosting.machines().keep_change("m-a", Machine::Running);
+        assert_eq!(hosting.read_inside("a", "m-a", || "code"), Some("code"));
+        hosting.end("a", Err("WSL didn't answer.".into()));
+        assert_eq!(hosting.read_inside("a", "m-a", || "code"), Some("code"));
+    }
+
+    #[test]
+    fn stop_waits_for_a_read_already_inside_its_own_machine_only() {
+        let hosting = Arc::new(Hosting::with(None));
+        hosting.machines().keep_change("m-a", Machine::Running);
+        let (inside, is_inside) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let reader = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || {
+                hosting.read_inside("a", "m-a", || {
+                    inside.send(()).unwrap();
+                    finished.recv().unwrap();
+                })
+            })
+        };
+        is_inside.recv().unwrap();
+        assert!(hosting.begin("a", "stopping", "Stopping…"));
+        let stopping = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || hosting.wait_for_reads("a"))
+        };
+        // Another workspace's Stop isn't held up.
+        hosting.wait_for_reads("b");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        finish.send(()).unwrap();
+        stopping.join().unwrap();
+        assert_eq!(reader.join().unwrap(), Some(()));
     }
 
     #[cfg(unix)]

@@ -84,13 +84,6 @@ impl Engine {
         }
     }
 
-    pub fn as_root(&self, name: &str, command: &[&str]) -> Result<String, String> {
-        match self {
-            Engine::Lima(lima) => lima.as_root(name, command),
-            Engine::Wsl(wsl) => wsl.as_root(name, command),
-        }
-    }
-
     pub fn as_root_within(&self, name: &str, command: &[&str], within: Duration) -> Result<String, String> {
         match self {
             Engine::Lima(lima) => lima.as_root_within(name, command, within),
