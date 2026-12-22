@@ -501,9 +501,10 @@ impl Hosting {
         let _entering = if self.one_running_at_a_time() { Some(self.entering.write().await) } else { None };
         let slot = self.take_slot(id, name);
         let workspaces = workspaces();
-        let entering = if matches!(slot, Ok(Some(_))) { self.still_entering(id, &workspaces).await } else { None };
-        let looked = look.await;
-        match (self.admit_start(id, slot, looked, &workspaces), entering) {
+        let entering = if matches!(slot, Ok(Some(_))) { self.still_entering(id, &workspaces).await } else { Ok(None) };
+        let looked = look.await.and(entering);
+        let entering = looked.clone().ok().flatten();
+        match (self.admit_start(id, slot, looked.map(drop), &workspaces), entering) {
             (Admission::Go(_), Some(machine)) => {
                 let name = workspaces.iter().find(|item| item.machine == machine).map(|item| item.name.as_str());
                 Admission::No(format!(
@@ -519,13 +520,14 @@ impl Hosting {
     /// (`Engine::still_entering`), after a moment for it to be done, as right
     /// after a Stop. One last seen running isn't waited for: it's likely what
     /// has to be stopped first.
-    async fn still_entering(&self, id: Option<&str>, workspaces: &[LocalWorkspace]) -> Option<String> {
+    async fn still_entering(&self, id: Option<&str>, workspaces: &[LocalWorkspace]) -> Result<Option<String>, String> {
         let own = workspaces.iter().find(|item| Some(item.id.as_str()) == id).map(|item| item.machine.as_str());
         let deadline = std::time::Instant::now() + SETTLES_WITHIN;
         loop {
-            let machine = self.engine.as_ref()?.still_entering(own)?;
+            let entering = self.engine.as_ref().map_or(Ok(None), |engine| engine.still_entering(own))?;
+            let Some(machine) = entering else { return Ok(None) };
             if self.machines().get(&machine) == Some(Machine::Running) || std::time::Instant::now() >= deadline {
-                return Some(machine);
+                return Ok(Some(machine));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -2457,6 +2459,13 @@ esac"#
         assert!(reason.starts_with("WSL hasn't finished with “A” yet"), "{reason}");
         assert_eq!(hosting.machines().get("m-a"), Some(Machine::Stopped));
         assert!(hosting.starting().is_none());
+        // Nor once the app was closed and opened again, still before WSL is
+        // done. (A last seen running only so that this doesn't wait for it.)
+        let Some(Engine::Wsl(wsl)) = &hosting.engine else { unreachable!() };
+        let hosting = Hosting::with(Some(Engine::Wsl(wsl::tests::reopened(wsl))));
+        hosting.machines().keep_change("m-a", Machine::Running);
+        let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("WSL may still start A") };
+        assert!(reason.starts_with("WSL hasn't finished with “A” yet"), "{reason}");
         // WSL goes on and starts A: a Start of B waits for that, and sees it.
         std::fs::write(calls.with_file_name("settle"), "").unwrap();
         let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("two at once") };

@@ -58,9 +58,9 @@ impl Engine {
 
     /// A machine other than `but` that may still start although it doesn't show
     /// as running (`Wsl::still_entering`). Lima never starts one for a command.
-    pub fn still_entering(&self, but: Option<&str>) -> Option<String> {
+    pub fn still_entering(&self, but: Option<&str>) -> Result<Option<String>, String> {
         match self {
-            Engine::Lima(_) => None,
+            Engine::Lima(_) => Ok(None),
             Engine::Wsl(wsl) => wsl.still_entering(but),
         }
     }

@@ -25,7 +25,6 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -128,14 +127,16 @@ pub struct Wsl {
     home: PathBuf,
     /// Where Debian's root filesystem is kept once downloaded.
     cache: PathBuf,
-    /// Each wsl.exe sent into a machine that nothing waits for any more, with
-    /// the machine's name (`still_entering`).
-    left: Arc<Mutex<Vec<(String, Child)>>>,
+    /// A file for each wsl.exe sent into a machine, which that wsl.exe holds
+    /// open until it ends (`held`): Windows keeps count, so it's known after
+    /// the app was closed and opened again too (`still_entering`).
+    entering: PathBuf,
 }
 
 impl Wsl {
     pub fn new(wsl: PathBuf, home: PathBuf, cache: PathBuf) -> Self {
-        Self { wsl, home, cache, left: Arc::default() }
+        let entering = cache.with_file_name("entering");
+        Self { wsl, home, cache, entering }
     }
 
     /// Whether this computer has WSL the app can use: the one from the
@@ -290,27 +291,23 @@ impl Wsl {
 
     /// Runs `script` with sh as root in machine `name`, given on its input so
     /// nothing in it passes through Windows' command line. Gives up after
-    /// `within`. A stopped machine is started by this, even one given up on:
-    /// WSL goes on with what it was asked (`still_entering`).
+    /// `within`, without ending it: that wouldn't stop WSL from starting the
+    /// machine for it, and only its own end tells that WSL is done
+    /// (`still_entering`). A stopped machine is started by this.
     fn script(&self, name: &str, script: &str, within: Duration) -> Result<String, String> {
         let distro = distro(name);
         let mut command = self.command(&["--distribution", &distro, "--user", "root", "--exec", "/bin/sh", "-s"]);
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| format!("Couldn't run WSL: {error}"))?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let (mut child, errors) = self.enter(name, command)?;
         let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
         if let Some(mut stdin) = child.stdin.take() {
             // A machine that can't start closes its input early: its reason is on stderr.
             let _ = stdin.write_all(script.as_bytes());
         }
-        let status = match wait_within(&mut child, within) {
-            Ok(status) => status,
-            Err(reason) => {
-                self.leave(name, child);
-                return Err(reason);
-            }
-        };
-        let (stdout, stderr) = (decode(&stdout.join().unwrap_or_default()), decode(&stderr.join().unwrap_or_default()));
+        let status = wait_within(&mut child, within)?;
+        let stdout = decode(&stdout.join().unwrap_or_default());
+        let stderr = decode(&std::fs::read(&errors).unwrap_or_default());
+        held::released(&errors);
         if status.success() {
             Ok(stdout)
         } else {
@@ -318,21 +315,53 @@ impl Wsl {
         }
     }
 
-    /// Keeps a wsl.exe sent into machine `name` that nothing waits for. It
-    /// isn't ended: that wouldn't stop WSL from starting the machine for it,
-    /// and only its own end tells that WSL is done.
-    fn leave(&self, name: &str, child: Child) {
-        self.left.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((name.to_string(), child));
+    /// Runs `command`, a wsl.exe sent into machine `name`, with its errors in
+    /// the file it's known by, also given back. Without that file it isn't run:
+    /// nothing would tell that WSL may still start the machine.
+    fn enter(&self, name: &str, mut command: Command) -> Result<(Child, PathBuf), String> {
+        let untold = |error| format!("Couldn't keep track of WSL: {error}");
+        std::fs::create_dir_all(&self.entering).map_err(untold)?;
+        let mut number = 0;
+        let (file, errors) = loop {
+            let errors = self.entering.join(format!("{name}.{number}"));
+            match held::create(&errors) {
+                Ok(file) => break (file, errors),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(untold(error)),
+            }
+        };
+        let child = command.stderr(file).spawn();
+        // The app's own hold on the file ends here.
+        drop(command);
+        match child {
+            Ok(child) => Ok((child, errors)),
+            Err(error) => {
+                held::released(&errors);
+                Err(format!("Couldn't run WSL: {error}"))
+            }
+        }
     }
 
     /// A machine other than `but` that one of the app's own wsl.exe is still
-    /// in, or on its way into: while it doesn't show as running, WSL may still
-    /// start it (it first waits for one that is stopping, and lists it as
-    /// stopped until then).
-    pub fn still_entering(&self, but: Option<&str>) -> Option<String> {
-        let mut left = self.left.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        left.retain_mut(|(_, child)| !matches!(child.try_wait(), Ok(Some(_))));
-        left.iter().map(|(name, _)| name).find(|name| Some(name.as_str()) != but).cloned()
+    /// in, or on its way into, whichever run of the app sent it: while it
+    /// doesn't show as running, WSL may still start it (it first waits for one
+    /// that is stopping, and lists it as stopped until then).
+    pub fn still_entering(&self, but: Option<&str>) -> Result<Option<String>, String> {
+        let unknown = |error| format!("Couldn't tell what WSL is still doing: {error}");
+        let files = match std::fs::read_dir(&self.entering) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unknown(error)),
+        };
+        let mut entering = None;
+        for file in files {
+            let file = file.map_err(unknown)?;
+            let name = file.file_name().to_string_lossy().split('.').next().unwrap_or_default().to_string();
+            if !held::released(&file.path()) && Some(name.as_str()) != but {
+                entering = Some(name);
+            }
+        }
+        Ok(entering)
     }
 
     /// Makes the machine: downloads Debian the first time, imports it as the
@@ -402,10 +431,8 @@ impl Wsl {
     fn keep_running(&self, name: &str) -> Result<(), String> {
         let distro = distro(name);
         let mut command = self.command(&["--distribution", &distro, "--user", "root", "--exec", "/bin/sleep", "infinity"]);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-        let child = command.spawn().map_err(|error| format!("Couldn't run WSL: {error}"))?;
-        self.leave(name, child);
-        Ok(())
+        command.stdout(Stdio::null());
+        self.enter(name, command).map(drop)
     }
 
     /// The app doesn't size a machine on Windows (WSL's processors and memory
@@ -790,6 +817,59 @@ mod disk {
     }
 }
 
+/// A file that is in use for as long as the program it was given to runs,
+/// whether or not the app that ran it still does.
+#[cfg(windows)]
+mod held {
+    use std::{fs::File, io, os::windows::fs::OpenOptionsExt, path::Path};
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    /// Makes the file. It can't be deleted while any handle to it is open, the
+    /// program's own included (no FILE_SHARE_DELETE).
+    pub fn create(path: &Path) -> io::Result<File> {
+        File::options().write(true).create_new(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path)
+    }
+
+    /// Deletes the file unless it's still in use; whether it's gone.
+    pub fn released(path: &Path) -> bool {
+        std::fs::remove_file(path).map_or_else(|error| error.kind() == io::ErrorKind::NotFound, |()| true)
+    }
+}
+
+/// The same with a lock, which the program shares with its file: elsewhere a
+/// file in use can be deleted.
+#[cfg(not(windows))]
+mod held {
+    use std::{fs::File, io, os::fd::AsRawFd, path::Path};
+
+    extern "C" {
+        fn flock(file: i32, operation: i32) -> i32;
+    }
+    /// LOCK_EX | LOCK_NB
+    const LOCK_NOW: i32 = 2 | 4;
+
+    fn lock(file: &File) -> io::Result<()> {
+        // SAFETY: takes an open file and a number.
+        match unsafe { flock(file.as_raw_fd(), LOCK_NOW) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub fn create(path: &Path) -> io::Result<File> {
+        let file = File::create_new(path)?;
+        lock(&file).map(|()| file)
+    }
+
+    pub fn released(path: &Path) -> bool {
+        match File::open(path) {
+            Ok(file) => lock(&file).is_ok() && std::fs::remove_file(path).is_ok(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+}
+
 /// Runs cmd.exe as administrator, which Windows asks the person about first.
 #[cfg(windows)]
 mod elevated {
@@ -952,6 +1032,12 @@ pub(crate) mod tests {
         Wsl::new(wsl, dir.join("machines"), dir.join("cache"))
     }
 
+    /// The same WSL, as the app has it after it was closed and opened again.
+    #[cfg(unix)]
+    pub(crate) fn reopened(wsl: &Wsl) -> Wsl {
+        Wsl::new(wsl.wsl.clone(), wsl.home.clone(), wsl.cache.clone())
+    }
+
     /// Where a stand-in that keeps what it's asked keeps it.
     #[cfg(unix)]
     pub(crate) fn calls(wsl: &Wsl) -> PathBuf {
@@ -968,20 +1054,43 @@ pub(crate) mod tests {
             "start-left",
             r#"case "$*" in *sleep*) for _ in $(seq 200); do [ -e "$here/settle" ] && exit; sleep 0.05; done ;; *) exit 1 ;; esac"#,
         );
-        assert_eq!(wsl.still_entering(None), None);
+        assert_eq!(wsl.still_entering(None), Ok(None));
         assert!(wsl.start("m-1").is_err());
-        assert_eq!(wsl.still_entering(None).as_deref(), Some("m-1"));
-        assert_eq!(wsl.clone().still_entering(Some("m-2")).as_deref(), Some("m-1"));
+        assert_eq!(wsl.still_entering(None), Ok(Some("m-1".into())));
+        assert_eq!(reopened(&wsl).still_entering(Some("m-2")), Ok(Some("m-1".into())));
         // It isn't in its own way.
-        assert_eq!(wsl.still_entering(Some("m-1")), None);
+        assert_eq!(wsl.still_entering(Some("m-1")), Ok(None));
         std::fs::write(wsl.wsl.with_file_name("settle"), "").unwrap();
         for _ in 0..100 {
-            if wsl.still_entering(None).is_none() {
+            if wsl.still_entering(None) == Ok(None) {
+                // Nothing is kept of it.
+                assert_eq!(std::fs::read_dir(&wsl.entering).unwrap().count(), 0);
                 return;
             }
             thread::sleep(Duration::from_millis(50));
         }
         panic!("its wsl.exe ended");
+    }
+
+    /// Also run on Windows, whose own rules for files in use are what counts.
+    #[test]
+    fn a_file_given_to_a_program_is_in_use_until_that_program_ends() {
+        let dir = std::env::temp_dir().join(format!("mobius-held-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m-1.0");
+        // A program that runs until its input ends.
+        let mut command = Command::new(if cfg!(windows) { "findstr" } else { "grep" });
+        command.arg("x").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(held::create(&path).unwrap());
+        assert!(held::create(&path).is_err());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        assert!(!held::released(&path));
+        assert!(path.exists() && std::fs::read(&path).is_ok());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(held::released(&path));
+        assert!(!path.exists());
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// A machine's folder with its disk in it, as an import leaves it.
