@@ -97,14 +97,19 @@ const run = async (expression) =>
 const mouse = (type, [x, y]) => tab('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
 const settle = () => run('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
 
-// Presses Stop on the running row, does `between` while the button is down,
-// releases where the press began, and returns what the page asked of the app.
-async function pressStop(width, at, between) {
+// The start screen, `width` px wide, showing `state`.
+async function load(width, state) {
   await tab('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
   await tab('Page.navigate', { url: page })
   await run(`new Promise((resolve) => { const ready = () => window.push ? resolve() : setTimeout(ready, 20); ready() })`)
-  await run(`window.push(${JSON.stringify(state(at))})`)
+  await run(`window.push(${JSON.stringify(state)})`)
   await settle()
+}
+
+// Presses Stop on the running row, does `between` while the button is down,
+// releases where the press began, and returns what the page asked of the app.
+async function pressStop(width, at, between) {
+  await load(width, state(at))
   const point = await run(`(() => {
     const stop = [...document.querySelectorAll('#local-list button')].find((button) => button.textContent === 'Stop')
     const box = stop.getBoundingClientRect()
@@ -270,6 +275,16 @@ try {
         `document.getElementById('local-list').style.transform = 'translateY(${moved}px)'`)
       check(`${width} px: Stop moved ${moved} px under the pointer doesn't open the workspace`, calls, [])
     }
+  }
+
+  // A start that failed can leave the machine running (Möbius didn't answer, or
+  // its setup failed on WSL): it can be stopped, not only started again.
+  for (const [running, offered] of [[true, ['Stop', 'Start', 'Delete']], [false, ['Start', 'Delete']]]) {
+    const failed = { ...state(0), local: [{ id: 'a', name: 'Studio', url: 'http://127.0.0.1:47001/', status: 'failed',
+      detail: 'Temporary failure resolving \'download.docker.com\'', size: null, running, steps: null }] }
+    await load(600, failed)
+    const actions = await run(`[...document.querySelectorAll('#local-list .actions button')].map((button) => button.textContent)`)
+    check(`A failed start whose machine ${running ? 'still runs offers Stop and Start' : 'is stopped offers Start'}`, actions, offered)
   }
 
   // Windows setting up WSL: the wizard, never New workspace.

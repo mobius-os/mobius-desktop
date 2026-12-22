@@ -303,8 +303,10 @@ function localRow(workspace) {
       })
       actions.append(button)
     }
-    if (workspace.status === 'running') action('Stop', 'stop')
-    else action('Start', 'start')
+    // A start that failed can leave its machine running: it can be stopped
+    // too, which on Windows makes room for another workspace.
+    if (workspace.running || workspace.status === 'running') action('Stop', 'stop')
+    if (workspace.status !== 'running') action('Start', 'start')
     // Only once Lima has said how big it is: Resize starts from that.
     if (workspace.size) {
       const resize = document.createElement('button')

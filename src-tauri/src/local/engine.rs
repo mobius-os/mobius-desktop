@@ -56,6 +56,30 @@ impl Engine {
         }
     }
 
+    /// Whether a machine remembered with setup `setup` was never finished
+    /// (`Wsl::finish`), so it can't start before it is. Lima's definition has
+    /// everything from the start; there 0 is a machine made by an older version.
+    pub fn unfinished(&self, setup: u32) -> bool {
+        setup == 0 && matches!(self, Engine::Wsl(_))
+    }
+
+    /// Finishes a machine whose creation stopped after it was made.
+    pub fn finish(&self, name: &str, port: u16) -> Result<(), String> {
+        match self {
+            Engine::Lima(_) => Ok(()),
+            Engine::Wsl(wsl) => wsl.finish(name, port),
+        }
+    }
+
+    /// Runs a running machine's setup again, where the start it runs from may
+    /// have failed in it (WSL). Lima runs its own at boot only.
+    pub fn set_up_again(&self, name: &str) -> Result<(), String> {
+        match self {
+            Engine::Lima(_) => Ok(()),
+            Engine::Wsl(wsl) => wsl.set_up(name),
+        }
+    }
+
     pub fn stop(&self, name: &str) -> Result<(), String> {
         match self {
             Engine::Lima(lima) => lima.stop(name),

@@ -60,7 +60,8 @@ pub struct LocalWorkspace {
     pub machine: String,
     pub port: u16,
     /// Which setup script its machine has (`machine::SETUP`); 0 for one made
-    /// before the app kept count, which the next start brings up to date.
+    /// before the app kept count, or whose creation didn't get that far, which
+    /// the next start brings up to date or finishes.
     #[serde(default)]
     pub setup: u32,
 }
@@ -1345,7 +1346,7 @@ async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>
         let taken: Vec<u16> = list.iter().map(|item| item.port).collect();
         let port = machine::free_port(&taken).ok_or("No free port on this computer for the workspace.")?;
         let id = new_id();
-        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, setup: machine::SETUP };
+        let item = LocalWorkspace { id: id.clone(), name, machine: format!("m-{id}"), port, setup: 0 };
         list.push(item.clone());
         Ok(item)
     });
@@ -1372,6 +1373,8 @@ async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>
     let machine_name = item.machine.clone();
     let mut result = blocking(app, move |engine| engine.create(&machine_name, size, port, base.as_deref())).await;
     if result.is_ok() {
+        // Only now: until then a Start has to finish it first.
+        remember_setup(app, &id, &progress);
         progress.note("machine created; starting it and installing Docker");
         hosting(app).step_at(&id, "creating", CREATE_STEPS, 1);
         changed(app);
@@ -1437,7 +1440,11 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     // isn't started again. Where only one may run, the slot this got is kept to
     // the end, when the machine shows as running or its failure was looked into.
     let admission = ask_to_start(app, Some(id), &item.name).await;
-    let running = hosting(app).machines().get(&item.machine) == Some(Machine::Running);
+    // As remembered now: a creation may have just finished it.
+    let Some(item) = find(app, id) else { return };
+    let unfinished = hosting(app).engine.as_ref().is_some_and(|engine| engine.unfinished(item.setup));
+    // One that isn't finished has to be started anew, whether it runs or not.
+    let running = !unfinished && hosting(app).machines().get(&item.machine) == Some(Machine::Running);
     match &admission {
         Admission::Already => return,
         Admission::No(reason) if !running => {
@@ -1461,8 +1468,9 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     if running {
         // Möbius may be stopped in a running machine (a Stop whose machine
         // didn't stop): docker doesn't bring back a container it was told to
-        // stop, so start it. A no-op when it runs; one that isn't made yet
-        // is left to the machine's own service, as before.
+        // stop, so start it. A no-op when it runs. One that isn't made yet is
+        // left to the machine's own service, once its setup got through: on
+        // WSL the start this runs from may have failed in it.
         progress.note("machine already running; starting Möbius in it");
         let machine_name = item.machine.clone();
         let started = blocking_value(app, move |engine| {
@@ -1471,12 +1479,25 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
         .await;
         if let Err(reason) = started {
             progress.note(format_args!("Möbius wasn't started: {reason}"));
+            let machine_name = item.machine.clone();
+            result = blocking(app, move |engine| engine.set_up_again(&machine_name)).await;
         }
     } else {
-        bring_setup_up_to_date(app, &item, &progress).await;
-        progress.note("starting the machine");
-        let machine_name = item.machine.clone();
-        result = blocking(app, move |engine| engine.start(&machine_name)).await;
+        if unfinished {
+            progress.note("finishing the machine, whose creation was interrupted");
+            let (machine_name, port) = (item.machine.clone(), item.port);
+            result = blocking(app, move |engine| engine.finish(&machine_name, port)).await;
+            if result.is_ok() {
+                remember_setup(app, id, &progress);
+            }
+        } else {
+            bring_setup_up_to_date(app, &item, &progress).await;
+        }
+        if result.is_ok() {
+            progress.note("starting the machine");
+            let machine_name = item.machine.clone();
+            result = blocking(app, move |engine| engine.start(&machine_name)).await;
+        }
         if result.is_ok() {
             hosting(app).machines().keep_change(&item.machine, Machine::Running);
             progress.note("machine started");
@@ -1486,7 +1507,9 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     }
     if result.is_ok() {
         progress.note(format_args!("waiting for Möbius on port {}", item.port));
-        result = wait_ready(item.port, READY_WITHIN, &progress, || {}).await;
+        // One just finished downloads Möbius now, as a new one does.
+        let within = if unfinished { FIRST_READY_WITHIN } else { READY_WITHIN };
+        result = wait_ready(item.port, within, &progress, || {}).await;
     }
     progress.end(&result);
     let ready = result.is_ok();
@@ -1511,18 +1534,21 @@ async fn bring_setup_up_to_date(app: &AppHandle, item: &LocalWorkspace, progress
     progress.note(format_args!("giving the machine setup {} (it had {})", machine::SETUP, item.setup));
     let (machine_name, port) = (item.machine.clone(), item.port);
     match blocking(app, move |engine| engine.reprovision(&machine_name, port)).await {
-        Ok(()) => {
-            let saved = update_registry(app, |list| {
-                if let Some(entry) = list.iter_mut().find(|entry| entry.id == item.id) {
-                    entry.setup = machine::SETUP;
-                }
-                Ok(())
-            });
-            if let Err(reason) = saved {
-                progress.note(format_args!("the new setup wasn't remembered: {reason}"));
-            }
-        }
+        Ok(()) => remember_setup(app, &item.id, progress),
         Err(reason) => progress.note(format_args!("the setup wasn't updated: {reason}")),
+    }
+}
+
+/// Remembers that the workspace's machine has the current setup.
+fn remember_setup(app: &AppHandle, id: &str, progress: &Progress) {
+    let saved = update_registry(app, |list| {
+        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+            entry.setup = machine::SETUP;
+        }
+        Ok(())
+    });
+    if let Err(reason) = saved {
+        progress.note(format_args!("the new setup wasn't remembered: {reason}"));
     }
 }
 
@@ -2113,6 +2139,16 @@ mod tests {
         // It failed: the next one may start.
         drop(slot);
         assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::Go(Some(_))));
+    }
+
+    #[test]
+    fn only_a_wsl_machine_that_was_never_finished_has_to_be_before_it_starts() {
+        let wsl = on_wsl().engine.unwrap();
+        assert!(wsl.unfinished(0));
+        assert!(!wsl.unfinished(machine::SETUP));
+        // On a Mac 0 is a machine of an older version, which starts as it is.
+        let mac = Engine::Lima(lima::Lima::new("limactl".into(), "home".into()));
+        assert!(!mac.unfinished(0));
     }
 
     #[test]

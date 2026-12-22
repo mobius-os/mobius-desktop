@@ -94,10 +94,12 @@ TimeoutStartSec=infinity
 /// Docker image leaves out and a machine needs. The image's tweaks for
 /// building containers go (services that never start on install, and writes
 /// that don't survive a power cut). Docker uses the legacy iptables, which
-/// every WSL kernel has.
+/// every WSL kernel has. Safe to repeat: a first boot that was interrupted, even
+/// while installing, is run again whole (`Wsl::finish`).
 const FIRST_BOOT: &str = "set -eux
 export DEBIAN_FRONTEND=noninteractive
 rm -f /usr/sbin/policy-rc.d /etc/dpkg/dpkg.cfg.d/docker-apt-speedup
+dpkg --configure -a
 apt-get update
 apt-get install -y --no-install-recommends systemd systemd-sysv dbus iptables ca-certificates
 update-alternatives --set iptables /usr/sbin/iptables-legacy
@@ -297,8 +299,8 @@ impl Wsl {
     }
 
     /// Makes the machine: downloads Debian the first time, imports it as the
-    /// machine's own distribution, installs systemd and gives it the setup
-    /// script for `port`. Leaves it stopped, as Lima's create does.
+    /// machine's own distribution and finishes it (`finish`). Leaves it
+    /// stopped, as Lima's create does.
     /// The machine goes in `base` (a `Drive`'s), or with the app's data.
     pub fn create(&self, name: &str, port: u16, base: Option<&Path>) -> Result<(), String> {
         let base = base.unwrap_or(&self.home);
@@ -307,11 +309,21 @@ impl Wsl {
         std::fs::create_dir_all(&folder).map_err(|error| format!("Couldn't make the machine's folder: {error}"))?;
         let (folder, layer) = (folder.to_string_lossy().into_owned(), layer.to_string_lossy().into_owned());
         self.run(&["--import", &distro(name), &folder, &layer, "--version", "2"])?;
+        self.finish(name, port)
+    }
+
+    /// What an imported machine needs before its first start: systemd, its
+    /// settings, and the setup script for `port`. Until all of it is done the
+    /// machine can't start, so a Start runs this again (local::start). Leaves it
+    /// stopped even when it fails: its settings apply from its next start, and
+    /// one that isn't finished mustn't be the one that runs.
+    pub fn finish(&self, name: &str, port: u16) -> Result<(), String> {
         let first_boot = format!("{FIRST_BOOT}{}", write_file("/etc/wsl.conf", WSL_CONF, 0o644));
-        self.script(name, &first_boot, SETUP_WITHIN)?;
-        self.script(name, &setup_files(port), Duration::from_secs(60))?;
-        // Its settings (systemd) apply from its next start.
-        self.stop(name)
+        let finished = self
+            .script(name, &first_boot, SETUP_WITHIN)
+            .and_then(|_| self.script(name, &setup_files(port), Duration::from_secs(60)));
+        let stopped = self.stop(name);
+        finished.and(stopped)
     }
 
     /// Debian's root filesystem, downloaded once per drive (on the one the
@@ -339,6 +351,12 @@ impl Wsl {
     /// distribution nobody is attached to.
     pub fn start(&self, name: &str) -> Result<(), String> {
         self.keep_running(name)?;
+        self.set_up(name)
+    }
+
+    /// Runs the machine's setup script and waits for it: all of a start but
+    /// keeping the machine running.
+    pub fn set_up(&self, name: &str) -> Result<(), String> {
         self.script(name, START, SETUP_WITHIN).map(|_| ())
     }
 
@@ -907,6 +925,37 @@ pub(crate) mod tests {
         let disk = folder.join("ext4.vhdx");
         std::fs::write(&disk, "the workspace's data").unwrap();
         disk
+    }
+
+    /// A wsl.exe that keeps what it's asked in `calls` and each script it's
+    /// given in `scripts`, and whose first package fetch fails.
+    #[cfg(unix)]
+    const FIRST_FETCH_FAILS: &str = r#"echo "$*" >> "$here/calls"
+case "$*" in *"/bin/sh -s") ;; *) exit 0 ;; esac
+script=$(cat)
+echo "$script" >> "$here/scripts"
+case "$script" in *"apt-get update"*)
+  [ -e "$here/online" ] || { echo "Temporary failure resolving 'deb.debian.org'" >&2; exit 100; } ;;
+esac"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_boot_that_failed_after_the_import_is_finished_by_running_it_again() {
+        let _running = super::super::lima::tests::running_scripts();
+        let wsl = stand_in("first-boot", FIRST_FETCH_FAILS);
+        let said = |file: &str| std::fs::read_to_string(wsl.wsl.with_file_name(file)).unwrap_or_default();
+        // As after a successful import, with no connection.
+        assert_eq!(wsl.finish("m-1", 41234), Err("Temporary failure resolving 'deb.debian.org'".into()));
+        assert!(!said("scripts").contains("mobius-provision"));
+        // It isn't left running.
+        assert_eq!(said("calls").lines().last(), Some("--terminate Mobius-m-1"));
+        // Back online: the whole first boot, its settings and its setup script.
+        std::fs::write(wsl.wsl.with_file_name("online"), "").unwrap();
+        assert_eq!(wsl.finish("m-1", 41234), Ok(()));
+        let scripts = said("scripts");
+        assert_eq!(scripts.matches("apt-get update").count(), 2);
+        assert!(scripts.contains("/etc/wsl.conf") && scripts.contains("/usr/local/sbin/mobius-provision"));
+        assert_eq!(said("calls").lines().last(), Some("--terminate Mobius-m-1"));
     }
 
     #[cfg(unix)]
