@@ -136,7 +136,7 @@ const DRIVES = { needsGib: 16, suggested: 'D:', drives: [{ name: 'C:', freeGib: 
   { name: 'D:', freeGib: 120, enough: true }, { name: 'E:', freeGib: 400, enough: true }] }
 const setupView = (step, more = {}) => ({
   step, headline: '', detail: null, failure: false, checks: [], installLabel: null, systemRoomy: false,
-  canRemove: false, drives: null, ...more,
+  spaceUnknown: false, canRemove: false, drives: null, ...more,
 })
 const NOTHING = 'This computer can host a workspace once it has the Windows Subsystem for Linux (WSL).'
 const PARTIAL = 'WSL is partly installed: the WSL program is missing.'
@@ -332,6 +332,13 @@ try {
   const freed = await run(`!document.getElementById('wsl-setup-button').disabled`)
   check('Short of space, the space is asked for again by itself, and freed space turns Install WSL on',
     [askedAgain, freed], [true, true])
+  const UNKNOWN = 'WSL installs on C:, Windows’ own drive, and needs about 3 GB free there. The app couldn’t measure how much it has, so it can’t install WSL yet. It keeps trying; Check again tries now.'
+  const unknown = await wslStep({ ...shortView, detail: UNKNOWN, spaceUnknown: true, checks: [CHECKS.version, CHECKS.virtualization,
+    { label: 'Space for WSL on Windows’ drive', state: 'unknown', value: 'Couldn’t tell' }, CHECKS.program,
+    { ...CHECKS.platform, state: 'bad', value: 'Off' }] }, ['#wsl-setup-button', '#wsl-check'], 'space-unknown')
+  check('Space that can’t be measured holds Install WSL back, with Check again and the way by hand',
+    [unknown.detail, unknown.pressable, unknown.calls, unknown.hint.startsWith('You can also add it yourself')],
+    [UNKNOWN, false, [['wsl', 'check']], true])
   const noDrive = await wslStep(partialView({ drives: { needsGib: 16, suggested: null,
     drives: [{ name: 'C:', freeGib: 9, enough: false }, { name: 'D:', freeGib: 12, enough: false }] } }),
   ['#wsl-setup-button'], 'no-drive')

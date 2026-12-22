@@ -206,8 +206,9 @@ function renderWslSetup(setup) {
   $('wsl-check').hidden = !['blocked', 'setup', 'restart'].includes(step)
 
   const hint = step === 'setup'
-    // After a failure (not one of space, which the card says how to fix), the way by hand.
-    ? (setup.failure && setup.systemRoomy ? BY_YOURSELF : 'Windows asks for your permission first. Installing takes a few minutes, then Windows needs a restart.')
+    // After a failure (not one of space, which the card says how to fix), or
+    // when the space can't be measured, the way by hand.
+    ? (setup.failure && (setup.systemRoomy || setup.spaceUnknown) ? BY_YOURSELF : 'Windows asks for your permission first. Installing takes a few minutes, then Windows needs a restart.')
     : step === 'restart' ? 'Save your work in other apps first.'
     : step === 'installing' ? 'If Windows asks for permission, choose Yes.'
     : null

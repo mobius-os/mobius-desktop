@@ -125,8 +125,11 @@ pub struct SetupView {
     /// The setup step's button: "Install WSL" or "Finish installing WSL".
     pub install_label: Option<&'static str>,
     /// Whether Install can be pressed once a drive with room is chosen:
-    /// Windows' own drive has the space WSL needs.
+    /// Windows' own drive has the space WSL needs, as measured now.
     pub system_roomy: bool,
+    /// Whether that space couldn't be measured: Install waits for it, and the
+    /// card also says how to add WSL by hand.
+    pub space_unknown: bool,
     /// Remove WSL and start over: offered while something of WSL is there
     /// and it isn't working.
     pub can_remove: bool,
@@ -178,13 +181,13 @@ impl Setup {
     }
 
     /// Begins installing (or finishing) WSL; false unless the setup step
-    /// shows and Windows' drive has room, as measured now (`free_gib`): the
-    /// space may have changed since the card last showed it. The chosen
-    /// drive was checked by the caller.
+    /// shows and Windows' drive has room, as measured now (`free_gib`; None
+    /// when it couldn't be, which is never taken for room, nor for what was
+    /// measured before). The chosen drive was checked by the caller.
     pub fn begin_install(&self, free_gib: Option<u64>) -> bool {
         let mut state = self.state();
         if let Some(probe) = state.probe.as_mut() {
-            probe.system_free_gib = free_gib.or(probe.system_free_gib);
+            probe.system_free_gib = free_gib;
         }
         let ready = state.activity == Activity::Idle
             && state.probe.as_ref().is_some_and(|probe| {
@@ -240,13 +243,13 @@ impl Setup {
 
     /// What the card shows. None when there's nothing to set up: WSL is
     /// ready and this run of the app already uses it (`hosting`).
-    /// `space` is Windows' drive's free space measured now; `drives` the
-    /// drive list for the setup step.
+    /// `space` is Windows' drive's free space measured now, None when it
+    /// couldn't be; `drives` the drive list for the setup step.
     pub fn view(&self, hosting: bool, space: Option<u64>, drives: Option<DriveChoice>) -> Option<SetupView> {
         let state = self.state();
         let mut probe = state.probe.clone();
         if let Some(probe) = probe.as_mut() {
-            probe.system_free_gib = space.or(probe.system_free_gib);
+            probe.system_free_gib = space;
         }
         let finding = probe.as_ref().map(diagnose);
         if hosting && finding == Some(Finding::Ready) && state.activity == Activity::Idle {
@@ -262,6 +265,7 @@ impl Setup {
             checks,
             install_label: None,
             system_roomy: false,
+            space_unknown: false,
             can_remove: false,
             drives: None,
         };
@@ -297,6 +301,7 @@ impl Setup {
                 let probe = probe.as_ref().expect("a finding comes from a probe");
                 view.step = "setup";
                 view.system_roomy = roomy(probe.system_free_gib);
+                view.space_unknown = probe.system_free_gib.is_none();
                 view.can_remove = removable(probe);
                 view.drives = drives;
                 let partial = program != platform;
@@ -309,14 +314,20 @@ impl Setup {
                 view.install_label =
                     Some(if partial || view.can_remove { "Finish installing WSL" } else { "Install WSL" });
                 if !view.system_roomy {
-                    if let Some(free) = probe.system_free_gib {
-                        view.detail = Some(format!(
-                            "WSL installs on {}, Windows’ own drive, and needs about {} GB free there. It has {free} GB. Free up space (Settings › System › Storage): this updates by itself.",
-                            self.wsl.drive(),
-                            wsl::NEEDS_FREE_GIB
-                        ));
-                        view.failure = true;
-                    }
+                    let needs = format!(
+                        "WSL installs on {}, Windows’ own drive, and needs about {} GB free there.",
+                        self.wsl.drive(),
+                        wsl::NEEDS_FREE_GIB
+                    );
+                    view.detail = Some(match probe.system_free_gib {
+                        Some(free) => format!(
+                            "{needs} It has {free} GB. Free up space (Settings › System › Storage): this updates by itself."
+                        ),
+                        None => format!(
+                            "{needs} The app couldn’t measure how much it has, so it can’t install WSL yet. It keeps trying; Check again tries now."
+                        ),
+                    });
+                    view.failure = true;
                 }
             }
         }
@@ -330,10 +341,10 @@ impl Setup {
     }
 }
 
-/// Whether Windows' drive has the room WSL needs; unknown counts as room
-/// (WSL's installer says so itself when it hasn't).
+/// Whether Windows' drive has the room WSL needs. Unknown isn't room: WSL's
+/// installer can say it succeeded on a full disk (`Wsl::last_install`).
 fn roomy(free_gib: Option<u64>) -> bool {
-    free_gib.is_none_or(|free| free >= wsl::NEEDS_FREE_GIB)
+    free_gib.is_some_and(|free| free >= wsl::NEEDS_FREE_GIB)
 }
 
 /// Remove WSL and start over is offered when something of it is there and
@@ -478,12 +489,29 @@ mod tests {
         // Roomy when checked, then filled up before Install was pressed.
         let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
         assert!(!setup.begin_install(Some(1)));
-        assert_eq!(setup.view(false, None, None).unwrap().step, "setup");
-        assert!(!setup.view(false, None, None).unwrap().system_roomy);
-        // Space freed: it goes ahead. Unknown space doesn't hold it back.
+        let short = setup.view(false, Some(1), None).unwrap();
+        assert_eq!((short.step, short.system_roomy, short.space_unknown), ("setup", false, false));
+        // Space freed: it goes ahead.
         assert!(setup.begin_install(Some(3)));
-        let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
-        assert!(setup.begin_install(None));
+    }
+
+    #[test]
+    fn space_that_cant_be_measured_holds_install_back_whatever_was_measured_before() {
+        let missing = wsl::Probe { program: false, vmp: Some(2), ..ready() };
+        // Roomy when checked, then not measured; and never measured at all.
+        let measured_before = setup_with(missing.clone());
+        let never_measured = setup_with(wsl::Probe { system_free_gib: None, ..missing });
+        assert!(measured_before.view(false, Some(37), None).unwrap().system_roomy);
+        for setup in [measured_before, never_measured] {
+            assert!(!setup.begin_install(None));
+            let view = setup.view(false, None, None).unwrap();
+            assert_eq!((view.step, view.system_roomy, view.space_unknown), ("setup", false, true));
+            assert!(view.failure && view.detail.unwrap().contains("couldn’t measure"));
+            let space = view.checks.iter().find(|check| check.label.starts_with("Space")).unwrap();
+            assert_eq!(space.state, "unknown");
+            // Measured again, it goes ahead.
+            assert!(setup.begin_install(Some(3)));
+        }
     }
 
     #[test]
