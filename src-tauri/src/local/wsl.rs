@@ -25,6 +25,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -127,11 +128,14 @@ pub struct Wsl {
     home: PathBuf,
     /// Where Debian's root filesystem is kept once downloaded.
     cache: PathBuf,
+    /// Each wsl.exe sent into a machine that nothing waits for any more, with
+    /// the machine's name (`still_entering`).
+    left: Arc<Mutex<Vec<(String, Child)>>>,
 }
 
 impl Wsl {
     pub fn new(wsl: PathBuf, home: PathBuf, cache: PathBuf) -> Self {
-        Self { wsl, home, cache }
+        Self { wsl, home, cache, left: Arc::default() }
     }
 
     /// Whether this computer has WSL the app can use: the one from the
@@ -211,7 +215,11 @@ impl Wsl {
         std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         let mut child = command.spawn().ok()?;
         let stdout = drain(child.stdout.take());
-        wait_within(&mut child, Duration::from_secs(60)).ok()?;
+        if wait_within(&mut child, Duration::from_secs(60)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         parse_probe(&decode(&stdout.join().ok()?))
     }
 
@@ -282,7 +290,8 @@ impl Wsl {
 
     /// Runs `script` with sh as root in machine `name`, given on its input so
     /// nothing in it passes through Windows' command line. Gives up after
-    /// `within`. A stopped machine is started by this.
+    /// `within`. A stopped machine is started by this, even one given up on:
+    /// WSL goes on with what it was asked (`still_entering`).
     fn script(&self, name: &str, script: &str, within: Duration) -> Result<String, String> {
         let distro = distro(name);
         let mut command = self.command(&["--distribution", &distro, "--user", "root", "--exec", "/bin/sh", "-s"]);
@@ -294,13 +303,36 @@ impl Wsl {
             // A machine that can't start closes its input early: its reason is on stderr.
             let _ = stdin.write_all(script.as_bytes());
         }
-        let status = wait_within(&mut child, within)?;
+        let status = match wait_within(&mut child, within) {
+            Ok(status) => status,
+            Err(reason) => {
+                self.leave(name, child);
+                return Err(reason);
+            }
+        };
         let (stdout, stderr) = (decode(&stdout.join().unwrap_or_default()), decode(&stderr.join().unwrap_or_default()));
         if status.success() {
             Ok(stdout)
         } else {
             Err(failure_message(&stdout, &stderr))
         }
+    }
+
+    /// Keeps a wsl.exe sent into machine `name` that nothing waits for. It
+    /// isn't ended: that wouldn't stop WSL from starting the machine for it,
+    /// and only its own end tells that WSL is done.
+    fn leave(&self, name: &str, child: Child) {
+        self.left.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((name.to_string(), child));
+    }
+
+    /// A machine other than `but` that one of the app's own wsl.exe is still
+    /// in, or on its way into: while it doesn't show as running, WSL may still
+    /// start it (it first waits for one that is stopping, and lists it as
+    /// stopped until then).
+    pub fn still_entering(&self, but: Option<&str>) -> Option<String> {
+        let mut left = self.left.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        left.retain_mut(|(_, child)| !matches!(child.try_wait(), Ok(Some(_))));
+        left.iter().map(|(name, _)| name).find(|name| Some(name.as_str()) != but).cloned()
     }
 
     /// Makes the machine: downloads Debian the first time, imports it as the
@@ -371,7 +403,9 @@ impl Wsl {
         let distro = distro(name);
         let mut command = self.command(&["--distribution", &distro, "--user", "root", "--exec", "/bin/sleep", "infinity"]);
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        command.spawn().map(drop).map_err(|error| format!("Couldn't run WSL: {error}"))
+        let child = command.spawn().map_err(|error| format!("Couldn't run WSL: {error}"))?;
+        self.leave(name, child);
+        Ok(())
     }
 
     /// The app doesn't size a machine on Windows (WSL's processors and memory
@@ -846,23 +880,15 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>
     })
 }
 
-/// Waits for `child`, killing it after `within`.
+/// Waits for `child` for as long as `within`; it goes on after that.
 fn wait_within(child: &mut Child, within: Duration) -> Result<std::process::ExitStatus, String> {
     let deadline = Instant::now() + within;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("No answer within {} seconds.", within.as_secs()));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Couldn't follow WSL: {error}"));
-            }
+            Ok(None) => return Err(format!("No answer within {} seconds.", within.as_secs())),
+            Err(error) => return Err(format!("Couldn't follow WSL: {error}")),
         }
     }
 }
@@ -930,6 +956,32 @@ pub(crate) mod tests {
     #[cfg(unix)]
     pub(crate) fn calls(wsl: &Wsl) -> PathBuf {
         wsl.wsl.with_file_name("calls")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_failed_may_still_start_its_machine_until_its_wsl_exe_ends() {
+        let _running = super::super::lima::tests::running_scripts();
+        // The setup fails at once; the wsl.exe that keeps the machine running
+        // is still waiting for WSL.
+        let wsl = stand_in(
+            "start-left",
+            r#"case "$*" in *sleep*) for _ in $(seq 200); do [ -e "$here/settle" ] && exit; sleep 0.05; done ;; *) exit 1 ;; esac"#,
+        );
+        assert_eq!(wsl.still_entering(None), None);
+        assert!(wsl.start("m-1").is_err());
+        assert_eq!(wsl.still_entering(None).as_deref(), Some("m-1"));
+        assert_eq!(wsl.clone().still_entering(Some("m-2")).as_deref(), Some("m-1"));
+        // It isn't in its own way.
+        assert_eq!(wsl.still_entering(Some("m-1")), None);
+        std::fs::write(wsl.wsl.with_file_name("settle"), "").unwrap();
+        for _ in 0..100 {
+            if wsl.still_entering(None).is_none() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("its wsl.exe ended");
     }
 
     /// A machine's folder with its disk in it, as an import leaves it.

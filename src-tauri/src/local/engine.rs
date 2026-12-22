@@ -56,6 +56,15 @@ impl Engine {
         }
     }
 
+    /// A machine other than `but` that may still start although it doesn't show
+    /// as running (`Wsl::still_entering`). Lima never starts one for a command.
+    pub fn still_entering(&self, but: Option<&str>) -> Option<String> {
+        match self {
+            Engine::Lima(_) => None,
+            Engine::Wsl(wsl) => wsl.still_entering(but),
+        }
+    }
+
     /// Whether Stop stops Möbius inside the machine before the machine. Not on
     /// WSL, where a command in a machine that has already stopped starts it,
     /// and Docker with it: ending a distribution shuts it down (`Wsl::stop`).

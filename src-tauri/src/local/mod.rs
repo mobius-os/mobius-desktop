@@ -47,6 +47,9 @@ const GUEST_CALL_WITHIN: Duration = Duration::from_secs(30);
 /// How long opening a workspace waits for its sign-in pass before it opens
 /// and asks to sign in instead.
 const SIGN_IN_PASS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a start waits for WSL to be done with another workspace.
+const SETTLES_WITHIN: Duration = Duration::from_secs(5);
 const NAME_MAX: usize = 60;
 /// Under a running workspace whose machine still has an older setup script.
 const SETUP_PENDING: &str = "Stop and start it once to turn on Möbius updates.";
@@ -485,6 +488,9 @@ impl Hosting {
     /// a time, it waits for the reads already inside a machine and holds back
     /// the next ones until it knows, so none of them starts a machine it saw
     /// stopped: those it held back are refused by what it saw (`read_inside`).
+    /// One the app gave up on may still start its machine, so while WSL isn't
+    /// done with it that's a No too. Asked before looking: once WSL is done,
+    /// what it started shows.
     async fn ask_to_start(
         &self,
         id: Option<&str>,
@@ -494,8 +500,35 @@ impl Hosting {
     ) -> Admission<'_> {
         let _entering = if self.one_running_at_a_time() { Some(self.entering.write().await) } else { None };
         let slot = self.take_slot(id, name);
+        let workspaces = workspaces();
+        let entering = if matches!(slot, Ok(Some(_))) { self.still_entering(id, &workspaces).await } else { None };
         let looked = look.await;
-        self.admit_start(id, slot, looked, &workspaces())
+        match (self.admit_start(id, slot, looked, &workspaces), entering) {
+            (Admission::Go(_), Some(machine)) => {
+                let name = workspaces.iter().find(|item| item.machine == machine).map(|item| item.name.as_str());
+                Admission::No(format!(
+                    "WSL hasn't finished with “{}” yet and may still start it. Try again in a moment; if this stays, restart Windows.",
+                    name.unwrap_or("a deleted workspace")
+                ))
+            }
+            (admission, _) => admission,
+        }
+    }
+
+    /// The machine of another workspace than `id` that WSL may still start
+    /// (`Engine::still_entering`), after a moment for it to be done, as right
+    /// after a Stop. One last seen running isn't waited for: it's likely what
+    /// has to be stopped first.
+    async fn still_entering(&self, id: Option<&str>, workspaces: &[LocalWorkspace]) -> Option<String> {
+        let own = workspaces.iter().find(|item| Some(item.id.as_str()) == id).map(|item| item.machine.as_str());
+        let deadline = std::time::Instant::now() + SETTLES_WITHIN;
+        loop {
+            let machine = self.engine.as_ref()?.still_entering(own)?;
+            if self.machines().get(&machine) == Some(Machine::Running) || std::time::Instant::now() >= deadline {
+                return Some(machine);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// Whether workspace `id` (None: a new one) may start, from the slot it
@@ -2313,17 +2346,18 @@ mod tests {
     }
 
     /// Two workspaces on WSL, A last seen running. The stand-in says A runs
-    /// only once a command in it started it.
+    /// only once a command in it started it, after `first`.
     #[cfg(unix)]
-    fn a_was_running(name: &str) -> (Arc<Hosting>, PathBuf, [LocalWorkspace; 2]) {
+    fn a_was_running(name: &str, first: &str) -> (Arc<Hosting>, PathBuf, [LocalWorkspace; 2]) {
         let wsl = wsl::tests::stand_in(
             name,
-            r#"echo "$*" >> "$here/calls"
+            &r#"echo "$*" >> "$here/calls"
 case "$*" in
   *--running*) cat "$here/running" 2>/dev/null || true ;;
   *--list*) printf 'Mobius-m-a\nMobius-m-b\n' ;;
-  *) cat > /dev/null; echo Mobius-m-a > "$here/running" ;;
-esac"#,
+  *) cat > /dev/null; FIRST echo Mobius-m-a > "$here/running" ;;
+esac"#
+                .replace("FIRST", first),
         );
         let calls = wsl::tests::calls(&wsl);
         let hosting = Arc::new(Hosting::with(Some(Engine::Wsl(wsl))));
@@ -2353,7 +2387,7 @@ esac"#,
     #[test]
     fn a_start_waits_for_an_open_that_may_start_its_own_workspace_on_wsl() {
         let _running = lima::tests::running_scripts();
-        let (hosting, calls, workspaces) = a_was_running("open-paused");
+        let (hosting, calls, workspaces) = a_was_running("open-paused", "");
         // Open of A saw it running and is about to sign in, when A stops
         // outside the app and Start is pressed on B.
         let (inside, is_inside) = std::sync::mpsc::channel();
@@ -2390,7 +2424,7 @@ esac"#,
     #[test]
     fn an_open_never_starts_its_own_workspace_once_another_may_start_on_wsl() {
         let _running = lima::tests::running_scripts();
-        let (hosting, calls, workspaces) = a_was_running("open-after");
+        let (hosting, calls, workspaces) = a_was_running("open-after", "");
         let Admission::Go(Some(slot)) = starts_b(&hosting, &workspaces) else { panic!("A has stopped") };
         // B isn't running yet, and even an older look that still has A running
         // lets nothing into A.
@@ -2404,6 +2438,32 @@ esac"#,
         hosting.machines().keep_change("m-b", Machine::Running);
         assert_eq!(hosting.read_inside("b", "m-b", || "code"), Some("code"));
         drop(slot);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_given_up_on_keeps_other_starts_out_until_wsl_is_done_with_it() {
+        let _running = lima::tests::running_scripts();
+        // A is stopping as its sign-in is asked for: WSL waits for that, lists
+        // it as stopped meanwhile, and then starts it.
+        let (hosting, calls, workspaces) = a_was_running(
+            "open-given-up",
+            r#"for _ in $(seq 200); do [ -e "$here/settle" ] && break; sleep 0.05; done; "#,
+        );
+        let mint = || mint_pass(hosting.engine.as_ref().unwrap(), "m-a", Duration::from_millis(300), false);
+        assert_eq!(hosting.read_inside("a", "m-a", mint), Some(None));
+        // A fresh list doesn't have A, but B isn't let start.
+        let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("WSL may still start A") };
+        assert!(reason.starts_with("WSL hasn't finished with “A” yet"), "{reason}");
+        assert_eq!(hosting.machines().get("m-a"), Some(Machine::Stopped));
+        assert!(hosting.starting().is_none());
+        // WSL goes on and starts A: a Start of B waits for that, and sees it.
+        std::fs::write(calls.with_file_name("settle"), "").unwrap();
+        let Admission::No(reason) = starts_b(&hosting, &workspaces) else { panic!("two at once") };
+        assert!(reason.starts_with("Stop “A” first"), "{reason}");
+        // With A stopped, B may start.
+        std::fs::remove_file(calls.with_file_name("running")).unwrap();
+        assert!(matches!(starts_b(&hosting, &workspaces), Admission::Go(Some(_))));
     }
 
     #[test]
