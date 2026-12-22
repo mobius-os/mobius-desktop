@@ -468,7 +468,13 @@ function prepareResource(id, bound, unit) {
 const SIZED_HINT = $('new-local-hint').textContent
 // Windows: WSL's processors and memory are shared by all its Linux machines.
 const SHARED_HINT = 'It uses the processors and memory WSL gives Linux on this computer, and its disk grows as it fills. Its data stays on this computer. One workspace on this computer runs at a time. The first start downloads Linux and Möbius, which takes several minutes.'
-if (navigator.userAgent.includes('Windows')) $('new-local-name').value = 'My PC'
+if (navigator.userAgent.includes('Windows')) {
+  $('new-local-name').value = 'My PC'
+  // A Mac gives each workspace a virtual machine of its own; WSL runs all its
+  // distributions in one, whose root can still mount Windows' drives.
+  $('local-subtitle').textContent = 'Workspaces this computer hosts, each in its own Linux distribution in WSL'
+  $('new-local-boundary').hidden = false
+}
 
 // Windows: the drives a new workspace may go on, with their free space
 // (local::DriveChoice), and the one chosen. A drive without room can't be

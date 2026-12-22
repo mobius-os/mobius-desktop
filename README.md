@@ -78,7 +78,8 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
     person can fix (an old Windows, virtualization off in the firmware) with what to do.
   - **Install WSL** (or **Finish installing WSL** for a partial install) needs about 3 GB free
     on Windows' own drive, where WSL always goes (about 1.2 GB installed, plus its 0.4 GB
-    download and Windows Installer's working room), measured again as it's pressed, and a
+    download and Windows Installer's working room), measured again as it's pressed (while it
+    can't be measured, Install waits and the card says how to add WSL by hand), and a
     drive with 16 GB free for workspaces, picked from the computer's drives. Windows asks for
     permission, then the app runs
     `wsl --install --no-distribution` as administrator with no window (`wsl.rs` `install`).
@@ -100,9 +101,17 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
 - Processors and memory are WSL's own, shared by all its distributions (`.wslconfig`), so
   the form doesn't ask for them and there's no Resize; the disk grows as it fills.
 - All WSL distributions share one Linux VM and its network, where two Dockers would undo
-  each other's rules: one workspace on this computer runs at a time.
-- Windows' drives aren't mounted and Windows programs can't be run from inside
-  (`/etc/wsl.conf`). The port reaches Windows through WSL's localhost forwarding.
+  each other's rules: one workspace on this computer runs at a time. A start or a new
+  workspace is refused while another one runs or is still starting.
+- A new workspace whose first boot was interrupted (no connection, say) is finished by its
+  next Start.
+- A workspace isn't as separate from the computer as on a Mac, where each has a virtual
+  machine of its own. Windows' drives aren't mounted and Windows programs can't be run from
+  inside (`/etc/wsl.conf`), but those are settings, not a boundary: all distributions share
+  WSL's virtual machine, and root in one can still
+  [mount a drive by hand](https://learn.microsoft.com/en-us/windows/wsl/wsl-config#automount-settings)
+  or change the settings, reaching the files the person can. New workspace says so.
+- The port reaches Windows through WSL's localhost forwarding.
 - Machines live in the app's local data folder (`%LOCALAPPDATA%\you.mobius.desktop\machines`)
   as `Mobius-m-<id>` in `wsl --list`. A process of the app's keeps a started one running,
   also after the app quits.

@@ -34,7 +34,7 @@ const standIn = `;(() => {
 })()`
 
 // A workspace being created above a running one, at step `at` of its creation.
-const CREATE = ['Preparing a private Linux machine', 'Starting it and installing Docker',
+const CREATE = ['Preparing a Linux machine', 'Starting it and installing Docker',
   'Downloading Möbius, which takes several minutes', 'Getting Möbius ready']
 const state = (at) => ({
   screen: 'workspaces', busy: false, account: { name: 'Sam Example', email: 'sam@example.com' },
@@ -376,9 +376,23 @@ try {
   check('WSL ready without a restart offers to reopen Möbius',
     [ready.steps, ready.button, ready.calls[0]], [['done', 'done', 'done', 'done'], 'Reopen Möbius', ['wsl', 'reopen']])
 
-  // Windows with WSL: New workspace chooses a drive, and only one with room.
+  // What a workspace is kept apart by: its own virtual machine on a Mac, only
+  // WSL's settings on Windows, which the start screen doesn't call private.
   const drives = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 120, enough: true },
     { name: 'E:', freeGib: 400, enough: true }]
+  const { userAgent } = await tab('Browser.getVersion')
+  for (const [on, agent] of [['a Mac', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'],
+    ['Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)']]) {
+    await tab('Emulation.setUserAgentOverride', { userAgent: agent })
+    await load(600, drivesState(drives, 'D:'))
+    await run(`document.getElementById('new-local').click()`)
+    const said = await run(`[document.getElementById('local-subtitle').textContent.includes('private'),
+      document.getElementById('new-local-boundary').checkVisibility()]`)
+    check(`On ${on} the start screen says how far a workspace is kept apart`, said, on === 'Windows' ? [false, true] : [true, false])
+  }
+  await tab('Emulation.setUserAgentOverride', { userAgent })
+
+  // Windows with WSL: New workspace chooses a drive, and only one with room.
   const opened = await driveForm(drivesState(drives, 'D:'), [])
   check('New workspace measures the drives at once and starts on the suggested one, a full drive greyed out',
     [opened.checkedSpace, opened.chosen, opened.disabled, opened.create, opened.none], [true, ['D:'], ['C:'], true, null])

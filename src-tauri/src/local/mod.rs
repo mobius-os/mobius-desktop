@@ -1,8 +1,9 @@
 //! Workspaces hosted on this computer.
 //!
-//! Each one is Möbius running in its own private Linux machine (machine.rs),
-//! which Lima runs with the Mac's own virtualization (lima.rs,
-//! mobius-host.yaml), or WSL on Windows (wsl.rs); engine.rs picks. The app
+//! Each one is Möbius running in its own Linux machine (machine.rs): on a Mac
+//! a virtual machine Lima runs with the Mac's own virtualization (lima.rs,
+//! mobius-host.yaml), on Windows a WSL distribution, which isn't as separate
+//! from the computer (wsl.rs); engine.rs picks. The app
 //! remembers which workspaces are its own (`localWorkspaces` in
 //! settings.json); the engine knows whether each machine is running. Machines
 //! keep running when the app quits, like a cloud workspace.
@@ -112,7 +113,7 @@ const START_STEPS: &[&str] = &["Starting the machine", "Starting Möbius"];
 const STOP_STEPS: &[&str] = &["Stopping Möbius", "Stopping the machine"];
 /// What creating one goes through (`create`).
 const CREATE_STEPS: &[&str] = &[
-    "Preparing a private Linux machine",
+    "Preparing a Linux machine",
     "Starting it and installing Docker",
     "Downloading Möbius, which takes several minutes",
     "Getting Möbius ready",

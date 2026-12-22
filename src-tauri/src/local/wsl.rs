@@ -9,9 +9,13 @@
 //! - Every distribution runs in one Linux VM with one network, so two
 //!   workspaces running Docker at once would fight over its network rules:
 //!   only one runs at a time (local::start says which to stop).
-//! - Nothing of Windows is shared: its drives aren't mounted and Windows
-//!   programs can't be run from inside (/etc/wsl.conf). The workspace's port
-//!   reaches Windows through WSL's localhost forwarding, on loopback only.
+//! - A distribution isn't a virtual machine of its own: WSL runs them all in
+//!   one. Its settings (/etc/wsl.conf) don't mount Windows' drives and don't
+//!   let Windows programs be run from inside, but its root can undo both, or
+//!   mount a drive by hand, with the person's own rights to their files. The
+//!   start screen and README say so.
+//! - The workspace's port reaches Windows through WSL's localhost forwarding,
+//!   on loopback only.
 //! - The setup script (provision.sh) is kept in the machine and run by a
 //!   systemd unit at every Start, as Lima runs it at every boot.
 //!
@@ -61,8 +65,9 @@ const WORKSPACES_FOLDER: &str = "Mobius workspaces";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Settings of every machine: systemd runs it, as on a server; Windows drives
-/// aren't mounted and Windows programs can't be started from inside, so the
-/// agent's root stays in the machine.
+/// aren't mounted and Windows programs can't be started from inside. That
+/// keeps things from reaching Windows by accident; it isn't a boundary for the
+/// machine's root, who can change these settings or mount a drive by hand.
 const WSL_CONF: &str = "[boot]
 systemd=true
 
@@ -1048,7 +1053,7 @@ esac"#;
     }
 
     #[test]
-    fn the_machine_shares_nothing_of_windows_and_runs_systemd() {
+    fn the_machine_runs_systemd_and_doesnt_open_windows_by_itself() {
         assert!(WSL_CONF.contains("[boot]\nsystemd=true"));
         assert!(WSL_CONF.contains("[automount]\nenabled=false\nmountFsTab=false"));
         assert!(WSL_CONF.contains("[interop]\nenabled=false\nappendWindowsPath=false"));
