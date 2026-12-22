@@ -76,9 +76,11 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
     program answers. It shows them as a checklist with a plain diagnosis: not installed, partly
     installed (and which part is missing), a restart pending, ready, or something only the
     person can fix (an old Windows, virtualization off in the firmware) with what to do.
-  - **Install WSL** (or **Finish installing WSL** for a partial install) needs about 4 GB free
-    on Windows' own drive, where WSL always goes, and a drive with 16 GB free for workspaces,
-    picked from the computer's drives. Windows asks for permission, then the app runs
+  - **Install WSL** (or **Finish installing WSL** for a partial install) needs about 3 GB free
+    on Windows' own drive, where WSL always goes (about 1.2 GB installed, plus its 0.4 GB
+    download and Windows Installer's working room), measured again as it's pressed, and a
+    drive with 16 GB free for workspaces, picked from the computer's drives. Windows asks for
+    permission, then the app runs
     `wsl --install --no-distribution` as administrator with no window (`wsl.rs` `install`).
     Workspaces and the Linux download go on the chosen drive, and so does WSL's swap file
     (`swapfile=` in `%USERPROFILE%\.wslconfig`, unless it's already set there).

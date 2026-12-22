@@ -550,7 +550,9 @@ pub fn spawn_install_wsl(app: &AppHandle, drive: Option<String>) {
             return;
         }
     };
-    if !setup.begin_install() {
+    // Windows' drive is measured again as Install is pressed: WSL goes on
+    // only when it still has room.
+    if !setup.begin_install(setup.wsl().free_gib()) {
         changed(app);
         return;
     }

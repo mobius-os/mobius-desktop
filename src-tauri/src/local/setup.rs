@@ -178,9 +178,14 @@ impl Setup {
     }
 
     /// Begins installing (or finishing) WSL; false unless the setup step
-    /// shows and Windows' drive has room. The drive was checked by the caller.
-    pub fn begin_install(&self) -> bool {
+    /// shows and Windows' drive has room, as measured now (`free_gib`): the
+    /// space may have changed since the card last showed it. The chosen
+    /// drive was checked by the caller.
+    pub fn begin_install(&self, free_gib: Option<u64>) -> bool {
         let mut state = self.state();
+        if let Some(probe) = state.probe.as_mut() {
+            probe.system_free_gib = free_gib.or(probe.system_free_gib);
+        }
         let ready = state.activity == Activity::Idle
             && state.probe.as_ref().is_some_and(|probe| {
                 matches!(diagnose(probe), Finding::Missing { .. }) && roomy(probe.system_free_gib)
@@ -452,10 +457,10 @@ mod tests {
         let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), wsl_feature: Some(2), ..ready() });
         let view = setup.view(false, Some(37), None).unwrap();
         assert_eq!((view.step, view.install_label, view.can_remove), ("setup", Some("Install WSL"), false));
-        assert!(setup.begin_install());
+        assert!(setup.begin_install(Some(37)));
         assert_eq!(setup.view(false, Some(37), None).unwrap().step, "installing");
         // Not twice.
-        assert!(!setup.begin_install());
+        assert!(!setup.begin_install(Some(37)));
     }
 
     #[test]
@@ -463,15 +468,28 @@ mod tests {
         let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
         let short = setup.view(false, Some(1), None).unwrap();
         assert!(!short.system_roomy);
-        assert!(short.detail.unwrap().contains("needs about 4 GB free there. It has 1 GB."));
+        assert!(short.detail.unwrap().contains("needs about 3 GB free there. It has 1 GB."));
         // Freed space shows at the next measure.
-        assert!(setup.view(false, Some(9), None).unwrap().system_roomy);
+        assert!(setup.view(false, Some(3), None).unwrap().system_roomy);
+    }
+
+    #[test]
+    fn install_asks_for_the_space_as_it_is_when_pressed() {
+        // Roomy when checked, then filled up before Install was pressed.
+        let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
+        assert!(!setup.begin_install(Some(1)));
+        assert_eq!(setup.view(false, None, None).unwrap().step, "setup");
+        assert!(!setup.view(false, None, None).unwrap().system_roomy);
+        // Space freed: it goes ahead. Unknown space doesn't hold it back.
+        assert!(setup.begin_install(Some(3)));
+        let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
+        assert!(setup.begin_install(None));
     }
 
     #[test]
     fn after_installing_a_pending_restart_is_the_next_step_and_after_removing_it_says_so() {
         let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
-        assert!(setup.begin_install());
+        assert!(setup.begin_install(Some(37)));
         setup.ended(Ok(()));
         setup.checked(wsl::Probe { restart: Some(true), ..ready() });
         let view = setup.view(false, Some(37), None).unwrap();
@@ -490,7 +508,7 @@ mod tests {
     #[test]
     fn a_no_in_windows_prompt_or_a_failure_is_said_on_the_setup_step() {
         let setup = setup_with(wsl::Probe { program: false, vmp: Some(2), ..ready() });
-        assert!(setup.begin_install());
+        assert!(setup.begin_install(Some(37)));
         setup.ended(Err(wsl::InstallError::Declined));
         setup.checked(wsl::Probe { program: false, vmp: Some(2), ..ready() });
         let view = setup.view(false, Some(37), None).unwrap();
@@ -498,7 +516,7 @@ mod tests {
             (view.detail.as_deref(), view.failure),
             (Some("Windows didn’t get permission, so nothing changed."), false)
         );
-        assert!(setup.begin_install());
+        assert!(setup.begin_install(Some(37)));
         setup.ended(Err(wsl::InstallError::Failed("There is not enough space on the disk.".into())));
         setup.checked(wsl::Probe { program: false, vmp: Some(2), ..ready() });
         let view = setup.view(false, Some(37), None).unwrap();

@@ -299,10 +299,10 @@ try {
   check('Nothing installed offers Install WSL and no removal',
     [nothing.headline, nothing.button, nothing.remove, nothing.calls], [NOTHING, 'Install WSL', false, [['wsl', 'install', 'D:']]])
 
-  const SHORT = 'WSL installs on C:, Windows’ own drive, and needs about 4 GB free there. It has 1 GB. Free up space (Settings › System › Storage): this updates by itself.'
+  const SHORT = 'WSL installs on C:, Windows’ own drive, and needs about 3 GB free there. It has 1 GB. Free up space (Settings › System › Storage): this updates by itself.'
   const shortView = setupView('setup', { headline: NOTHING, detail: SHORT, failure: true, installLabel: 'Install WSL',
     systemRoomy: false, drives: DRIVES, checks: [CHECKS.version, CHECKS.virtualization,
-      { label: 'Space for WSL on Windows’ drive', state: 'bad', value: '1 GB free, needs 4 GB' }, CHECKS.program,
+      { label: 'Space for WSL on Windows’ drive', state: 'bad', value: '1 GB free, needs 3 GB' }, CHECKS.program,
       { ...CHECKS.platform, state: 'bad', value: 'Off' }] })
   const short = await wslStep(shortView, ['#wsl-setup-button'], 'short')
   check('Short of space on Windows’ drive, the card says how much and Install WSL can’t be pressed',

@@ -46,9 +46,11 @@ const DEBIAN_LAYER_SIZE: u64 = 49_503_992;
 const SETUP_WITHIN: Duration = Duration::from_secs(20 * 60);
 
 /// Free space, in GB, Install WSL needs on Windows' own drive, where WSL
-/// always goes (about 1 GB installed, with room for its download). A
-/// workspace's own space is asked of the drive it goes on, when it's made.
-pub const NEEDS_FREE_GIB: u64 = 4;
+/// always goes: WSL 3.0.5 is about 1.2 GB installed, its installer about
+/// 0.4 GB downloaded to Windows' Temp, and Windows Installer keeps a copy
+/// while it works; the rest is margin. A workspace's own space is asked of
+/// the drive it goes on, when it's made.
+pub const NEEDS_FREE_GIB: u64 = 3;
 
 /// The folder a workspace's machine goes in, on a drive other than the one
 /// the app keeps its data on: `D:\Mobius workspaces\m-<id>`.
