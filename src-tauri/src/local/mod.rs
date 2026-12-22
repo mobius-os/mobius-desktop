@@ -23,6 +23,7 @@ pub mod wsl;
 
 use std::{
     collections::HashMap,
+    future::Future,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -251,6 +252,11 @@ pub struct Hosting {
     /// Which workspace is on its way to running, where only one may run at a
     /// time (WSL). Held through a StartSlot.
     starting: Mutex<Option<Starting>>,
+    /// Where only one may run at a time (WSL), held shared by each read inside
+    /// a machine for as long as it takes (`read_inside`), as it would start one
+    /// that has just stopped, and by a start from taking its slot until it
+    /// knows what runs (`ask_to_start`).
+    entering: tauri::async_runtime::RwLock<()>,
 }
 
 /// The workspace a StartSlot is held for.
@@ -396,6 +402,7 @@ impl Hosting {
             installing: Mutex::default(),
             reading: Mutex::default(),
             starting: Mutex::default(),
+            entering: tauri::async_runtime::RwLock::default(),
         }
     }
 
@@ -473,6 +480,24 @@ impl Hosting {
         Ok(Some(StartSlot(self)))
     }
 
+    /// Asks whether the machine of workspace `id` (None: a new one) may start:
+    /// takes the slot first, then `look`s at what runs. Where only one runs at
+    /// a time, it waits for the reads already inside a machine and holds back
+    /// the next ones until it knows, so none of them starts a machine it saw
+    /// stopped: those it held back are refused by what it saw (`read_inside`).
+    async fn ask_to_start(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        look: impl Future<Output = Result<(), String>>,
+        workspaces: impl FnOnce() -> Vec<LocalWorkspace>,
+    ) -> Admission<'_> {
+        let _entering = if self.one_running_at_a_time() { Some(self.entering.write().await) } else { None };
+        let slot = self.take_slot(id, name);
+        let looked = look.await;
+        self.admit_start(id, slot, looked, &workspaces())
+    }
+
     /// Whether workspace `id` (None: a new one) may start, from the slot it
     /// asked for and the look at the machines that followed. Where only one
     /// runs at a time, not knowing what runs is a No.
@@ -533,9 +558,15 @@ impl Hosting {
 
     /// Runs `read` inside the workspace's machine only while it runs and isn't
     /// being stopped or deleted, asked as `read` begins: on WSL any command in
-    /// a stopped machine starts it again, and Möbius with it. None when it
-    /// wasn't run. Blocks for as long as `read` does.
+    /// a stopped machine starts it again, and Möbius with it. The machine may
+    /// still stop before `read` gets there, so no other workspace is let
+    /// start until it's done, nor is it run once one was. None when it wasn't
+    /// run. Blocks for as long as `read` does.
     fn read_inside<T>(&self, id: &str, machine: &str, read: impl FnOnce() -> T) -> Option<T> {
+        let _entering = self.one_running_at_a_time().then(|| self.entering.blocking_read());
+        if self.starting().as_ref().is_some_and(|starting| starting.id.as_deref() != Some(id)) {
+            return None;
+        }
         let reading = self.reading(id);
         let _reading = reading.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let going = matches!(self.phases().get(id), Some(Phase::Busy { status: "stopping" | "deleting", .. }));
@@ -1269,13 +1300,10 @@ pub fn size_bounds(app: &AppHandle) -> Option<machine::SizeBounds> {
     hosting(app).sizes().then(machine::SizeBounds::for_host)
 }
 
-/// Asks whether the machine of workspace `id` (None: a new one) may start:
-/// takes the slot first, then looks at what runs.
+/// Asks whether the machine of workspace `id` (None: a new one) may start
+/// (`Hosting::ask_to_start`).
 async fn ask_to_start<'a>(app: &'a AppHandle, id: Option<&str>, name: &str) -> Admission<'a> {
-    let hosting = hosting(app).inner();
-    let slot = hosting.take_slot(id, name);
-    let looked = look(app).await;
-    hosting.admit_start(id, slot, looked, &registry(app))
+    hosting(app).inner().ask_to_start(id, name, look(app), || registry(app)).await
 }
 
 /// What the New workspace form offers where workspaces can go on any drive
@@ -2152,8 +2180,7 @@ mod tests {
             machine: format!("m-{id}"),
             ..item()
         });
-        let slot = hosting.take_slot(id, name);
-        hosting.admit_start(id, slot, looked, &workspaces)
+        tauri::async_runtime::block_on(hosting.ask_to_start(id, name, async { looked }, || workspaces.to_vec()))
     }
 
     #[test]
@@ -2283,6 +2310,100 @@ mod tests {
         assert_eq!(hosting.read_inside("a", "m-a", || "code"), Some("code"));
         hosting.end("a", Err("WSL didn't answer.".into()));
         assert_eq!(hosting.read_inside("a", "m-a", || "code"), Some("code"));
+    }
+
+    /// Two workspaces on WSL, A last seen running. The stand-in says A runs
+    /// only once a command in it started it.
+    #[cfg(unix)]
+    fn a_was_running(name: &str) -> (Arc<Hosting>, PathBuf, [LocalWorkspace; 2]) {
+        let wsl = wsl::tests::stand_in(
+            name,
+            r#"echo "$*" >> "$here/calls"
+case "$*" in
+  *--running*) cat "$here/running" 2>/dev/null || true ;;
+  *--list*) printf 'Mobius-m-a\nMobius-m-b\n' ;;
+  *) cat > /dev/null; echo Mobius-m-a > "$here/running" ;;
+esac"#,
+        );
+        let calls = wsl::tests::calls(&wsl);
+        let hosting = Arc::new(Hosting::with(Some(Engine::Wsl(wsl))));
+        hosting.machines().keep_change("m-a", Machine::Running);
+        let workspaces = [("a", "A"), ("b", "B")].map(|(id, name)| LocalWorkspace {
+            id: id.into(),
+            name: name.into(),
+            machine: format!("m-{id}"),
+            ..item()
+        });
+        (hosting, calls, workspaces)
+    }
+
+    /// A Start of B, its look at the machines being wsl.exe's own answer.
+    #[cfg(unix)]
+    fn starts_b<'a>(hosting: &'a Hosting, workspaces: &[LocalWorkspace]) -> Admission<'a> {
+        let look = async {
+            let look = hosting.machines().look();
+            let listing = hosting.engine.as_ref().unwrap().machines()?;
+            hosting.machines().keep_list(look, listing);
+            Ok(())
+        };
+        tauri::async_runtime::block_on(hosting.ask_to_start(Some("b"), "B", look, || workspaces.to_vec()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_waits_for_an_open_that_may_start_its_own_workspace_on_wsl() {
+        let _running = lima::tests::running_scripts();
+        let (hosting, calls, workspaces) = a_was_running("open-paused");
+        // Open of A saw it running and is about to sign in, when A stops
+        // outside the app and Start is pressed on B.
+        let (inside, is_inside) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        let opening = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || {
+                hosting.read_inside("a", "m-a", || {
+                    inside.send(()).unwrap();
+                    goes_on.recv().unwrap();
+                    mint_pass(hosting.engine.as_ref().unwrap(), "m-a", Duration::from_secs(10), false)
+                })
+            })
+        };
+        is_inside.recv().unwrap();
+        let starting = {
+            let hosting = hosting.clone();
+            std::thread::spawn(move || match starts_b(&hosting, &workspaces) {
+                Admission::No(reason) => reason,
+                _ => panic!("two at once"),
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!calls.exists(), "B looked at what runs before A's command: {:?}", std::fs::read_to_string(&calls));
+        go_on.send(()).unwrap();
+        // The command started A: B sees it, and is refused.
+        let reason = starting.join().unwrap();
+        assert!(reason.starts_with("Stop “A” first"), "{reason}");
+        assert!(opening.join().unwrap().is_some());
+        assert!(hosting.starting().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_never_starts_its_own_workspace_once_another_may_start_on_wsl() {
+        let _running = lima::tests::running_scripts();
+        let (hosting, calls, workspaces) = a_was_running("open-after");
+        let Admission::Go(Some(slot)) = starts_b(&hosting, &workspaces) else { panic!("A has stopped") };
+        // B isn't running yet, and even an older look that still has A running
+        // lets nothing into A.
+        for seen in [Machine::Stopped, Machine::Running] {
+            assert_eq!(hosting.machines().get("m-a"), Some(seen));
+            assert_eq!(hosting.read_inside("a", "m-a", || panic!("read during B's start")), None::<()>);
+            hosting.machines().keep_change("m-a", Machine::Running);
+        }
+        assert!(!std::fs::read_to_string(calls).unwrap().contains("--exec"));
+        // B's own reads go on during its start, which ends with one.
+        hosting.machines().keep_change("m-b", Machine::Running);
+        assert_eq!(hosting.read_inside("b", "m-b", || "code"), Some("code"));
+        drop(slot);
     }
 
     #[test]
