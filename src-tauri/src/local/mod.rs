@@ -291,6 +291,17 @@ enum Admission<'a> {
     Already,
 }
 
+/// What a Start finds, which says what it has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartFrom {
+    /// The machine runs: only Möbius in it may have to be started.
+    Running,
+    Stopped,
+    /// Its creation was interrupted: it's finished and started anew, whether
+    /// it runs or not.
+    Unfinished,
+}
+
 /// What Lima said about the machines, kept in order: a look at Lima that began
 /// before a newer look, or before the app's own Start or Stop, never replaces
 /// what that newer one said (looks can fail or finish out of order).
@@ -490,6 +501,30 @@ impl Hosting {
             Some(running) => Admission::No(format!("Stop “{}” first: {ONE}", running.name)),
             None => Admission::Go(slot),
         }
+    }
+
+    /// What an admitted Start of `item` finds, with its slot; None when it's
+    /// already under way, and why when it wasn't admitted. That holds for a
+    /// workspace last seen running too: it may have stopped since, and on WSL
+    /// any command in a stopped machine starts it.
+    fn start_from<'a>(
+        &self,
+        item: &LocalWorkspace,
+        admission: Admission<'a>,
+    ) -> Result<Option<(StartFrom, Option<StartSlot<'a>>)>, String> {
+        let slot = match admission {
+            Admission::Go(slot) => slot,
+            Admission::No(reason) => return Err(reason),
+            Admission::Already => return Ok(None),
+        };
+        let from = if self.engine.as_ref().is_some_and(|engine| engine.unfinished(item.setup)) {
+            StartFrom::Unfinished
+        } else if self.machines().get(&item.machine) == Some(Machine::Running) {
+            StartFrom::Running
+        } else {
+            StartFrom::Stopped
+        };
+        Ok(Some((from, slot)))
     }
 
     fn reading(&self, id: &str) -> Arc<RwLock<()>> {
@@ -946,6 +981,11 @@ pub async fn sign_in(app: &AppHandle, url: &str) -> SignIn {
     let Some(id) = id_for(app, url) else { return SignIn::Ask };
     let Some(item) = find(app, &id) else { return SignIn::Ask };
     let owner_answer = update_setup(app, &item).await;
+    // No answer can also mean its machine stopped since it was last seen
+    // running. Where minting would start it again (WSL), that's asked first.
+    if owner_answer.is_none() && hosting(app).one_running_at_a_time() && look(app).await.is_err() {
+        return SignIn::KeepLauncher;
+    }
     // No point minting when Möbius just said it has no owner: its setup code is
     // shown instead. Otherwise — it has one, or couldn't be reached — try the
     // ordinary mint; it signs in an existing owner and creates none.
@@ -1443,20 +1483,18 @@ async fn start(app: &AppHandle, id: &str, open: bool) {
     let admission = ask_to_start(app, Some(id), &item.name).await;
     // As remembered now: a creation may have just finished it.
     let Some(item) = find(app, id) else { return };
-    let unfinished = hosting(app).engine.as_ref().is_some_and(|engine| engine.unfinished(item.setup));
-    // One that isn't finished has to be started anew, whether it runs or not.
-    let running = !unfinished && hosting(app).machines().get(&item.machine) == Some(Machine::Running);
-    match &admission {
-        Admission::Already => return,
-        Admission::No(reason) if !running => {
+    let (from, _slot) = match hosting(app).inner().start_from(&item, admission) {
+        Ok(Some(start)) => start,
+        Ok(None) => return,
+        Err(reason) => {
             if let Some(before) = hosting(app).begin_from(id, "starting", "Starting…") {
-                hosting(app).end_unchanged(id, before, Some(reason.clone()));
+                hosting(app).end_unchanged(id, before, Some(reason));
             }
             changed(app);
             return;
         }
-        Admission::Go(_) | Admission::No(_) => {}
-    }
+    };
+    let (running, unfinished) = (from == StartFrom::Running, from == StartFrom::Unfinished);
     if !hosting(app).begin(id, "starting", "Starting…") {
         return;
     }
@@ -2140,6 +2178,40 @@ mod tests {
         // It failed: the next one may start.
         drop(slot);
         assert!(matches!(asks(&hosting, Some("a"), "A", Ok(())), Admission::Go(Some(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_last_seen_running_isnt_started_while_wsl_cant_say_what_runs() {
+        let _running = lima::tests::running_scripts();
+        let a = LocalWorkspace { id: "a".into(), name: "A".into(), machine: "m-a".into(), ..item() };
+        // What a Start of A finds, its look at the machines being wsl.exe's own answer.
+        let start = |hosting: &Hosting| {
+            let slot = hosting.take_slot(Some("a"), "A");
+            let look = hosting.machines().look();
+            let looked = hosting.engine.as_ref().unwrap().machines().map(|listing| {
+                hosting.machines().keep_list(look, listing);
+            });
+            let admission = hosting.admit_start(Some("a"), slot, looked, std::slice::from_ref(&a));
+            hosting.start_from(&a, admission).map(|start| start.map(|(from, slot)| (from, slot.is_some())))
+        };
+        // A was running; it has stopped since, and the list fails: nothing is
+        // done with it, and the next workspace can ask.
+        let failing = Hosting::with(Some(Engine::Wsl(wsl::tests::stand_in("start-list-fails", "exit 255"))));
+        failing.machines().keep_change("m-a", Machine::Running);
+        assert!(start(&failing).unwrap_err().contains("WSL couldn't list its machines."));
+        assert_eq!(failing.machines().get("m-a"), Some(Machine::Running));
+        assert!(failing.starting().is_none());
+        // The list says it stopped: a whole start. That it runs: only Möbius in
+        // it. Both keep the slot.
+        let stopped = r#"case "$*" in *--running*) ;; *) echo Mobius-m-a ;; esac"#;
+        for (name, says, from) in
+            [("start-stopped", stopped, StartFrom::Stopped), ("start-running", "echo Mobius-m-a", StartFrom::Running)]
+        {
+            let hosting = Hosting::with(Some(Engine::Wsl(wsl::tests::stand_in(name, says))));
+            hosting.machines().keep_change("m-a", Machine::Running);
+            assert_eq!(start(&hosting), Ok(Some((from, true))));
+        }
     }
 
     #[test]
