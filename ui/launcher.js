@@ -477,31 +477,46 @@ if (navigator.userAgent.includes('Windows')) $('new-local-name').value = 'My PC'
 let driveChoice = null
 let chosenDrive = null
 
+// Each drive list's buttons, by the list's element: drive name to { button, free }.
+const driveButtons = new WeakMap()
+
+function driveButton(name, choose) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'drive'
+  button.setAttribute('role', 'radio')
+  const label = document.createElement('span')
+  label.className = 'drive-name'
+  label.textContent = name
+  const free = document.createElement('span')
+  free.className = 'drive-free'
+  button.append(label, free)
+  button.addEventListener('click', () => choose(name))
+  return { button, free }
+}
+
 // A list of drives to choose from (local::DriveChoice), each with its free
 // space; one without room can't be chosen. The choice stands while its drive
 // has room, otherwise the app's suggestion. Gives back the drive chosen.
+// A drive keeps its button through every look at the space (every few seconds),
+// so the focus and a press under way stay on it.
 function renderDriveList(list, none, choice, chosen, choose) {
   const roomy = (name) => choice.drives.some((drive) => drive.name === name && drive.enough)
   if (!roomy(chosen)) chosen = choice.suggested || null
-  const hadFocus = list.contains(document.activeElement)
-  list.replaceChildren(...choice.drives.map((drive) => {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'drive'
-    button.setAttribute('role', 'radio')
+  const focused = list.contains(document.activeElement) ? document.activeElement : null
+  const before = driveButtons.get(list) || new Map()
+  const after = new Map(choice.drives.map((drive) => [drive.name, before.get(drive.name) || driveButton(drive.name, choose)]))
+  driveButtons.set(list, after)
+  for (const [name, { button }] of before) if (!after.has(name)) button.remove()
+  choice.drives.forEach((drive, index) => {
+    const { button, free } = after.get(drive.name)
     button.setAttribute('aria-checked', String(drive.name === chosen))
     button.disabled = !drive.enough
-    const name = document.createElement('span')
-    name.className = 'drive-name'
-    name.textContent = drive.name
-    const free = document.createElement('span')
-    free.className = 'drive-free'
     free.textContent = drive.enough ? `${drive.freeGib} GB free` : `${drive.freeGib} GB free · needs ${choice.needsGib} GB`
-    button.append(name, free)
-    button.addEventListener('click', () => choose(drive.name))
-    return button
-  }))
-  if (hadFocus) list.querySelector('[aria-checked="true"]')?.focus()
+    if (list.children[index] !== button) list.insertBefore(button, list.children[index] || null)
+  })
+  // Only a drive that went away or ran out of room gives the focus up.
+  if (focused && (!focused.isConnected || focused.disabled)) list.querySelector('[aria-checked="true"]')?.focus()
   const nothing = !choice.drives.some((drive) => drive.enough)
   none.hidden = !nothing
   none.textContent =

@@ -390,6 +390,48 @@ try {
   check('With no drive that has room, nothing is chosen, Create can\u2019t be pressed, and the form says why',
     [noRoom.chosen, noRoom.create, noRoom.calls, noRoom.none],
     [[], false, [], 'No drive has the 16 GB free a workspace needs. Free up space on one (Settings \u203a System \u203a Storage): this updates by itself.'])
+
+  // The space is measured again every few seconds: in both pickers a drive
+  // keeps its focus, and a press under way, through a refresh.
+  const room = (free) => drives.map((drive) => drive.name === 'E:' ? { ...drive, ...free } : drive)
+  const pickers = [
+    ['The setup’s picker', '#wsl-drives', (list) => wslState(partialView({ drives: { needsGib: 16, suggested: 'D:', drives: list } }))],
+    ['New workspace’s picker', '#new-local-drives', (list) => drivesState(list, 'D:')],
+  ]
+  for (const [picker, list, showing] of pickers) {
+    const refresh = async (free) => {
+      await run(`window.push(${JSON.stringify(showing(room(free)))})`)
+      await settle()
+    }
+    const open = async () => {
+      await load(600, showing(drives))
+      if (list === '#new-local-drives') await run(`document.getElementById('new-local').click()`)
+      await settle()
+    }
+    const onE = `document.querySelector('${list} .drive:nth-child(3)')`
+    const nameOf = (drive) => run(`${drive}?.querySelector?.('.drive-name')?.textContent ?? null`)
+    const chosen = () => nameOf(`document.querySelector('${list} [aria-checked="true"]')`)
+    for (const [what, free] of [['an unchanged', {}], ['a changed', { freeGib: 398 }]]) {
+      await open()
+      await run(`${onE}.focus()`)
+      await refresh(free)
+      check(`${picker} keeps the focus on E: through ${what} refresh, with D: chosen`,
+        [await nameOf('document.activeElement'), await chosen()], ['E:', 'D:'])
+      await open()
+      const point = await run(`(() => { const box = ${onE}.getBoundingClientRect(); return [box.x + box.width / 2, box.y + box.height / 2] })()`)
+      await mouse('mouseMoved', point)
+      await mouse('mousePressed', point)
+      await refresh(free)
+      await mouse('mouseReleased', point)
+      await settle()
+      check(`${picker} chooses E: when ${what} refresh lands between press and release`, await chosen(), 'E:')
+    }
+    await open()
+    await run(`${onE}.focus()`)
+    await refresh({ freeGib: 9, enough: false })
+    check(`${picker} moves the focus to the chosen drive once the focused one has no room`,
+      await nameOf('document.activeElement'), 'D:')
+  }
 } finally {
   socket.close()
   // Its profile goes once Chrome has stopped writing to it.
