@@ -33,6 +33,11 @@ fn main() {
         println!("cargo:rerun-if-changed=src/mac");
     }
 
+    // The Mac and Linux builds ship Lima from here (scripts/fetch-lima.sh, which
+    // Tauri runs before a build). Checking or testing with cargo alone does
+    // without it, but not without the folder.
+    std::fs::create_dir_all("resources/lima").expect("failed to make resources/lima");
+
     // The app's own commands, so each can be allowed only where it belongs:
     // the start screen gets the launcher's, the open workspace only its own.
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
@@ -47,6 +52,7 @@ fn main() {
         "launcher_resize_local",
         "launcher_local",
         "launcher_wsl",
+        "launcher_linux_setup",
         "native_sign_out",
         "native_show_workspace_list",
         "native_start_dictation",

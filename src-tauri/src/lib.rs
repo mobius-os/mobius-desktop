@@ -128,6 +128,20 @@ fn launcher_wsl(webview: Webview, app: AppHandle, action: String, drive: Option<
     }
 }
 
+/// Linux's setup on the same section (local::linux): "check" this computer
+/// again, or "install" what it lacks.
+#[tauri::command]
+fn launcher_linux_setup(webview: Webview, app: AppHandle, action: String) {
+    if !from_launcher(&webview) {
+        return;
+    }
+    match action.as_str() {
+        "check" => local::spawn_check_linux(&app),
+        "install" => local::spawn_set_up_linux(&app),
+        _ => {}
+    }
+}
+
 #[tauri::command]
 fn launcher_refresh(webview: Webview, app: AppHandle) {
     let listing = {
@@ -232,6 +246,7 @@ pub fn run() {
             launcher_resize_local,
             launcher_local,
             launcher_wsl,
+            launcher_linux_setup,
             native_sign_out,
             native_show_workspace_list,
             native_start_dictation,
@@ -244,6 +259,7 @@ pub fn run() {
             app.manage(app::Desktop::new(&handle));
             app.manage(local::Hosting::new(&handle));
             local::spawn_check_wsl(&handle);
+            local::spawn_check_linux(&handle);
             // Installed builds register the link with the computer; this covers running from source.
             #[cfg(any(windows, target_os = "linux"))]
             let _ = app.deep_link().register_all();

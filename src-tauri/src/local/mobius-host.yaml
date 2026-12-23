@@ -9,7 +9,9 @@
 #   workspace's own port is reachable, on this computer's loopback only: the
 #   agent's root stays inside the machine;
 # - the machine can't reach what listens on this computer's loopback (other
-#   local workspaces, and services that rely on loopback to stay private);
+#   local workspaces, and services that rely on loopback to stay private): on a
+#   Mac Lima refuses it from outside the machine, on Linux the machine's own
+#   firewall does (local/computer-guard.sh), which its root could turn off;
 # - Möbius runs as the same container as on a server, from the layout Möbius
 #   itself keeps (deploy/desktop/compose.yml), started by systemd in the
 #   background, so a slow first download never times out the start;
@@ -22,19 +24,12 @@ minimumLimaVersion: 2.3.0
 base:
 - template:_images/debian-13
 
-vmType: vz
-arch: aarch64
+# How this computer runs it (vm-mac.yaml or vm-linux.yaml).
+__VM__
 cpus: __CPUS__
 memory: "__MEMORY_GIB__GiB"
 disk: "__DISK_GIB__GiB"
 mounts: []
-
-vmOpts:
-  vz:
-    rosetta:
-      # Runs the Intel (amd64) Möbius image until an arm64 one is published.
-      enabled: true
-      binfmt: true
 
 containerd:
   system: false
@@ -44,17 +39,13 @@ portForwards:
 - guestPort: __PORT__
   hostPort: __PORT__
   hostIP: "127.0.0.1"
-- guestPortRange: [1, 65535]
+# Nothing else, whichever of the machine's addresses it listens on: without
+# these two Lima still forwards what listens on all of them.
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
   ignore: true
 
-networkOpts:
-  # Without this the machine reaches this computer's 127.0.0.1 through
-  # host.lima.internal. The workspace's own port still reaches it from this
-  # computer: Lima forwards it from the computer's side.
-  hostLoopback: false
-
+# Each runs at every boot, in this order (machine::provision_scripts).
 provision:
-# Runs at every boot (local/provision.sh).
-- mode: system
-  script: |
-__PROVISION_SCRIPT__
+__PROVISION__

@@ -23,7 +23,7 @@ switches between them (Cmd/Ctrl+1–9), File → All workspaces (Cmd/Ctrl+Shift+
 goes back to the list.
 
 It uses each computer's own web engine (WebKit on Mac and Linux, WebView2 on
-Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
+Windows) instead of shipping Chromium.
 
 ## How it's put together
 
@@ -41,13 +41,13 @@ Windows) instead of shipping Chromium, so the Linux `.deb` is about 3.5 MB.
   (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
   interface, compiled by `build.rs` on a Mac.
 
-## Workspaces on this computer (Apple silicon Macs on macOS 13 or later, and Windows with WSL)
+## Workspaces on this computer (Apple silicon Macs on macOS 13 or later, Windows with WSL, and Intel or AMD Linux PCs)
 
 Besides the workspaces of the account, the list has an **On this computer** section: New
 workspace runs Möbius on this Mac, in its own private Linux machine. It is the same Möbius
 container a server runs, inside a Debian machine that [Lima](https://lima-vm.io) runs with
 the Mac's own virtualization. Nothing has to be installed: the app ships Lima
-(`scripts/fetch-lima.sh`, run before every Mac build).
+(`scripts/fetch-lima.sh`, run before every Mac and Linux build).
 
 - `src-tauri/src/local/`: `mobius-host.yaml` is the machine (Docker Engine, Möbius as a
   systemd service, Rosetta for the amd64 image), `machine.rs` sizes and fills it in,
@@ -60,6 +60,29 @@ the Mac's own virtualization. Nothing has to be installed: the app ships Lima
   mobius.you address (phone, webhooks) is next.
 - It needs macOS 13 or later (Lima's Apple virtualization and Rosetta for Linux). On older
   macOS, and on Intel Macs, the section isn't shown; the account's workspaces work as before.
+
+### On Linux
+
+The same machine, made by the same Lima, which here runs it with the system's own QEMU and
+the kernel's KVM (`vm-linux.yaml`; the Mac's part is `vm-mac.yaml`). Create, start, stop,
+resize, delete and Möbius's own updates are the Mac's code.
+
+- It needs an Intel or AMD processor with virtualization turned on. On ARM Linux the section
+  isn't shown, since the Möbius image is amd64 only; the account's workspaces work as before.
+- QEMU 6.2 or later, its UEFI firmware (OVMF) and ssh come from the system, not the app. Until
+  they're there and the account may use `/dev/kvm`, the section is a setup card (`linux.rs`):
+  a checklist of what the computer has, and **Set up this computer**, which asks for the
+  password in the system's own prompt (pkexec), installs what's missing with apt, dnf, pacman
+  or zypper, and adds the account to the `kvm` group. That counts from the next login; where
+  `setfacl` is installed the access is there at once. The card looks again every few seconds.
+- A machine is never started without KVM: Lima would run it in software, far too slowly for
+  Möbius. A development build can allow that with `MOBIUS_ALLOW_EMULATION=1`.
+- Lima can't keep a QEMU machine from the computer's loopback, as it does on a Mac, so the
+  machine's own firewall refuses it (`computer-guard.sh`), for Möbius's container too. Root of
+  the machine itself could turn that off; Möbius runs in a container without that right. New
+  workspace says so.
+- Machines keep running when the app quits, but an AppImage's files are only there while it's
+  open: from one, Lima is copied to `~/.mobius-desktop/lima-program/<version>` first.
 
 ### On Windows
 

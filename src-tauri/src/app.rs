@@ -66,6 +66,9 @@ pub struct LauncherState {
     /// Where it could once WSL is added (Windows): how far adding it from
     /// here got. Filled in when published.
     pub wsl_setup: Option<local::setup::SetupView>,
+    /// What this computer needs before it can host one (Linux), while it
+    /// lacks something. Filled in when published.
+    pub linux_setup: Option<local::linux::SetupView>,
     /// The sizes a new local workspace may take, and the one to propose; set
     /// when this computer can host and gives workspaces a size (not on WSL).
     /// Filled in when published.
@@ -1197,6 +1200,7 @@ pub fn launcher_view(app: &AppHandle) -> LauncherState {
     if state.screen == "workspaces" {
         state.local_available = app.state::<local::Hosting>().available();
         state.wsl_setup = local::wsl_setup_view(app);
+        state.linux_setup = local::linux_setup_view(app);
         state.local_sizes = local::size_bounds(app);
         state.local_drives = local::drive_choice(app);
         state.local = local::views(app);

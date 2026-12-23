@@ -1,13 +1,14 @@
 //! The Lima command line (`limactl`), which runs the Linux machines with the
-//! Mac's own virtualization. The app ships its own copy (scripts/fetch-lima.sh)
-//! and keeps its machines apart from any Lima the person uses themselves.
+//! computer's own virtualization: Apple's on a Mac, KVM on Linux. The app ships
+//! its own copy (scripts/fetch-lima.sh) and keeps its machines apart from any
+//! Lima the person uses themselves.
 //!
 //! Every call blocks until limactl finishes: run them off the main thread.
 
 use std::{
     collections::HashMap,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -15,7 +16,10 @@ use std::{
 
 use serde::Deserialize;
 
-use super::machine::Size;
+use super::{
+    linux,
+    machine::{Size, Vm},
+};
 
 /// What Lima reports about one machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +46,40 @@ pub struct Lima {
     /// LIMA_HOME: where the machines live. Kept short on purpose: each
     /// machine's control sockets live under it, and macOS refuses socket
     /// paths longer than 104 bytes, which an Application Support path
-    /// plus a long user name can pass.
+    /// plus a long user name can pass (Linux allows 108).
     home: PathBuf,
+    vm: Vm,
 }
 
 impl Lima {
-    pub fn new(limactl: PathBuf, home: PathBuf) -> Self {
-        Self { limactl, home }
+    pub fn new(limactl: PathBuf, home: PathBuf, vm: Vm) -> Self {
+        Self { limactl, home, vm }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn vm(&self) -> Vm {
+        self.vm
+    }
+
+    /// Why no workspace can be made here now, asked before one is. On Linux
+    /// the computer may lack what running one needs, or the space for it.
+    pub fn check_new(&self) -> Result<(), String> {
+        match self.vm {
+            Vm::Apple => Ok(()),
+            Vm::Kvm => linux::check_new(&self.home),
+        }
+    }
+
+    /// Never a machine without KVM: Lima would run it all in software, too
+    /// slow for Möbius ever to answer.
+    fn check_runs(&self) -> Result<(), String> {
+        match self.vm {
+            Vm::Apple => Ok(()),
+            Vm::Kvm => linux::check_kvm(),
+        }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -64,6 +95,7 @@ impl Lima {
             // With no terminal limactl never waits for an answer (create and
             // start are also told --tty=false).
             .stdin(Stdio::null());
+        linux::leave_appimage(&mut command);
         command
     }
 
@@ -125,6 +157,7 @@ impl Lima {
     /// Starts the machine and waits until its setup has run (Lima's own
     /// limit is ten minutes; the first start installs Docker).
     pub fn start(&self, name: &str) -> Result<(), String> {
+        self.check_runs()?;
         self.run(&["start", "--tty=false", name]).map(|_| ())
     }
 
@@ -141,7 +174,7 @@ impl Lima {
     /// Gives a stopped machine the current setup script, run from its next
     /// start (`machine::provision_edit`). Like Resize, Lima refuses a running one.
     pub fn reprovision(&self, name: &str, port: u16) -> Result<(), String> {
-        let edit = super::machine::provision_edit(port);
+        let edit = super::machine::provision_edit(port, self.vm);
         self.run(&["edit", "--tty=false", "--set", &edit, name])
             .map(|_| ())
             .map_err(|message| refusal_reason(&message).to_string())
@@ -159,7 +192,7 @@ impl Lima {
     /// Runs a command as root inside a running machine and returns what it
     /// printed, giving up after `within` (`run_within`).
     pub fn as_root_within(&self, name: &str, command: &[&str], within: Duration) -> Result<String, String> {
-        // --workdir: the Mac's current folder isn't shared with the machine.
+        // --workdir: this computer's current folder isn't shared with the machine.
         let mut args = vec!["shell", "--workdir", "/", name, "sudo"];
         args.extend_from_slice(command);
         self.run_within(&args, within)
@@ -297,7 +330,7 @@ pub(crate) mod tests {
         let limactl = dir.join("limactl");
         std::fs::write(&limactl, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Lima::new(limactl, dir.join("home"))
+        Lima::new(limactl, dir.join("home"), Vm::Apple)
     }
 
     #[cfg(unix)]
@@ -383,7 +416,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Lima::new(limactl, dir.join("home"))
+        Lima::new(limactl, dir.join("home"), Vm::Apple)
     }
 
     #[cfg(unix)]
@@ -430,7 +463,7 @@ pub(crate) mod tests {
         let limactl = dir.join("limactl");
         std::fs::write(&limactl, "#!/bin/sh\npwd\n").unwrap();
         std::fs::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let lima = Lima::new(limactl, dir.join("home"));
+        let lima = Lima::new(limactl, dir.join("home"), Vm::Apple);
         let folder = lima.run(&["edit"]).unwrap();
         assert_eq!(std::fs::canonicalize(folder.trim()).unwrap(), std::fs::canonicalize(std::env::temp_dir()).unwrap());
         let _ = std::fs::remove_dir_all(&dir);

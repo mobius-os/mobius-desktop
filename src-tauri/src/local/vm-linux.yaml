@@ -1,0 +1,6 @@
+vmType: qemu
+arch: x86_64
+# Started with the computer's UEFI firmware for QEMU (linux.rs): with the older
+# BIOS, Debian's image stops before its kernel on a machine without a screen.
+# networkOpts.hostLoopback: false isn't here because Lima refuses it with QEMU:
+# computer-guard.sh does its part inside the machine.

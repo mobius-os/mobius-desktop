@@ -103,10 +103,11 @@ function render(state) {
 
   $('local').hidden = !state.localAvailable && local.length === 0 && !state.wslSetup
   renderWslSetup(state.wslSetup)
+  renderLinuxSetup(state.linuxSetup)
   // An open form stays authoritative: a refresh must not offer New workspace
   // again, which would reset the sizes being chosen.
-  // While WSL is set up, New workspace waits for it.
-  $('new-local').hidden = !state.localAvailable || !!state.wslSetup || !$('new-local-form').hidden
+  // While the computer is set up (WSL, or Linux), New workspace waits for it.
+  $('new-local').hidden = !state.localAvailable || !!state.wslSetup || !!state.linuxSetup || !$('new-local-form').hidden
   driveChoice = state.localDrives || null
   renderDrives()
   $('local-error').hidden = !state.localError
@@ -148,28 +149,19 @@ let wslSetup = null
 let wslChoice = null
 let wslDrive = null
 
-function renderWslSetup(setup) {
-  wslSetup = setup || null
-  $('wsl-setup').hidden = !setup
-  if (!setup) return
-  const step = setup.step
-  const at = WIZARD_AT[step]
-  $('wsl-steps').hidden = at === undefined
-  $('wsl-steps').querySelectorAll('li').forEach((item, index) => {
+// A setup's steps, the one at `at` under way.
+function markSteps(list, at) {
+  list.querySelectorAll('li').forEach((item, index) => {
     item.className = index < at ? 'done' : index === at ? 'current' : ''
     if (index === at) item.setAttribute('aria-current', 'step')
     else item.removeAttribute('aria-current')
   })
-  $('wsl-setup-text').textContent = setup.headline
-  $('wsl-setup-detail').hidden = !setup.detail
-  $('wsl-setup-detail').textContent = setup.detail || ''
-  $('wsl-setup-detail').classList.toggle('failed-detail', !!setup.failure)
-  $('wsl-setup-progress').hidden = !['checking', 'installing', 'removing'].includes(step)
+}
 
-  // The checklist, while there's something to decide or fix.
-  const checks = ['blocked', 'setup', 'restart'].includes(step) ? setup.checks : []
-  $('wsl-checks').hidden = checks.length === 0
-  $('wsl-checks').replaceChildren(...checks.map((check) => {
+// What the app found on this computer (local::setup::CheckView), a line each.
+function renderChecks(list, checks) {
+  list.hidden = checks.length === 0
+  list.replaceChildren(...checks.map((check) => {
     const item = document.createElement('li')
     item.className = `check ${check.state}`
     const mark = document.createElement('span')
@@ -184,6 +176,25 @@ function renderWslSetup(setup) {
     item.append(mark, label, value)
     return item
   }))
+}
+
+function renderWslSetup(setup) {
+  wslSetup = setup || null
+  $('wsl-setup').hidden = !setup
+  if (!setup) return
+  const step = setup.step
+  const at = WIZARD_AT[step]
+  $('wsl-steps').hidden = at === undefined
+  markSteps($('wsl-steps'), at)
+  $('wsl-setup-text').textContent = setup.headline
+  $('wsl-setup-detail').hidden = !setup.detail
+  $('wsl-setup-detail').textContent = setup.detail || ''
+  $('wsl-setup-detail').classList.toggle('failed-detail', !!setup.failure)
+  $('wsl-setup-progress').hidden = !['checking', 'installing', 'removing'].includes(step)
+
+  // The checklist, while there's something to decide or fix.
+  const checks = ['blocked', 'setup', 'restart'].includes(step) ? setup.checks : []
+  renderChecks($('wsl-checks'), checks)
 
   // Choosing the drive: one with room, or Install can't be pressed.
   wslChoice = step === 'setup' ? setup.drives || null : null
@@ -232,6 +243,39 @@ $('wsl-setup-button').addEventListener('click', () => {
 // Asked first, in a dialog of the app's own.
 $('wsl-remove').addEventListener('click', () => window.desktop.wsl('remove'))
 $('wsl-check').addEventListener('click', () => window.desktop.wsl('check'))
+
+// Linux: what this computer needs before it can host a workspace, and adding
+// it (local::linux::SetupView). The app decides and words all of it. While the
+// card shows, the app looks at the computer again every few seconds and as
+// soon as the window comes back, so what's fixed elsewhere shows by itself.
+const LINUX_AT = { checking: 0, blocked: 0, setup: 1, installing: 1, 'log-in-again': 1 }
+let linuxSetup = null
+
+function renderLinuxSetup(setup) {
+  linuxSetup = setup || null
+  $('linux-setup').hidden = !setup
+  if (!setup) return
+  markSteps($('linux-steps'), LINUX_AT[setup.step])
+  $('linux-setup-text').textContent = setup.headline
+  $('linux-setup-detail').hidden = !setup.detail
+  $('linux-setup-detail').textContent = setup.detail || ''
+  $('linux-setup-detail').classList.toggle('failed-detail', setup.failure)
+  $('linux-setup-progress').hidden = !['checking', 'installing'].includes(setup.step)
+  renderChecks($('linux-checks'), setup.checks)
+  $('linux-setup-button').hidden = setup.step !== 'setup'
+  $('linux-setup-button').disabled = false
+  $('linux-setup-hint').hidden = !setup.hint
+  $('linux-setup-hint').textContent = setup.hint || ''
+}
+
+$('linux-setup-button').addEventListener('click', () => {
+  // Until the app says what happened: one password prompt per click.
+  $('linux-setup-button').disabled = true
+  window.desktop.linuxSetup('install')
+})
+const checkLinux = () => { if (linuxSetup && linuxSetup.step !== 'installing') window.desktop.linuxSetup('check') }
+setInterval(checkLinux, 5000)
+window.addEventListener('focus', checkLinux)
 
 // The free space is measured each time the app sends its state: asked for
 // again every few seconds while it decides something on screen (the WSL
@@ -468,8 +512,14 @@ function prepareResource(id, bound, unit) {
 const SIZED_HINT = $('new-local-hint').textContent
 // Windows: WSL's processors and memory are shared by all its Linux machines.
 const SHARED_HINT = 'It uses the processors and memory WSL gives Linux on this computer, and its disk grows as it fills. Its data stays on this computer. One workspace on this computer runs at a time. The first start downloads Linux and Möbius, which takes several minutes.'
+if (!navigator.userAgent.includes('Mac')) $('new-local-name').value = 'My PC'
+if (navigator.userAgent.includes('Linux')) {
+  // A virtual machine of its own, as on a Mac, but one thing it's kept from
+  // is refused from inside it (local/computer-guard.sh).
+  $('new-local-boundary').textContent = 'It’s a virtual machine of its own that sees none of your files. Its own firewall keeps it from private services on this computer (localhost), which anything that got full control of that machine could turn off.'
+  $('new-local-boundary').hidden = false
+}
 if (navigator.userAgent.includes('Windows')) {
-  $('new-local-name').value = 'My PC'
   // A Mac gives each workspace a virtual machine of its own; WSL runs all its
   // distributions in one, whose root can still mount Windows' drives.
   $('local-subtitle').textContent = 'Workspaces this computer hosts, each in its own Linux distribution in WSL'

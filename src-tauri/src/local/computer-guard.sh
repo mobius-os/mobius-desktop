@@ -1,0 +1,68 @@
+#!/bin/bash
+# Linux only: keeps the workspace's machine from what listens on this
+# computer's loopback. QEMU's network hands every address of its own
+# (192.168.5.0/24 and fec0::/64) to the computer's 127.0.0.1 and ::1, and Lima
+# can't turn that off with QEMU (vm-linux.yaml). So the machine refuses them
+# itself, for its own programs and for Möbius's container, before Docker
+# starts at each boot. Its root could undo this; Möbius runs in a container
+# without that right.
+#
+# Runs as root at every boot, before provision.sh. Lima reads it as one quoted
+# string, which changes backslashes: never write one here.
+set -eux -o pipefail
+if ! command -v nft >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y nftables
+fi
+
+# At priority -150: after connections are known, so answers to what the
+# computer opened (its ssh, the forwarded port) pass, and before Lima's own
+# rule sends name lookups on to a port of the computer's.
+cat > /etc/mobius-computer-guard.nft <<'RULES'
+table inet mobius_computer_guard
+delete table inet mobius_computer_guard
+table inet mobius_computer_guard {
+  chain guard {
+    fib daddr type { local, broadcast, multicast } accept
+    ct state established,related accept
+    ip daddr 192.168.5.3 meta l4proto { tcp, udp } th dport 53 accept
+    ip6 daddr fec0::3 meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr 192.168.5.2 udp dport 67 accept
+    ip daddr 192.168.5.0/24 counter reject
+    ip6 daddr fec0::/10 counter reject
+  }
+  chain from_machine {
+    type filter hook output priority -150; policy accept;
+    jump guard
+  }
+  chain from_containers {
+    type filter hook prerouting priority -150; policy accept;
+    jump guard
+  }
+}
+RULES
+
+cat > /etc/systemd/system/mobius-computer-guard.service <<'UNIT'
+[Unit]
+Description=Keep the Möbius workspace from the computer's private services
+DefaultDependencies=no
+Before=network-pre.target docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/mobius-computer-guard.nft
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service
+UNIT
+systemctl daemon-reload
+systemctl enable mobius-computer-guard.service
+# Again at every boot, so changed rules apply; a failure ends the setup here,
+# before Docker or Möbius is installed. Never a restart of the unit: Docker
+# requires it, so that would restart Docker, and Möbius with it.
+nft -f /etc/mobius-computer-guard.nft
+systemctl start mobius-computer-guard.service
