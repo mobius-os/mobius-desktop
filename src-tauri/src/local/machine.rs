@@ -188,25 +188,23 @@ pub fn definition(size: Size, port: u16, vm: Vm) -> String {
         .replace("__MEMORY_GIB__", &size.memory_gib.to_string())
         .replace("__DISK_GIB__", &size.disk_gib.to_string())
         .replace("__PORT__", &port.to_string())
-        .replace("__PROVISION__\n", &provision_scripts(port, vm).iter().map(|script| step(script)).collect::<String>())
+        .replace("__SETUP__\n", &indented(&setup_script(port, vm)))
 }
 
-/// One of the definition's provision steps: the script as a YAML literal
-/// block, every line of it four spaces in.
-fn step(script: &str) -> String {
-    let lines: String =
-        script.lines().map(|line| if line.is_empty() { "\n".to_string() } else { format!("    {line}\n") }).collect();
-    format!("- mode: system\n  script: |\n{lines}")
+/// A script as the lines of a YAML literal block, each four spaces in.
+fn indented(script: &str) -> String {
+    script.lines().map(|line| if line.is_empty() { "\n".to_string() } else { format!("    {line}\n") }).collect()
 }
 
-/// What a machine Lima runs goes through at every boot, in order: on Linux it
-/// first closes itself off from this computer (vm-linux.yaml says why).
-fn provision_scripts(port: u16, vm: Vm) -> Vec<String> {
+/// What a machine Lima runs goes through at every boot. On Linux it first
+/// closes itself off from this computer (vm-linux.yaml says why), in the same
+/// script, so that Docker and Möbius are never installed when that fails.
+fn setup_script(port: u16, vm: Vm) -> String {
     let guard = match vm {
-        Vm::Apple => None,
-        Vm::Kvm => Some(include_str!("computer-guard.sh").to_string()),
+        Vm::Apple => "",
+        Vm::Kvm => concat!(include_str!("computer-guard.sh"), "\n"),
     };
-    guard.into_iter().chain([provision_script(port)]).collect()
+    format!("{guard}{}", provision_script(port))
 }
 
 /// The script that sets a workspace's machine up at every boot.
@@ -218,18 +216,12 @@ pub fn provision_script(port: u16) -> String {
 }
 
 /// Lima's edit (`limactl edit --set`) that gives an existing machine the
-/// current setup scripts. Lima turns off reading the environment in these
-/// expressions, so each script goes in as one quoted string, where Lima keeps
-/// everything but backslashes (the scripts have none).
+/// current setup script. Lima turns off reading the environment in these
+/// expressions, so the script goes in as one quoted string, where Lima keeps
+/// everything but backslashes (it has none).
 pub fn provision_edit(port: u16, vm: Vm) -> String {
-    let steps: Vec<String> = provision_scripts(port, vm)
-        .iter()
-        .map(|script| {
-            let script = serde_json::to_string(script).expect("a string always serializes");
-            format!(r#"{{"mode": "system", "script": {script}}}"#)
-        })
-        .collect();
-    format!(".provision = [{}]", steps.join(", "))
+    let script = serde_json::to_string(&setup_script(port, vm)).expect("a string always serializes");
+    format!(r#".provision = [{{"mode": "system", "script": {script}}}]"#)
 }
 
 #[cfg(test)]
@@ -268,26 +260,21 @@ mod tests {
         assert!(!edit.contains("__"), "unfilled blank");
     }
 
-    /// The scripts of a definition's provision steps, read back from its YAML.
-    fn scripts_of(definition: &str) -> Vec<String> {
-        let steps = definition.split("\nprovision:\n").nth(1).expect("the provision steps");
-        steps
-            .split("- mode: system\n  script: |\n")
-            .skip(1)
-            .map(|block| block.lines().map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line))).collect())
-            .collect()
+    /// The script of a definition's one provision step, read back from its YAML.
+    fn script_of(definition: &str) -> String {
+        let steps = definition.split("\nprovision:\n").nth(1).expect("the provision step");
+        let script = steps.strip_prefix("- mode: system\n  script: |\n").expect("a system script");
+        script.lines().map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line))).collect()
     }
 
     #[test]
-    fn a_new_machine_and_an_edited_one_get_the_same_scripts() {
+    fn a_new_machine_and_an_edited_one_get_the_same_script_as_their_only_step() {
         for vm in [Vm::Apple, Vm::Kvm] {
-            let made = scripts_of(&definition(Size::default_for(8), 41234, vm));
-            assert_eq!(made, provision_scripts(41234, vm));
+            let script = setup_script(41234, vm);
+            assert_eq!(script_of(&definition(Size::default_for(8), 41234, vm)), script);
             let edit = provision_edit(41234, vm);
-            let steps: Vec<serde_json::Value> =
-                serde_json::from_str(edit.strip_prefix(".provision = ").unwrap()).unwrap();
-            let edited: Vec<&str> = steps.iter().map(|step| step["script"].as_str().unwrap()).collect();
-            assert_eq!(edited, made);
+            let steps: serde_json::Value = serde_json::from_str(edit.strip_prefix(".provision = ").unwrap()).unwrap();
+            assert_eq!(steps, serde_json::json!([{ "mode": "system", "script": script }]));
         }
     }
 
@@ -303,13 +290,11 @@ mod tests {
 
     #[test]
     fn on_linux_the_machine_closes_itself_off_from_this_computer_before_anything_else() {
-        assert_eq!(provision_scripts(41234, Vm::Apple), [provision_script(41234)]);
-        let scripts = provision_scripts(41234, Vm::Kvm);
-        assert_eq!(scripts, [include_str!("computer-guard.sh").to_string(), provision_script(41234)]);
+        assert_eq!(setup_script(41234, Vm::Apple), provision_script(41234));
         // Every address QEMU hands to this computer's loopback, from the
         // machine's programs and from Möbius's container alike, but for name
         // lookups and answers to what this computer opened.
-        let guard = &scripts[0];
+        let guard = include_str!("computer-guard.sh");
         for refused in ["ip daddr 192.168.5.0/24 counter reject", "ip6 daddr fec0::/10 counter reject"] {
             assert!(guard.find("ct state established,related accept").unwrap() < guard.find(refused).unwrap());
         }
@@ -326,6 +311,63 @@ mod tests {
         assert!(
             guard.contains("RequiredBy=docker.service") && guard.contains("Before=network-pre.target docker.service")
         );
+    }
+
+    /// Runs the Linux setup script with stand-ins for the machine's programs, and
+    /// gives whether it ended well and what it asked of apt-get. `nftables` is how
+    /// the stand-in installs that; `nft` is the program this then leaves.
+    #[cfg(unix)]
+    fn set_up_with(name: &str, nftables: &str, nft: &str) -> (bool, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-guard-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/systemd/system")).unwrap();
+        let at = dir.to_str().unwrap();
+        let program = |name: &str, does: &str| {
+            std::fs::write(dir.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        program("nft-when-installed", nft);
+        let installed = format!("PATH=/usr/bin:/bin; cp {at}/nft-when-installed {at}/nft");
+        program(
+            "apt-get",
+            &format!(
+                "echo \"$*\" >> {at}/asked\ncase \"$*\" in *nftables)\n{}\nesac",
+                nftables.replace("INSTALLED", &installed).replace("DIR", at)
+            ),
+        );
+        for name in ["cat", "systemctl", "sleep"] {
+            program(name, "exit 0");
+        }
+        // Nothing of this computer: only the stand-ins are found (Docker's part
+        // stops at the first program it lacks), and /etc is the folder's.
+        let ended = std::process::Command::new("/bin/bash")
+            .args(["-c", &setup_script(41234, Vm::Kvm).replace("/etc/", &format!("{at}/etc/"))])
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap().lines().map(str::to_string).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (ended.status.success(), asked)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_and_mobius_are_never_installed_without_the_guard() {
+        const DOCKERS: &str = "install -y ca-certificates curl openssl";
+        // nftables never installs: tried a few times, then nothing more.
+        let (ended_well, asked) = set_up_with("missing", "exit 100", "exit 0");
+        assert!(!ended_well);
+        assert_eq!(asked, ["update", "install -y nftables"].repeat(5));
+        // It installs, but the rules don't load.
+        let (ended_well, asked) = set_up_with("refused", "INSTALLED", "exit 1");
+        assert!(!ended_well);
+        assert_eq!(asked, ["update", "install -y nftables"]);
+        // It installs the second time, and the rules load: on to Docker.
+        let second = "[ -e DIR/tried ] || { : > DIR/tried; exit 100; }\nINSTALLED";
+        let (_, asked) = set_up_with("second", second, "exit 0");
+        assert_eq!(asked.iter().filter(|asked| *asked == "install -y nftables").count(), 2);
+        assert!(asked.contains(&DOCKERS.to_string()), "{asked:?}");
     }
 
     #[test]

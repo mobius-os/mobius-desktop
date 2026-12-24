@@ -7,13 +7,21 @@
 # for Möbius's container, before Docker starts at each boot. Its root could
 # undo this; Möbius runs in a container without that right.
 #
-# Runs as root at every boot, before provision.sh. Lima reads it as one quoted
-# string, which changes backslashes: never write one here.
+# Runs as root at every boot, in one script with provision.sh, which follows it
+# (machine::setup_script): a failure here ends both, before Docker or Möbius is
+# installed. Lima only warns when a step fails, and runs the next. Lima reads it
+# as one quoted string, which changes backslashes: never write one here.
 set -eux -o pipefail
 if ! command -v nft >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y nftables
+  # Tried again for about a minute: another install may hold the lock, or the
+  # download fail once, and nothing else would try before the next boot.
+  tries=1
+  until apt-get update; apt-get install -y nftables; do
+    [ "$tries" -lt 5 ]
+    tries=$((tries + 1))
+    sleep 15
+  done
 fi
 
 # At priority -150: after connections are known, so answers to what the
@@ -66,8 +74,7 @@ RequiredBy=docker.service
 UNIT
 systemctl daemon-reload
 systemctl enable mobius-computer-guard.service
-# Again at every boot, so changed rules apply; a failure ends the setup here,
-# before Docker or Möbius is installed. Never a restart of the unit: Docker
-# requires it, so that would restart Docker, and Möbius with it.
+# Again at every boot, so changed rules apply. Never a restart of the unit:
+# Docker requires it, so that would restart Docker, and Möbius with it.
 nft -f /etc/mobius-computer-guard.nft
 systemctl start mobius-computer-guard.service

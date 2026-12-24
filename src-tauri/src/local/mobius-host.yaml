@@ -46,6 +46,9 @@ portForwards:
   proto: any
   ignore: true
 
-# Each runs at every boot, in this order (machine::provision_scripts).
+# Runs at every boot (machine::setup_script). One step, never two: Lima runs
+# the next even when one fails.
 provision:
-__PROVISION__
+- mode: system
+  script: |
+__SETUP__
