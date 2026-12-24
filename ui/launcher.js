@@ -265,7 +265,9 @@ function renderLinuxSetup(setup) {
   $('linux-setup-button').hidden = setup.step !== 'setup'
   $('linux-setup-button').disabled = false
   $('linux-setup-hint').hidden = !setup.hint
-  $('linux-setup-hint').textContent = setup.hint || ''
+  // Only when it changes: writing the same again, at every look at the
+  // computer, would drop the selection of whoever copies the command from it.
+  if ($('linux-setup-hint').textContent !== (setup.hint || '')) $('linux-setup-hint').textContent = setup.hint || ''
 }
 
 $('linux-setup-button').addEventListener('click', () => {

@@ -428,10 +428,17 @@ try {
     [LACKS, ['done', 'current', '-'], ['check ok', 'check bad', 'check bad', 'check bad', 'check ok', 'check ok'],
       'Set up this computer', ASKS, [['linuxSetup', 'install']]])
   const BY_HAND = 'You can also do it in a terminal, then log out and back in: sudo sh -c \'apt-get update || true; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client\' && sudo usermod -aG kvm $USER'
-  const broke = await linuxStep(linuxView('setup', { headline: LACKS, checks: LINUX_CHECKS, hint: BY_HAND, failure: true,
-    detail: 'Setting up didn’t work: E: Unable to locate package qemu-system-x86' }), 'failed')
+  const failedView = linuxView('setup', { headline: LACKS, checks: LINUX_CHECKS, hint: BY_HAND, failure: true,
+    detail: 'Setting up didn’t work: E: Unable to locate package qemu-system-x86' })
+  const broke = await linuxStep(failedView, 'failed')
   check('Linux: a setup that failed says why and how to do it by hand, and can be tried again',
     [broke.failure, broke.hint, broke.button], [true, BY_HAND, 'Set up this computer'])
+  // Selected to be copied, while the app sends what it sent before.
+  await run(`getSelection().selectAllChildren(document.getElementById('linux-setup-hint'));
+    window.push(${JSON.stringify(linuxState(failedView))})`)
+  await settle()
+  check('Linux: the command stays selected when the card looks again and nothing changed',
+    await run('getSelection().toString()'), BY_HAND)
   const adding = await linuxStep(linuxView('installing', { headline: 'Setting up this computer… This takes a few minutes. Keep Möbius open.' }))
   check('Linux: while it is set up there is nothing to press, and the screen doesn’t look again meanwhile',
     [adding.progress, adding.button, adding.steps, await linuxLooks()],
