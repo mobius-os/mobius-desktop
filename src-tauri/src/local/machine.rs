@@ -313,6 +313,14 @@ mod tests {
         for refused in ["ip daddr 192.168.5.0/24 counter reject", "ip6 daddr fec0::/10 counter reject"] {
             assert!(guard.find("ct state established,related accept").unwrap() < guard.find(refused).unwrap());
         }
+        // The two addresses for everyone that reach it as well, before `guard`
+        // lets broadcasts through; DHCP still works.
+        let from_machine = guard.split("chain from_machine {").nth(1).unwrap().split("jump guard").next().unwrap();
+        for dropped in
+            ["ip daddr 255.255.255.255 udp dport != 67 counter drop", "ip6 daddr ff02::1 meta l4proto udp counter drop"]
+        {
+            assert!(from_machine.contains(dropped));
+        }
         assert!(guard.contains("type filter hook output") && guard.contains("type filter hook prerouting"));
         // Docker, and so Möbius, never starts without it.
         assert!(

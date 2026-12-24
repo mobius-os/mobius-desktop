@@ -1,11 +1,11 @@
 #!/bin/bash
 # Linux only: keeps the workspace's machine from what listens on this
 # computer's loopback. QEMU's network hands every address of its own
-# (192.168.5.0/24 and fec0::/64) to the computer's 127.0.0.1 and ::1, and Lima
-# can't turn that off with QEMU (vm-linux.yaml). So the machine refuses them
-# itself, for its own programs and for Möbius's container, before Docker
-# starts at each boot. Its root could undo this; Möbius runs in a container
-# without that right.
+# (192.168.5.0/24 and fec0::/64), and UDP to 255.255.255.255 and ff02::1, to
+# the computer's 127.0.0.1 and ::1, and Lima can't turn that off with QEMU
+# (vm-linux.yaml). So the machine refuses them itself, for its own programs and
+# for Möbius's container, before Docker starts at each boot. Its root could
+# undo this; Möbius runs in a container without that right.
 #
 # Runs as root at every boot, before provision.sh. Lima reads it as one quoted
 # string, which changes backslashes: never write one here.
@@ -19,6 +19,9 @@ fi
 # At priority -150: after connections are known, so answers to what the
 # computer opened (its ssh, the forwarded port) pass, and before Lima's own
 # rule sends name lookups on to a port of the computer's.
+# The two addresses for everyone are only dropped on the way out of the machine:
+# a container's stop at Docker's bridge, and answers from DHCP (port 67) come in
+# to one of them.
 cat > /etc/mobius-computer-guard.nft <<'RULES'
 table inet mobius_computer_guard
 delete table inet mobius_computer_guard
@@ -34,6 +37,8 @@ table inet mobius_computer_guard {
   }
   chain from_machine {
     type filter hook output priority -150; policy accept;
+    ip daddr 255.255.255.255 udp dport != 67 counter drop
+    ip6 daddr ff02::1 meta l4proto udp counter drop
     jump guard
   }
   chain from_containers {
