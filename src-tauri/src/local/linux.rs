@@ -406,12 +406,19 @@ pub fn set_up(probe: &Probe) -> Result<(), SetUpError> {
     ended(output.status.code(), &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr))
 }
 
-/// pkexec gives back the script's own code, or 126 when the person closed the
-/// prompt.
+/// pkexec gives back the script's own code, 126 when the person closed the
+/// prompt, or 127 when they weren't allowed (a wrong password too). 127 has
+/// other causes, so what pkexec says then decides.
 fn ended(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), SetUpError> {
     match code {
         Some(0) => Ok(()),
         Some(126) => Err(SetUpError::Declined),
+        Some(127) if stderr.contains("Error executing command as another user: Not authorized") => {
+            Err(SetUpError::Failed(
+                "The password wasn’t accepted, or your account isn’t allowed to install software on this computer."
+                    .into(),
+            ))
+        }
         _ => {
             let last = |text: &str| {
                 text.lines().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim().to_string())
@@ -715,6 +722,20 @@ mod tests {
         assert!(card.begin_check());
         card.checked(ready());
         assert_eq!(card.view_with(None), None);
+    }
+
+    #[test]
+    fn a_refused_password_is_said_in_the_apps_words() {
+        let said = |stderr: &str| match ended(Some(127), "", stderr) {
+            Err(SetUpError::Failed(reason)) => reason,
+            other => panic!("not a failure: {other:?}"),
+        };
+        let refused = "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n";
+        assert!(said(refused).starts_with("The password wasn’t accepted"));
+        // The same code for something else keeps its own reason.
+        let no_prompt = "Error executing command as another user: No authentication agent found.";
+        assert_eq!(said(no_prompt), no_prompt);
+        assert_eq!(said("mobius-setup: 2: apt-get: not found\n"), "mobius-setup: 2: apt-get: not found");
     }
 
     #[test]
