@@ -333,10 +333,11 @@ struct Packages {
 }
 
 const PACKAGES: &[Packages] = &[
-    // Debian, Ubuntu, Mint.
+    // Debian, Ubuntu, Mint. One broken source, often another program's, fails
+    // the whole update: the install goes on, and fails itself if it can't.
     Packages {
         program: "apt-get",
-        install: "update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client",
+        install: "update || true; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client",
     },
     // Fedora.
     Packages { program: "dnf", install: "install -y qemu-system-x86 qemu-img edk2-ovmf openssh-clients" },
@@ -740,6 +741,35 @@ mod tests {
         for packages in PACKAGES {
             assert!(setup_script(Some(&packages.command())).contains(&packages.command()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_package_source_doesnt_stop_the_install_and_a_failed_install_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-setup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The only program Set up finds here, so nothing of this computer changes.
+        let set_up = |install: &str| {
+            let apt = dir.join("apt-get");
+            let update = "echo 'E: The repository is not signed.' >&2; exit 100";
+            std::fs::write(&apt, format!("#!/bin/sh\nif [ \"$1\" = update ]; then {update}; fi\n{install}\n")).unwrap();
+            std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = Command::new("/bin/sh")
+                .args(["-c", &setup_script(Some(&PACKAGES[0].command())), "mobius-setup", "sam"])
+                .env("PATH", &dir)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            (ended(output.status.code(), &said, &String::from_utf8_lossy(&output.stderr)), said)
+        };
+        let (result, said) = set_up("echo \"$@\"");
+        assert_eq!(result, Ok(()));
+        assert!(said.starts_with("install -y ") && said.contains("qemu-system-x86"));
+        let (result, _) = set_up("echo 'E: Unable to locate package ovmf' >&2; exit 100");
+        assert_eq!(result, Err(SetUpError::Failed("E: Unable to locate package ovmf".into())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

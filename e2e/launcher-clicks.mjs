@@ -427,7 +427,7 @@ try {
     [lacking.headline, lacking.steps, lacking.checks, lacking.button, lacking.hint, lacking.calls],
     [LACKS, ['done', 'current', '-'], ['check ok', 'check bad', 'check bad', 'check bad', 'check ok', 'check ok'],
       'Set up this computer', ASKS, [['linuxSetup', 'install']]])
-  const BY_HAND = 'You can also do it in a terminal, then log out and back in: sudo sh -c \'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client\' && sudo usermod -aG kvm $USER'
+  const BY_HAND = 'You can also do it in a terminal, then log out and back in: sudo sh -c \'apt-get update || true; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client\' && sudo usermod -aG kvm $USER'
   const broke = await linuxStep(linuxView('setup', { headline: LACKS, checks: LINUX_CHECKS, hint: BY_HAND, failure: true,
     detail: 'Setting up didn’t work: E: Unable to locate package qemu-system-x86' }), 'failed')
   check('Linux: a setup that failed says why and how to do it by hand, and can be tried again',
