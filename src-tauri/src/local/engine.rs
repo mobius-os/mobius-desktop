@@ -1,7 +1,7 @@
-//! What runs a workspace's Linux machine on this computer: Lima on a Mac
-//! (lima.rs), WSL on Windows (wsl.rs). The rest of local/ asks this and never
-//! which one it is, except for what only one of them can do (`sizes`,
-//! `one_running_at_a_time`).
+//! What runs a workspace's Linux machine on this computer: Lima on a Mac and
+//! on Linux (lima.rs), WSL on Windows (wsl.rs). The rest of local/ asks this
+//! and never which one it is, except for what only one of them can do
+//! (`sizes`, `one_running_at_a_time`).
 
 use std::{path::Path, time::Duration};
 
@@ -30,11 +30,20 @@ impl Engine {
         matches!(self, Engine::Wsl(_))
     }
 
+    /// Why this computer can't take another workspace now, asked before one is
+    /// made. WSL's own needs are its setup's and the chosen drive's.
+    pub fn check_new(&self) -> Result<(), String> {
+        match self {
+            Engine::Lima(lima) => lima.check_new(),
+            Engine::Wsl(_) => Ok(()),
+        }
+    }
+
     /// Makes the machine for a workspace on `port`, without starting it; on
     /// WSL in `base` (a chosen drive's, `drives`), on Lima always in its home.
     pub fn create(&self, name: &str, size: Size, port: u16, base: Option<&Path>) -> Result<(), String> {
         match self {
-            Engine::Lima(lima) => lima.create(name, &machine::definition(size, port)),
+            Engine::Lima(lima) => lima.create(name, &machine::definition(size, port, lima.vm())),
             Engine::Wsl(wsl) => wsl.create(name, port, base),
         }
     }

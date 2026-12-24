@@ -1,0 +1,13 @@
+vmType: vz
+arch: aarch64
+vmOpts:
+  vz:
+    rosetta:
+      # Runs the Intel (amd64) Möbius image until an arm64 one is published.
+      enabled: true
+      binfmt: true
+networkOpts:
+  # Without this the machine reaches this computer's 127.0.0.1 through
+  # host.lima.internal. The workspace's own port still reaches it from this
+  # computer: Lima forwards it from the computer's side.
+  hostLoopback: false

@@ -1,5 +1,6 @@
 //! The Linux machine one local workspace runs in: its size, its address on
-//! this computer, and the Lima definition made from mobius-host.yaml.
+//! this computer, and the Lima definition made from mobius-host.yaml and how
+//! this computer runs it (`Vm`).
 
 use std::net::{Ipv4Addr, TcpListener};
 
@@ -17,6 +18,15 @@ pub const PLATFORM_REF: &str = "5576253858b6b05901cfafdf7891236d4c02988b";
 /// (`Lima::reprovision`). Raise it whenever provision.sh changes in a way an
 /// existing machine needs.
 pub const SETUP: u32 = 2;
+
+/// How Lima runs the machines on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vm {
+    /// Apple silicon Macs: Apple's virtualization, with Rosetta for the image.
+    Apple,
+    /// 64-bit Intel and AMD Linux: QEMU with the kernel's KVM.
+    Kvm,
+}
 
 /// How big the machine is. Memory is what it may use while running; the disk
 /// grows as it fills, up to its size.
@@ -74,7 +84,7 @@ pub const MIN_DISK_GIB: u32 = 16;
 /// The disk only grows as it fills, up to its size, so a generous ceiling costs
 /// nothing until it's used.
 const MAX_DISK_GIB: u32 = 256;
-/// Left for the computer itself, so a full-size machine never starves macOS.
+/// Left for the computer itself, so a full-size machine never starves its system.
 const MEMORY_HEADROOM_GIB: u32 = 4;
 
 impl SizeBounds {
@@ -131,9 +141,22 @@ fn host_memory_bytes() -> Option<u64> {
     std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn host_memory_bytes() -> Option<u64> {
+    meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// Windows doesn't size machines (WSL).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn host_memory_bytes() -> Option<u64> {
     None
+}
+
+/// The memory /proc/meminfo gives, in bytes ("MemTotal:  16316412 kB").
+#[cfg(any(target_os = "linux", test))]
+fn meminfo_total(text: &str) -> Option<u64> {
+    let total = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    total.trim().strip_suffix("kB")?.trim().parse::<u64>().ok().map(|kib| kib * 1024)
 }
 
 /// The workspace's address on this computer. Only this computer can reach it.
@@ -150,19 +173,38 @@ pub fn free_port(taken: &[u16]) -> Option<u16> {
     })
 }
 
-/// The Lima definition of a workspace's machine.
-pub fn definition(size: Size, port: u16) -> String {
-    // A YAML literal block: every line of the script four spaces in.
-    let script: Vec<String> = provision_script(port)
-        .lines()
-        .map(|line| if line.is_empty() { String::new() } else { format!("    {line}") })
-        .collect();
+/// The Lima definition of a workspace's machine, as `vm` runs it.
+pub fn definition(size: Size, port: u16, vm: Vm) -> String {
     include_str!("mobius-host.yaml")
+        .replace(
+            "__VM__",
+            match vm {
+                Vm::Apple => include_str!("vm-mac.yaml"),
+                Vm::Kvm => include_str!("vm-linux.yaml"),
+            }
+            .trim_end(),
+        )
         .replace("__CPUS__", &size.cpus.to_string())
         .replace("__MEMORY_GIB__", &size.memory_gib.to_string())
         .replace("__DISK_GIB__", &size.disk_gib.to_string())
         .replace("__PORT__", &port.to_string())
-        .replace("__PROVISION_SCRIPT__", &script.join("\n"))
+        .replace("__SETUP__\n", &indented(&setup_script(port, vm)))
+}
+
+/// A script as the lines of a YAML literal block, each four spaces in.
+fn indented(script: &str) -> String {
+    script.lines().map(|line| if line.is_empty() { "\n".to_string() } else { format!("    {line}\n") }).collect()
+}
+
+/// What a machine Lima runs goes through at every boot. On Linux it first
+/// closes itself off from this computer (vm-linux.yaml says why), in the same
+/// script, so that Docker and Möbius are never installed when that fails.
+fn setup_script(port: u16, vm: Vm) -> String {
+    let guard = match vm {
+        Vm::Apple => "",
+        Vm::Kvm => concat!(include_str!("computer-guard.sh"), "\n"),
+    };
+    format!("{guard}{}", provision_script(port))
 }
 
 /// The script that sets a workspace's machine up at every boot.
@@ -176,9 +218,9 @@ pub fn provision_script(port: u16) -> String {
 /// Lima's edit (`limactl edit --set`) that gives an existing machine the
 /// current setup script. Lima turns off reading the environment in these
 /// expressions, so the script goes in as one quoted string, where Lima keeps
-/// everything but backslashes (provision.sh has none).
-pub fn provision_edit(port: u16) -> String {
-    let script = serde_json::to_string(&provision_script(port)).expect("a string always serializes");
+/// everything but backslashes (it has none).
+pub fn provision_edit(port: u16, vm: Vm) -> String {
+    let script = serde_json::to_string(&setup_script(port, vm)).expect("a string always serializes");
     format!(r#".provision = [{{"mode": "system", "script": {script}}}]"#)
 }
 
@@ -188,13 +230,16 @@ mod tests {
 
     #[test]
     fn the_definition_has_no_blank_left_to_fill() {
-        let text = definition(Size::default_for(8), 41234);
-        assert!(!text.contains("__"), "unfilled: {}", text.lines().find(|line| line.contains("__")).unwrap());
+        for vm in [Vm::Apple, Vm::Kvm] {
+            let text = definition(Size::default_for(8), 41234, vm);
+            assert!(!text.contains("__"), "unfilled: {}", text.lines().find(|line| line.contains("__")).unwrap());
+        }
     }
 
     #[test]
     fn the_workspace_is_reachable_on_this_computers_loopback_only() {
-        let text = definition(Size::default_for(8), 41234);
+        // The same on Linux: only how the machine runs differs (`Vm`).
+        let text = definition(Size::default_for(8), 41234, Vm::Kvm);
         assert!(text.contains("hostIP: \"127.0.0.1\""));
         // Möbius's desktop layout publishes it on the machine's loopback at
         // this port (pinned by its own test, test_rebuild_topology.py).
@@ -202,28 +247,133 @@ mod tests {
         assert!(text.contains("LAYOUT=/opt/mobius/deploy/desktop/compose.yml"));
         assert!(text.contains("-f \"$LAYOUT\" up -d"));
         // Every other port of the machine stays inside it.
-        assert!(text.contains("guestPortRange: [1, 65535]\n  ignore: true"));
+        assert!(text.contains("- guestIP: 0.0.0.0\n  guestIPMustBeZero: false\n  proto: any\n  ignore: true"));
     }
 
     #[test]
     fn the_setup_script_survives_limas_edit_unchanged() {
         // Lima's edit changes backslashes in the string it's given.
         assert!(!include_str!("provision.sh").contains('\\'));
-        let edit = provision_edit(41234);
+        assert!(!include_str!("computer-guard.sh").contains('\\'));
+        let edit = provision_edit(41234, Vm::Apple);
         assert!(edit.starts_with(r#".provision = [{"mode": "system", "script": ""#));
         assert!(!edit.contains("__"), "unfilled blank");
     }
 
+    /// The script of a definition's one provision step, read back from its YAML.
+    fn script_of(definition: &str) -> String {
+        let steps = definition.split("\nprovision:\n").nth(1).expect("the provision step");
+        let script = steps.strip_prefix("- mode: system\n  script: |\n").expect("a system script");
+        script.lines().map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line))).collect()
+    }
+
     #[test]
-    fn a_new_machine_and_an_edited_one_get_the_same_script() {
-        let text = definition(Size::default_for(8), 41234);
-        let block = text.split("  script: |\n").nth(1).expect("the script block");
-        let script: String =
-            block.lines().map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line))).collect();
-        assert_eq!(script, provision_script(41234));
-        let edit = provision_edit(41234);
-        let quoted = &edit[edit.find(r#""script": "#).unwrap() + 10..edit.len() - 2];
-        assert_eq!(serde_json::from_str::<String>(quoted).unwrap(), provision_script(41234));
+    fn a_new_machine_and_an_edited_one_get_the_same_script_as_their_only_step() {
+        for vm in [Vm::Apple, Vm::Kvm] {
+            let script = setup_script(41234, vm);
+            assert_eq!(script_of(&definition(Size::default_for(8), 41234, vm)), script);
+            let edit = provision_edit(41234, vm);
+            let steps: serde_json::Value = serde_json::from_str(edit.strip_prefix(".provision = ").unwrap()).unwrap();
+            assert_eq!(steps, serde_json::json!([{ "mode": "system", "script": script }]));
+        }
+    }
+
+    #[test]
+    fn a_mac_runs_it_with_apples_virtualization_and_linux_with_qemu() {
+        let mac = definition(Size::default_for(8), 41234, Vm::Apple);
+        assert!(mac.contains("\nvmType: vz\narch: aarch64\n") && mac.contains("rosetta:"));
+        let linux = definition(Size::default_for(8), 41234, Vm::Kvm);
+        assert!(linux.contains("\nvmType: qemu\narch: x86_64\n") && !linux.contains("rosetta:"));
+        // Lima won't start a QEMU machine that has the Mac's setting.
+        assert!(!linux.contains("\n  hostLoopback: false\n"));
+    }
+
+    #[test]
+    fn on_linux_the_machine_closes_itself_off_from_this_computer_before_anything_else() {
+        assert_eq!(setup_script(41234, Vm::Apple), provision_script(41234));
+        // Every address QEMU hands to this computer's loopback, from the
+        // machine's programs and from Möbius's container alike, but for name
+        // lookups and answers to what this computer opened.
+        let guard = include_str!("computer-guard.sh");
+        for refused in ["ip daddr 192.168.5.0/24 counter reject", "ip6 daddr fec0::/10 counter reject"] {
+            assert!(guard.find("ct state established,related accept").unwrap() < guard.find(refused).unwrap());
+        }
+        // The two addresses for everyone that reach it as well, before `guard`
+        // lets broadcasts through; DHCP still works.
+        let from_machine = guard.split("chain from_machine {").nth(1).unwrap().split("jump guard").next().unwrap();
+        for dropped in
+            ["ip daddr 255.255.255.255 udp dport != 67 counter drop", "ip6 daddr ff02::1 meta l4proto udp counter drop"]
+        {
+            assert!(from_machine.contains(dropped));
+        }
+        assert!(guard.contains("type filter hook output") && guard.contains("type filter hook prerouting"));
+        // Docker, and so Möbius, never starts without it.
+        assert!(
+            guard.contains("RequiredBy=docker.service") && guard.contains("Before=network-pre.target docker.service")
+        );
+    }
+
+    /// Runs the Linux setup script with stand-ins for the machine's programs, and
+    /// gives whether it ended well and what it asked of apt-get. `nftables` is how
+    /// the stand-in installs that; `nft` is the program this then leaves.
+    #[cfg(unix)]
+    fn set_up_with(name: &str, nftables: &str, nft: &str) -> (bool, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mobius-guard-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/systemd/system")).unwrap();
+        let at = dir.to_str().unwrap();
+        let program = |name: &str, does: &str| {
+            std::fs::write(dir.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        program("nft-when-installed", nft);
+        let installed = format!("PATH=/usr/bin:/bin; cp {at}/nft-when-installed {at}/nft");
+        program(
+            "apt-get",
+            &format!(
+                "echo \"$*\" >> {at}/asked\ncase \"$*\" in *nftables)\n{}\nesac",
+                nftables.replace("INSTALLED", &installed).replace("DIR", at)
+            ),
+        );
+        for name in ["cat", "systemctl", "sleep"] {
+            program(name, "exit 0");
+        }
+        // Nothing of this computer: only the stand-ins are found (Docker's part
+        // stops at the first program it lacks), and /etc is the folder's.
+        let ended = std::process::Command::new("/bin/bash")
+            .args(["-c", &setup_script(41234, Vm::Kvm).replace("/etc/", &format!("{at}/etc/"))])
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap().lines().map(str::to_string).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (ended.status.success(), asked)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_and_mobius_are_never_installed_without_the_guard() {
+        const DOCKERS: &str = "install -y ca-certificates curl openssl";
+        // nftables never installs: tried a few times, then nothing more.
+        let (ended_well, asked) = set_up_with("missing", "exit 100", "exit 0");
+        assert!(!ended_well);
+        assert_eq!(asked, ["update", "install -y nftables"].repeat(5));
+        // It installs, but the rules don't load.
+        let (ended_well, asked) = set_up_with("refused", "INSTALLED", "exit 1");
+        assert!(!ended_well);
+        assert_eq!(asked, ["update", "install -y nftables"]);
+        // It installs the second time, and the rules load: on to Docker.
+        let second = "[ -e DIR/tried ] || { : > DIR/tried; exit 100; }\nINSTALLED";
+        let (_, asked) = set_up_with("second", second, "exit 0");
+        assert_eq!(asked.iter().filter(|asked| *asked == "install -y nftables").count(), 2);
+        assert!(asked.contains(&DOCKERS.to_string()), "{asked:?}");
+    }
+
+    #[test]
+    fn the_computers_memory_is_read_on_linux() {
+        assert_eq!(meminfo_total("MemTotal:       16316412 kB\nMemFree: 1 kB\n"), Some(16_316_412 * 1024));
+        assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
     }
 
     #[test]
@@ -307,12 +457,12 @@ mod tests {
 
     #[test]
     fn nothing_of_the_computer_is_shared_with_the_machine() {
-        assert!(definition(Size::default_for(8), 41234).contains("\nmounts: []\n"));
+        assert!(definition(Size::default_for(8), 41234, Vm::Apple).contains("\nmounts: []\n"));
     }
 
     #[test]
     fn the_machine_cant_reach_this_computers_loopback() {
-        let text = definition(Size::default_for(8), 41234);
+        let text = definition(Size::default_for(8), 41234, Vm::Apple);
         assert!(text.contains("\nnetworkOpts:\n"));
         assert!(text.contains("\n  hostLoopback: false\n"));
         // Older Lima doesn't know the setting.
@@ -321,14 +471,14 @@ mod tests {
 
     #[test]
     fn the_secret_key_is_made_inside_the_machine_once() {
-        let text = definition(Size::default_for(8), 41234);
+        let text = definition(Size::default_for(8), 41234, Vm::Apple);
         assert!(text.contains("if [ ! -s /etc/mobius/desktop.env ]"));
         assert!(text.contains("SECRET_KEY=$(openssl rand -hex 32)"));
     }
 
     #[test]
     fn the_secret_key_is_never_traced_into_the_boot_log() {
-        let text = definition(Size::default_for(8), 41234);
+        let text = definition(Size::default_for(8), 41234, Vm::Apple);
         let made = text.find("SECRET_KEY=$(openssl").unwrap();
         let off = text[..made].rfind("set +x").expect("tracing is turned off before the key is made");
         // Nothing turns it back on in between.

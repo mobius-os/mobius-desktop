@@ -1,11 +1,11 @@
 // The workspace list keeps a press on a row's button through state updates;
 // Windows without WSL working is walked through setting it up (check this PC,
-// choose a drive, install or finish, restart; or remove and start over); and
-// Windows with WSL chooses a drive with room for a new workspace: the start
-// screen's own page (ui/) in headless Chrome with a stand-in for the app
+// choose a drive, install or finish, restart; or remove and start over);
+// Linux adds what it lacks for hosting; and Windows with WSL chooses a drive
+// with room for a new workspace: the start screen's own page (ui/) in headless Chrome with a stand-in for the app
 // (ui/desktop.js), driven with real mouse events over the DevTools protocol.
 // No dependencies beyond Node (22 or later, for its WebSocket) and a Chrome
-// or Chromium; with OUT set, each WSL step is also saved as a screenshot there:
+// or Chromium; with OUT set, each setup step is also saved as a screenshot there:
 //   CHROME=/path/to/chrome [OUT=/some/folder] node e2e/launcher-clicks.mjs
 import http from 'node:http'
 import fs from 'node:fs'
@@ -27,7 +27,7 @@ const standIn = `;(() => {
     state: () => Promise.resolve(null),
     signIn: call('signIn'), cancelSignIn: call('cancelSignIn'), open: call('open'), refresh: call('refresh'),
     signOut: call('signOut'), openWebsite: call('openWebsite'), createLocal: call('createLocal'),
-    resizeLocal: call('resizeLocal'), local: call('local'), wsl: call('wsl'),
+    resizeLocal: call('resizeLocal'), local: call('local'), wsl: call('wsl'), linuxSetup: call('linuxSetup'),
     onState: (fn) => { window.push = fn; return Promise.resolve() },
   })
 })()`
@@ -199,6 +199,46 @@ async function wslStep(view, presses = [], shot = view.step) {
   const calls = (await run('window.calls')).filter(([, action]) => action !== 'check-space')
   return { ...shown, calls }
 }
+
+// Linux adding what hosting needs, at one step (local::linux::SetupView).
+const linuxView = (step, more = {}) => ({ step, headline: '', detail: null, failure: false, checks: [], hint: null, ...more })
+const LINUX_CHECKS = [['Virtualization', 'ok', 'On'], ['Access to virtualization', 'bad', 'Not allowed for your account'],
+  ['QEMU', 'bad', 'Not installed'], ['UEFI firmware for QEMU', 'bad', 'Not installed'], ['SSH', 'ok', 'Installed'],
+  ['Space for a workspace', 'ok', '84 GB free']].map(([label, state, value]) => ({ label, state, value }))
+const linuxState = (view) => ({ ...wslState(null), localAvailable: true, linuxSetup: view })
+
+// Shows `view`, presses its button twice when it has one (the second press
+// comes before the app answers), and says what the card showed and asked.
+async function linuxStep(view, shot = view.step) {
+  await load(600, linuxState(view))
+  const point = await run(`(() => {
+    const box = document.getElementById('linux-setup-button').getBoundingClientRect()
+    return box.width ? [box.x + box.width / 2, box.y + box.height / 2] : null
+  })()`)
+  if (process.env.OUT) {
+    fs.mkdirSync(process.env.OUT, { recursive: true })
+    const { data } = await tab('Page.captureScreenshot', { format: 'png' })
+    fs.writeFileSync(path.join(process.env.OUT, `linux-${shot}.png`), Buffer.from(data, 'base64'))
+  }
+  for (const type of point ? ['mouseMoved', 'mousePressed', 'mouseReleased', 'mousePressed', 'mouseReleased'] : []) await mouse(type, point)
+  await settle()
+  return run(`(() => {
+    const visible = (id) => document.getElementById(id).checkVisibility()
+    const text = (id) => visible(id) ? document.getElementById(id).textContent : null
+    return {
+      card: visible('linux-setup'), newWorkspace: visible('new-local'), progress: visible('linux-setup-progress'),
+      headline: text('linux-setup-text'), detail: text('linux-setup-detail'), hint: text('linux-setup-hint'),
+      failure: document.getElementById('linux-setup-detail').classList.contains('failed-detail'),
+      button: text('linux-setup-button'),
+      steps: [...document.querySelectorAll('#linux-steps li')].map((item) => item.className || '-'),
+      checks: visible('linux-checks') ? [...document.querySelectorAll('#linux-checks .check')].map((item) => item.className) : null,
+      calls: window.calls,
+    }
+  })()`)
+}
+
+// The looks at the computer asked for once the window comes back.
+const linuxLooks = () => run(`window.dispatchEvent(new Event('focus')); window.calls.filter(([name]) => name === 'linuxSetup')`)
 
 // Windows with WSL: New workspace offers the computer's drives (local::DriveChoice).
 const drivesState = (drives, suggested) => ({
@@ -375,19 +415,61 @@ try {
   check('WSL ready without a restart offers to reopen Möbius',
     [ready.steps, ready.button, ready.calls[0]], [['done', 'done', 'done', 'done'], 'Reopen Möbius', ['wsl', 'reopen']])
 
-  // What a workspace is kept apart by: its own virtual machine on a Mac, only
-  // WSL's settings on Windows, which the start screen doesn't call private.
+  // Linux: one card until the computer has what hosting needs, never New workspace.
+  const looking = await linuxStep(linuxView('checking', { headline: 'Checking this computer…' }))
+  check('Linux: first the app checks the computer, with nothing to press and no New workspace',
+    [looking.card, looking.newWorkspace, looking.progress, looking.steps, looking.button, looking.checks],
+    [true, false, true, ['current', '-', '-'], null, null])
+  const ASKS = 'Your system asks for your password first. Then what’s missing is installed from your system’s own software, and your account is allowed to use virtualization.'
+  const LACKS = 'This computer can host a workspace once it has what’s missing below.'
+  const lacking = await linuxStep(linuxView('setup', { headline: LACKS, checks: LINUX_CHECKS, hint: ASKS }))
+  check('Linux: what is missing is listed, and Set up asks the app once however often it is pressed',
+    [lacking.headline, lacking.steps, lacking.checks, lacking.button, lacking.hint, lacking.calls],
+    [LACKS, ['done', 'current', '-'], ['check ok', 'check bad', 'check bad', 'check bad', 'check ok', 'check ok'],
+      'Set up this computer', ASKS, [['linuxSetup', 'install']]])
+  const BY_HAND = 'You can also do it in a terminal, then log out and back in: sudo sh -c \'apt-get update || true; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client\' && sudo usermod -aG kvm $USER'
+  const failedView = linuxView('setup', { headline: LACKS, checks: LINUX_CHECKS, hint: BY_HAND, failure: true,
+    detail: 'Setting up didn’t work: E: Unable to locate package qemu-system-x86' })
+  const broke = await linuxStep(failedView, 'failed')
+  check('Linux: a setup that failed says why and how to do it by hand, and can be tried again',
+    [broke.failure, broke.hint, broke.button], [true, BY_HAND, 'Set up this computer'])
+  // Selected to be copied, while the app sends what it sent before.
+  await run(`getSelection().selectAllChildren(document.getElementById('linux-setup-hint'));
+    window.push(${JSON.stringify(linuxState(failedView))})`)
+  await settle()
+  check('Linux: the command stays selected when the card looks again and nothing changed',
+    await run('getSelection().toString()'), BY_HAND)
+  const adding = await linuxStep(linuxView('installing', { headline: 'Setting up this computer… This takes a few minutes. Keep Möbius open.' }))
+  check('Linux: while it is set up there is nothing to press, and the screen doesn’t look again meanwhile',
+    [adding.progress, adding.button, adding.steps, await linuxLooks()],
+    [true, null, ['done', 'current', '-'], []])
+  const again = await linuxStep(linuxView('log-in-again', { headline: 'Almost ready: log out of this computer and back in, then open Möbius again.',
+    checks: LINUX_CHECKS.map((item, index) => ({ ...item, state: index === 1 ? 'wait' : 'ok', value: index === 1 ? 'From your next login' : 'Installed' })) }))
+  check('Linux: access that counts from the next login asks for that login only', [again.button, again.checks[1]], [null, 'check wait'])
+  const stuck = await linuxStep(linuxView('blocked', { headline: 'This computer doesn’t have room for a new workspace.', failure: true, checks: LINUX_CHECKS,
+    detail: 'A workspace needs 16 GB free in your home folder, and it has 9 GB. Free up some space.' }))
+  check('Linux: something only the person can fix has no Set up, and the screen looks again when its window comes back',
+    [stuck.failure, stuck.button, await linuxLooks()],
+    [true, null, [['linuxSetup', 'check']]])
+  await run(`window.push(${JSON.stringify(linuxState(null))})`)
+  await settle()
+  check('Linux: a computer that has everything shows New workspace instead of the card',
+    await run(`['linux-setup', 'new-local'].map((id) => document.getElementById(id).checkVisibility())`), [false, true])
+
+  // What a workspace is kept apart by: its own virtual machine on a Mac and on
+  // Linux, where that machine's own firewall does part of it; only WSL's
+  // settings on Windows, which the start screen doesn't call private.
   const drives = [{ name: 'C:', freeGib: 3, enough: false }, { name: 'D:', freeGib: 120, enough: true },
     { name: 'E:', freeGib: 400, enough: true }]
   const { userAgent } = await tab('Browser.getVersion')
   for (const [on, agent] of [['a Mac', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'],
-    ['Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)']]) {
+    ['Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'], ['Linux', 'Mozilla/5.0 (X11; Linux x86_64)']]) {
     await tab('Emulation.setUserAgentOverride', { userAgent: agent })
     await load(600, drivesState(drives, 'D:'))
     await run(`document.getElementById('new-local').click()`)
     const said = await run(`[document.getElementById('local-subtitle').textContent.includes('private'),
       document.getElementById('new-local-boundary').checkVisibility()]`)
-    check(`On ${on} the start screen says how far a workspace is kept apart`, said, on === 'Windows' ? [false, true] : [true, false])
+    check(`On ${on} the start screen says how far a workspace is kept apart`, said, [on !== 'Windows', on !== 'a Mac'])
   }
   await tab('Emulation.setUserAgentOverride', { userAgent })
 

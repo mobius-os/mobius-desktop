@@ -16,6 +16,7 @@
     "allow-launcher-create-local",
     "allow-launcher-resize-local",
     "allow-launcher-local",
-    "allow-launcher-wsl"
+    "allow-launcher-wsl",
+    "allow-launcher-linux-setup"
   ]
 }

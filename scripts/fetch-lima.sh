@@ -1,11 +1,12 @@
 #!/bin/sh
-# Puts the Lima the Mac app ships into src-tauri/resources/lima: the pinned
-# release, checked against its published checksum, with limactl signed for
-# Apple's virtualization (Lima runs each local workspace's Linux machine; see
-# src-tauri/src/local/). Tauri runs this before every Mac build and `npm start`
-# (tauri.macos.conf.json), and waits for it: the build copies these files next
-# to the app (beside the executable under `npm start`, where the app looks in
-# development). It does nothing when the right version is there.
+# Puts the Lima the Mac and Linux apps ship into src-tauri/resources/lima: the
+# pinned release, checked against its published checksum (Lima runs each local
+# workspace's Linux machine; see src-tauri/src/local/). On a Mac, limactl is
+# also signed for Apple's virtualization. Tauri runs this before every build
+# and `npm start` there (tauri.macos.conf.json, tauri.linux.conf.json), and
+# waits for it: the build copies these files next to the app (beside the
+# executable under `npm start`, where the app looks in development). It does
+# nothing when the right version is there.
 #
 # APPLE_SIGNING_IDENTITY signs limactl with that identity (a Developer ID for
 # releases); without it, limactl is signed ad hoc, which runs on this Mac.
@@ -13,17 +14,30 @@ set -eu
 
 VERSION=2.3.1
 # From https://github.com/lima-vm/lima/releases/download/v2.3.1/SHA256SUMS
-SHA256=79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1
+DARWIN_ARM64=79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1
+LINUX_X86_64=7689effbf7725295236084c620d8f6c53e3a5a8d262f14c92fd2e19459e51f13
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 DEST="$ROOT/src-tauri/resources/lima"
 STAMP="$DEST/.version"
 
-if [ "$(uname -s)" != Darwin ]; then
-  echo "fetch-lima: Lima ships with the Mac app only; nothing to do here." >&2
-  exit 0
-fi
-if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$VERSION" ] && [ -x "$DEST/bin/limactl" ]; then
+# The architecture being built for (Tauri says), which may not be this computer's.
+case "$(uname -s)-${TAURI_ENV_ARCH:-$(uname -m)}" in
+  # A Mac build is for both kinds of Mac; only Apple silicon hosts workspaces.
+  Darwin-*) PLATFORM=Darwin-arm64 SHA256=$DARWIN_ARM64 ;;
+  Linux-x86_64) PLATFORM=Linux-x86_64 SHA256=$LINUX_X86_64 ;;
+  Linux-*)
+    # Möbius's image is only published for Intel and AMD, so elsewhere the app
+    # opens the account's workspaces only.
+    rm -rf "$DEST"
+    exit 0
+    ;;
+  *)
+    echo "fetch-lima: Lima ships with the Mac and Linux apps only; nothing to do here." >&2
+    exit 0
+    ;;
+esac
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$VERSION $PLATFORM" ] && [ -x "$DEST/bin/limactl" ]; then
   exit 0
 fi
 
@@ -31,8 +45,9 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 ARCHIVE="$WORK/lima.tar.gz"
 curl -fsSL -o "$ARCHIVE" \
-  "https://github.com/lima-vm/lima/releases/download/v$VERSION/lima-$VERSION-Darwin-arm64.tar.gz"
-echo "$SHA256  $ARCHIVE" | shasum -a 256 -c - >/dev/null
+  "https://github.com/lima-vm/lima/releases/download/v$VERSION/lima-$VERSION-$PLATFORM.tar.gz"
+if command -v sha256sum >/dev/null 2>&1; then SUM=sha256sum; else SUM="shasum -a 256"; fi
+echo "$SHA256  $ARCHIVE" | $SUM -c - >/dev/null
 
 mkdir -p "$WORK/lima"
 tar -xzf "$ARCHIVE" -C "$WORK/lima"
@@ -43,12 +58,14 @@ cp "$WORK/lima/bin/limactl" "$DEST/bin/limactl"
 cp -R "$WORK/lima/share/lima" "$DEST/share/lima"
 cp "$WORK/lima/share/doc/lima/LICENSE" "$DEST/LICENSE" 2>/dev/null || true
 
-# Lima's own entitlements (vz.entitlements in its repository): without
-# com.apple.security.virtualization, macOS refuses to start the machine.
-codesign --force --options runtime \
-  --entitlements "$ROOT/src-tauri/lima.entitlements" \
-  --sign "${APPLE_SIGNING_IDENTITY:--}" \
-  "$DEST/bin/limactl"
+if [ "$(uname -s)" = Darwin ]; then
+  # Lima's own entitlements (vz.entitlements in its repository): without
+  # com.apple.security.virtualization, macOS refuses to start the machine.
+  codesign --force --options runtime \
+    --entitlements "$ROOT/src-tauri/lima.entitlements" \
+    --sign "${APPLE_SIGNING_IDENTITY:--}" \
+    "$DEST/bin/limactl"
+fi
 
-echo "$VERSION" > "$STAMP"
+echo "$VERSION $PLATFORM" > "$STAMP"
 echo "fetch-lima: Lima $VERSION is ready in src-tauri/resources/lima."

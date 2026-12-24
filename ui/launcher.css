@@ -271,7 +271,10 @@ h1 { margin: 0; font-size: 40px; line-height: 1.12; letter-spacing: -0.02em; fon
 .wizard-steps li.current { color: #fff; font-weight: 600; }
 .wizard-steps li.current::before { background: var(--accent); border-color: var(--accent); }
 
-/* What Windows said of this PC, one line each. */
+/* Can hold a command to copy, unlike the rest of the page. */
+.setup-hint { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+
+/* What the computer said of itself, one line each. */
 .checks { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 6px; max-width: 520px; }
 .check { display: grid; grid-template-columns: 20px 1fr auto; gap: 10px; align-items: baseline; font-size: 14px; }
 .check-mark { font-weight: 700; text-align: center; }

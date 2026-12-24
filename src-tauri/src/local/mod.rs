@@ -1,8 +1,9 @@
 //! Workspaces hosted on this computer.
 //!
 //! Each one is Möbius running in its own Linux machine (machine.rs): on a Mac
-//! a virtual machine Lima runs with the Mac's own virtualization (lima.rs,
-//! mobius-host.yaml), on Windows a WSL distribution, which isn't as separate
+//! and on Linux a virtual machine Lima runs with the computer's own
+//! virtualization (lima.rs, mobius-host.yaml; linux.rs for what Linux needs
+//! first), on Windows a WSL distribution, which isn't as separate
 //! from the computer (wsl.rs); engine.rs picks. The app
 //! remembers which workspaces are its own (`localWorkspaces` in
 //! settings.json); the engine knows whether each machine is running. Machines
@@ -17,6 +18,7 @@
 
 pub mod engine;
 pub mod lima;
+pub mod linux;
 pub mod machine;
 pub mod setup;
 pub mod wsl;
@@ -35,7 +37,7 @@ use tauri::{AppHandle, Manager};
 use crate::app::{self, desktop};
 use engine::Engine;
 use lima::{Listing, Machine};
-use machine::Size;
+use machine::{Size, Vm};
 
 const REGISTRY: &str = "localWorkspaces";
 /// The first start downloads Möbius, which can take long on a slow connection.
@@ -235,6 +237,8 @@ pub struct Hosting {
     engine: Option<Engine>,
     /// Windows: setting WSL up from the start screen, and checking it works.
     wsl_setup: Option<setup::Setup>,
+    /// Linux: checking the computer has what Lima needs, and adding it.
+    linux_setup: Option<linux::Setup>,
     phases: Mutex<HashMap<String, Phase>>,
     machines: Mutex<Inventory>,
     /// What is known of each running workspace's owner, by workspace id.
@@ -382,21 +386,28 @@ pub struct OpenTicket {
 }
 
 impl Hosting {
-    /// Lima on a Mac; on Windows WSL once its program answers, with the
-    /// setup wizard checking the rest in the background (`spawn_check_wsl`).
+    /// Lima on a Mac and on Linux, where the start screen's card adds what the
+    /// computer lacks (`spawn_check_linux`); on Windows WSL once its program
+    /// answers, with the setup wizard checking the rest in the background
+    /// (`spawn_check_wsl`).
     pub fn new(app: &AppHandle) -> Self {
         let wsl = if cfg!(all(windows, target_arch = "x86_64")) { windows_wsl(app) } else { None };
         let engine = match &wsl {
             Some(wsl) => wsl.installed().then(|| Engine::Wsl(wsl.clone())),
             None => hosting_lima(app).map(Engine::Lima),
         };
-        Self { wsl_setup: wsl.map(setup::Setup::new), ..Self::with(engine) }
+        let linux_setup = match &engine {
+            Some(Engine::Lima(lima)) if lima.vm() == Vm::Kvm => Some(linux::Setup::new(lima.home().to_path_buf())),
+            _ => None,
+        };
+        Self { wsl_setup: wsl.map(setup::Setup::new), linux_setup, ..Self::with(engine) }
     }
 
     fn with(engine: Option<Engine>) -> Self {
         Self {
             engine,
             wsl_setup: None,
+            linux_setup: None,
             phases: Mutex::default(),
             machines: Mutex::default(),
             setup: Mutex::default(),
@@ -871,20 +882,76 @@ pub fn reopen_for_wsl(app: &AppHandle) {
     }
 }
 
-/// Apple silicon Macs on macOS 13 or later, with the app's own Lima.
+/// What the start screen shows of setting this computer up; None where
+/// there's nothing to set up (not Linux, or it has all it needs).
+pub fn linux_setup_view(app: &AppHandle) -> Option<linux::SetupView> {
+    hosting(app).linux_setup.as_ref()?.view()
+}
+
+/// Looks at what this computer has in the background: at start, and every few
+/// seconds while the card shows (ui/launcher.js), so what's added or freed
+/// elsewhere shows by itself.
+pub fn spawn_check_linux(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().linux_setup.as_ref() else { return };
+    if !setup.begin_check() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(setup) = hosting(&app).inner().linux_setup.as_ref() else { return };
+        setup.checked(probe_linux(setup).await);
+        changed(&app);
+    });
+}
+
+async fn probe_linux(setup: &linux::Setup) -> linux::Probe {
+    let home = setup.home().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || linux::probe(&home)).await.expect("looking at the computer never panics")
+}
+
+/// Adds what this computer lacks, after its system asks the person.
+pub fn spawn_set_up_linux(app: &AppHandle) {
+    let Some(setup) = hosting(app).inner().linux_setup.as_ref() else { return };
+    let Some(lacking) = setup.begin_install() else { return };
+    changed(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(setup) = hosting(&app).inner().linux_setup.as_ref() else { return };
+        let result = tauri::async_runtime::spawn_blocking(move || linux::set_up(&lacking))
+            .await
+            .unwrap_or_else(|error| Err(linux::SetUpError::Failed(error.to_string())));
+        let probe = probe_linux(setup).await;
+        setup.installed(result, probe);
+        changed(&app);
+    });
+}
+
+/// Apple silicon Macs on macOS 13 or later, and Linux on 64-bit Intel and AMD
+/// (Möbius's image is only published for those), with the app's own Lima.
 /// Development builds can point MOBIUS_LIMACTL at another limactl.
 fn hosting_lima(app: &AppHandle) -> Option<lima::Lima> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || macos_major()? < MACOS_MIN {
+    let vm = if cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major()? >= MACOS_MIN {
+        Vm::Apple
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Vm::Kvm
+    } else {
         return None;
-    }
-    let bundled = app.path().resource_dir().ok().map(|dir| dir.join("lima/bin/limactl"));
+    };
+    let ours = app.path().home_dir().ok()?.join(".mobius-desktop");
+    let bundled = app.path().resource_dir().ok().map(|dir| dir.join("lima")).filter(|dir| dir.is_dir());
+    let bundled = match bundled.map(|dir| linux::lasting_lima(dir, &ours.join("lima-program"))).transpose() {
+        Ok(dir) => dir.map(|dir| dir.join("bin/limactl")),
+        Err(error) => {
+            eprintln!("Couldn't copy Lima out of the AppImage: {error}");
+            None
+        }
+    };
     let limactl = if cfg!(debug_assertions) {
         std::env::var_os("MOBIUS_LIMACTL").map(PathBuf::from).or(bundled)
     } else {
         bundled
     }?;
-    let home = app.path().home_dir().ok()?.join(".mobius-desktop/lima");
-    limactl.is_file().then(|| lima::Lima::new(limactl, home))
+    limactl.is_file().then(|| lima::Lima::new(limactl, ours.join("lima"), vm))
 }
 
 /// The Mac's major version (13 for macOS 13.6), as `sw_vers` reports it.
@@ -1201,8 +1268,22 @@ fn setup_code(text: &str) -> Option<String> {
 
 /// Puts a workspace's setup code on the clipboard.
 pub fn copy_setup_code(app: &AppHandle, id: &str) {
-    use std::io::Write;
     let Some(Setup::Code(code)) = hosting(app).setup().get(id).cloned() else { return };
+    copy(app, code);
+}
+
+/// Through the window's own toolkit: Linux has no program for it that's
+/// always there, and Wayland gives the clipboard only to a window.
+#[cfg(target_os = "linux")]
+fn copy(app: &AppHandle, text: String) {
+    let _ = app.run_on_main_thread(move || {
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy(_app: &AppHandle, text: String) {
+    use std::io::Write;
     let mut command = std::process::Command::new(if cfg!(windows) { "clip.exe" } else { "/usr/bin/pbcopy" });
     command.stdin(std::process::Stdio::piped());
     // No console window for clip.exe (CREATE_NO_WINDOW).
@@ -1211,7 +1292,7 @@ pub fn copy_setup_code(app: &AppHandle, id: &str) {
     let copied = command
         .spawn()
         .and_then(|mut child| {
-            child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(code.as_bytes()))?;
+            child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes()))?;
             child.wait()
         });
     if let Err(error) = copied {
@@ -1430,6 +1511,13 @@ async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>
         }
         Admission::Already => return,
     };
+    // Asked before anything is made: what the computer has may have changed
+    // since the start screen offered it (Linux).
+    if let Err(reason) = blocking(app, |engine| engine.check_new()).await {
+        *hosting(app).create_failed() = Some(format!("The workspace wasn't created. {reason}"));
+        changed(app);
+        return;
+    }
     // Never on a drive without room, whatever the start screen sent.
     let base = match hosting(app).engine.as_ref().and_then(Engine::drives) {
         None => None,
@@ -1520,12 +1608,12 @@ async fn create(app: &AppHandle, name: String, size: Size, drive: Option<String>
     }
 }
 
-/// "My Mac" ("My PC" on Windows) when empty; at most NAME_MAX characters, on one line.
+/// "My Mac" ("My PC" on Windows and Linux) when empty; at most NAME_MAX characters, on one line.
 fn clean_name(name: &str) -> String {
     let one_line: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let short: String = one_line.chars().take(NAME_MAX).collect();
     if short.is_empty() {
-        if cfg!(windows) { "My PC" } else { "My Mac" }.into()
+        if cfg!(target_os = "macos") { "My Mac" } else { "My PC" }.into()
     } else {
         short
     }
@@ -2311,7 +2399,7 @@ mod tests {
         assert!(wsl.unfinished(0));
         assert!(!wsl.unfinished(machine::SETUP));
         // On a Mac 0 is a machine of an older version, which starts as it is.
-        let mac = Engine::Lima(lima::Lima::new("limactl".into(), "home".into()));
+        let mac = Engine::Lima(lima::Lima::new("limactl".into(), "home".into(), Vm::Apple));
         assert!(!mac.unfinished(0));
     }
 
@@ -2746,7 +2834,7 @@ esac"#
     #[test]
     fn a_name_is_one_short_line() {
         assert_eq!(clean_name("  Home\n office  "), "Home office");
-        assert_eq!(clean_name("   "), "My Mac");
+        assert_eq!(clean_name("   "), if cfg!(target_os = "macos") { "My Mac" } else { "My PC" });
         assert_eq!(clean_name(&"x".repeat(200)).chars().count(), NAME_MAX);
     }
 

@@ -76,6 +76,23 @@
         </div>
         <p id="wsl-setup-hint" class="hint" hidden></p>
       </div>
+      <div id="linux-setup" class="wsl-setup" hidden>
+        <ol id="linux-steps" class="wizard-steps" aria-label="Setting up this computer">
+          <li>Check this computer</li>
+          <li>Set up</li>
+          <li>Create a workspace</li>
+        </ol>
+        <div aria-live="polite">
+          <p id="linux-setup-text" class="wsl-setup-text"></p>
+          <p id="linux-setup-detail" class="wsl-setup-detail" hidden></p>
+        </div>
+        <div id="linux-setup-progress" class="steps" hidden><span class="step current"></span></div>
+        <ul id="linux-checks" class="checks" aria-label="This computer" hidden></ul>
+        <div class="wsl-actions">
+          <button id="linux-setup-button" class="primary small" type="button" hidden>Set up this computer</button>
+        </div>
+        <p id="linux-setup-hint" class="hint setup-hint" hidden></p>
+      </div>
       <form id="new-local-form" class="new-local" hidden>
         <label for="new-local-name">Name</label>
         <div class="new-local-row">

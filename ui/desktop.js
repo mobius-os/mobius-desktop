@@ -31,6 +31,7 @@
     }),
     local: (id, action) => invoke('launcher_local', { id: String(id), action: String(action) }),
     wsl: (action, drive) => invoke('launcher_wsl', { action: String(action), drive: drive == null ? null : String(drive) }),
+    linuxSetup: (action) => invoke('launcher_linux_setup', { action: String(action) }),
     onState: (listener) => invoke('plugin:event|listen', {
       event: 'state',
       target: { kind: 'Any' },
