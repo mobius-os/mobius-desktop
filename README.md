@@ -147,7 +147,8 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
 - Signs in as the `mobius-desktop` client with its own return link
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
   `linux` device (mobius-os/mobius.you#257).
-- Unsigned builds: the Mac app is ad-hoc signed, the Windows installer is unsigned.
+- Unsigned builds: the Mac app is ad-hoc signed until it's released with a Developer ID (see
+  Sign the Mac app), the Windows installer is unsigned.
 - No desktop notifications yet: the shell's web push doesn't work in an embedded web engine.
 - Dictation is Mac only. On Linux the keychain is the Secret Service (GNOME Keyring,
   KWallet); without one the app can't keep you signed in.
@@ -182,3 +183,29 @@ and relaunches; screenshots land in `OUT`.
     npx tauri build --bundles deb,appimage            # Linux
 
 Pull requests and Actions → Build → Run workflow build all three in GitHub Actions.
+
+## Sign the Mac app
+
+A Mac app downloaded from the web opens without a warning only when it's signed with a
+**Developer ID Application** certificate and notarized by Apple. Only the Account Holder of
+the Apple Developer team can create that certificate, once, from a signing request
+(Keychain Access → Certificate Assistant) made on the Mac that will sign.
+
+On that Mac, with a Team key from App Store Connect → Users and Access → Integrations:
+
+    export APPLE_SIGNING_IDENTITY="Developer ID Application: <name> (<team ID>)"
+    export APPLE_API_ISSUER=<issuer ID> APPLE_API_KEY=<key ID>
+    export APPLE_API_KEY_PATH=<path to AuthKey_<key ID>.p8>
+    npx tauri build --target universal-apple-darwin --bundles app,dmg
+    sh scripts/check-mac-signing.sh
+
+Tauri signs, notarizes and staples the app; `scripts/fetch-lima.sh` signs the `limactl`
+inside it. The identity in the environment replaces the ad-hoc one in `tauri.macos.conf.json`.
+
+In GitHub, Actions → Signed Mac app → Run workflow does the same and keeps the .dmg as an
+artifact; it doesn't publish a release. It needs these repository secrets:
+
+- `APPLE_CERTIFICATE`: the certificate with its private key, exported as .p12, in base64
+  (`base64 -i certificate.p12`), and `APPLE_CERTIFICATE_PASSWORD`, the .p12's password.
+- `APPLE_SIGNING_IDENTITY`: the certificate's full name, as above.
+- `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key ID) and `APPLE_API_KEY_P8` (the .p8's text).
