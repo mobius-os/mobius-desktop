@@ -1,13 +1,16 @@
 #!/bin/sh
 # Checks that a built Mac app is ready to publish: signed with a Developer ID,
 # notarized and stapled, and so is the limactl inside it (signed, timestamped,
-# and still allowed to use Apple's virtualization).
+# and still allowed to use Apple's virtualization). The .dmg people download
+# must be signed, notarized and stapled too.
 #
-#   sh scripts/check-mac-signing.sh [path to the .app]
+#   sh scripts/check-mac-signing.sh [path to the .app] [path to the .dmg]
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-APP=${1:-$ROOT/src-tauri/target/universal-apple-darwin/release/bundle/macos/Möbius.app}
+BUNDLE="$ROOT/src-tauri/target/universal-apple-darwin/release/bundle"
+APP=${1:-$BUNDLE/macos/Möbius.app}
+DMG=${2:-$(echo "$BUNDLE"/dmg/*.dmg)}
 LIMACTL="$APP/Contents/Resources/lima/bin/limactl"
 
 fail() {
@@ -17,6 +20,7 @@ fail() {
 
 [ -d "$APP" ] || fail "there is no app at $APP"
 [ -f "$LIMACTL" ] || fail "the app has no limactl"
+[ -f "$DMG" ] || fail "there is no .dmg at $DMG"
 
 codesign --verify --deep --strict "$APP" || fail "the app's signature is broken"
 for FILE in "$APP" "$LIMACTL"; do
@@ -30,4 +34,6 @@ codesign -d --entitlements - "$LIMACTL" 2>/dev/null | grep -q com.apple.security
 
 xcrun stapler validate "$APP" || fail "no notarization ticket is stapled to the app"
 spctl --assess --type execute -vv "$APP" || fail "macOS would block the app"
-echo "check-mac-signing: the app is signed and notarized."
+xcrun stapler validate "$DMG" || fail "no notarization ticket is stapled to the .dmg"
+spctl --assess --type open --context context:primary-signature -vv "$DMG" || fail "macOS would block the .dmg"
+echo "check-mac-signing: the app and the .dmg are signed and notarized."

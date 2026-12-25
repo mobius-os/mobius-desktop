@@ -197,10 +197,13 @@ On that Mac, with a Team key from App Store Connect → Users and Access → Int
     export APPLE_API_ISSUER=<issuer ID> APPLE_API_KEY=<key ID>
     export APPLE_API_KEY_PATH=<path to AuthKey_<key ID>.p8>
     npx tauri build --target universal-apple-darwin --bundles app,dmg
+    sh scripts/notarize-mac-dmg.sh
     sh scripts/check-mac-signing.sh
 
-Tauri signs, notarizes and staples the app; `scripts/fetch-lima.sh` signs the `limactl`
-inside it. The identity in the environment replaces the ad-hoc one in `tauri.macos.conf.json`.
+Tauri signs, notarizes and staples the app, but only signs the .dmg, so
+`scripts/notarize-mac-dmg.sh` notarizes and staples that. `scripts/fetch-lima.sh` signs the
+`limactl` inside the app. The identity in the environment replaces the ad-hoc one in
+`tauri.macos.conf.json`.
 
 In GitHub, Actions → Signed Mac app → Run workflow does the same and keeps the .dmg as an
 artifact; it doesn't publish a release. It needs these repository secrets:

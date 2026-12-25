@@ -58,6 +58,7 @@ jobs:
         run: |
           export APPLE_API_KEY_PATH="$RUNNER_TEMP/notarization.p8"
           npx tauri build --target universal-apple-darwin --bundles app,dmg
+          sh scripts/notarize-mac-dmg.sh
       - run: sh scripts/check-mac-signing.sh
       - uses: actions/upload-artifact@v4
         with:
