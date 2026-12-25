@@ -205,8 +205,13 @@ Tauri signs, notarizes and staples the app, but only signs the .dmg, so
 `limactl` inside the app. The identity in the environment replaces the ad-hoc one in
 `tauri.macos.conf.json`.
 
-In GitHub, Actions → Signed Mac app → Run workflow does the same and keeps the .dmg as an
-artifact; it doesn't publish a release. It needs these repository secrets:
+For now, sign only on that Mac. Actions → Signed Mac app → Run workflow does the same in
+GitHub and keeps the .dmg as an artifact (it doesn't publish a release), but don't add its
+secrets as repository secrets: anyone who can push a branch could read them with a workflow
+of their own, and sign software as us. They belong in an
+[environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+limited to a protected `main`, which GitHub offers for private repositories only on a paid
+plan. With one, name it in the workflow's job (`environment: <name>`) and add these to it:
 
 - `APPLE_CERTIFICATE`: the certificate with its private key, exported as .p12, in base64
   (`base64 -i certificate.p12`), and `APPLE_CERTIFICATE_PASSWORD`, the .p12's password.

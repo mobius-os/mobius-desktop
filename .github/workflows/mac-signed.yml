@@ -1,6 +1,7 @@
 # The Mac app signed with the Developer ID and notarized by Apple, by hand
 # (Actions → Signed Mac app → Run workflow). It publishes nothing: the .dmg is
-# an artifact of the run. The secrets it needs are in README.md (Sign the Mac app).
+# an artifact of the run. Read README.md (Sign the Mac app) before adding the
+# secrets it needs: anyone who can push could read them as repository secrets.
 name: Signed Mac app
 
 on:
@@ -17,9 +18,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      # The runner's own Rust: no third-party action installs tools in a job
+      # that can sign as us.
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: npm ci
       # Before the build, not by it: Tauri would import the certificate only
       # after scripts/fetch-lima.sh, which signs limactl with it.
