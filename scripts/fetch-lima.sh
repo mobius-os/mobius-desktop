@@ -6,7 +6,7 @@
 # and `npm start` there (tauri.macos.conf.json, tauri.linux.conf.json), and
 # waits for it: the build copies these files next to the app (beside the
 # executable under `npm start`, where the app looks in development). It does
-# nothing when the right version is there.
+# nothing when the right version, signed with the right identity, is there.
 #
 # APPLE_SIGNING_IDENTITY signs limactl with that identity (a Developer ID for
 # releases); without it, limactl is signed ad hoc, which runs on this Mac.
@@ -37,7 +37,12 @@ case "$(uname -s)-${TAURI_ENV_ARCH:-$(uname -m)}" in
     exit 0
     ;;
 esac
-if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$VERSION $PLATFORM" ] && [ -x "$DEST/bin/limactl" ]; then
+# On a Mac the identity counts too: a release build must not reuse the ad-hoc
+# signed limactl of an earlier build, which Apple refuses to notarize.
+IDENTITY=${APPLE_SIGNING_IDENTITY:--}
+READY="$VERSION $PLATFORM"
+if [ "$(uname -s)" = Darwin ]; then READY="$READY $IDENTITY"; fi
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$READY" ] && [ -x "$DEST/bin/limactl" ]; then
   exit 0
 fi
 
@@ -61,11 +66,13 @@ cp "$WORK/lima/share/doc/lima/LICENSE" "$DEST/LICENSE" 2>/dev/null || true
 if [ "$(uname -s)" = Darwin ]; then
   # Lima's own entitlements (vz.entitlements in its repository): without
   # com.apple.security.virtualization, macOS refuses to start the machine.
-  codesign --force --options runtime \
+  # Notarization also needs Apple's timestamp, which ad-hoc signatures can't have.
+  if [ "$IDENTITY" = - ]; then TIMESTAMP=--timestamp=none; else TIMESTAMP=--timestamp; fi
+  codesign --force --options runtime "$TIMESTAMP" \
     --entitlements "$ROOT/src-tauri/lima.entitlements" \
-    --sign "${APPLE_SIGNING_IDENTITY:--}" \
+    --sign "$IDENTITY" \
     "$DEST/bin/limactl"
 fi
 
-echo "$VERSION $PLATFORM" > "$STAMP"
+echo "$READY" > "$STAMP"
 echo "fetch-lima: Lima $VERSION is ready in src-tauri/resources/lima."
