@@ -22,6 +22,7 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Rect, Url, Webview, WebviewBuilder,
     WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
 };
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::{
@@ -64,6 +65,8 @@ pub struct LauncherState {
     /// The App Store listing of a shared link that waits for a workspace:
     /// the next one opened starts on it.
     pub shared_app: Option<String>,
+    /// Whether it waits for you: the app looked, and couldn't open it by itself.
+    pub shared_app_asks: bool,
     /// Whether this computer can host workspaces (local/mod.rs).
     pub local_available: bool,
     /// Where it could once WSL is added (Windows): how far adding it from
@@ -181,10 +184,11 @@ impl Inner {
     }
 
     /// The page the workspace at `url` opens on: the waiting shared app's, now
-    /// delivered, or its own. Apps are installed by a workspace's owner, so one
-    /// someone else shared opens as usual and the app waits on.
+    /// delivered, or its own. The app waits on if this one can't take it: apps
+    /// are installed by a workspace's owner, and one not running shows no page.
     fn first_page(&mut self, url: &str) -> String {
-        if self.state.workspaces.iter().any(|item| item.url == url && item.kind == "shared") {
+        let takes_it = |item: &Workspace| item.kind != "shared" && item.status == "running";
+        if self.state.workspaces.iter().any(|item| item.url == url && !takes_it(item)) {
             return url.to_string();
         }
         match self.state.shared_app.take() {
@@ -828,33 +832,78 @@ pub fn show_workspace_list(app: &AppHandle) {
     local::spawn_refresh(app);
 }
 
+/// Where a shared app opens.
+#[derive(Debug, PartialEq, Eq)]
+enum SharedAppPlace {
+    /// Your only running workspace, at this address.
+    Workspace(String),
+    /// The same, hosted on this computer: its id.
+    HostedHere(String),
+    /// You choose from the list.
+    Ask,
+    /// You have no workspace of your own.
+    Nowhere,
+}
+
+/// `hosted_here`: the workspaces on this computer, and whether each is running.
+fn shared_app_place(workspaces: &[Workspace], hosted_here: &[(String, bool)]) -> SharedAppPlace {
+    let own: Vec<_> = workspaces.iter().filter(|item| item.kind != "shared").collect();
+    let running: Vec<_> = own.iter().filter(|item| item.status == "running").collect();
+    let running_here: Vec<_> = hosted_here.iter().filter(|(_, running)| *running).collect();
+    match (running.as_slice(), running_here.as_slice()) {
+        ([item], []) => SharedAppPlace::Workspace(item.url.clone()),
+        ([], [(id, _)]) => SharedAppPlace::HostedHere(id.clone()),
+        _ if own.is_empty() && hosted_here.is_empty() => SharedAppPlace::Nowhere,
+        _ => SharedAppPlace::Ask,
+    }
+}
+
 /// Opens the shared app that waits, on its App Store page: in your workspace
 /// if exactly one is running, else in the one you choose from the list. Signed
 /// out, it waits for the sign-in.
 async fn open_shared_app(app: &AppHandle) {
     show_window(app);
-    publish(app);
     if desktop(app).lock().state.screen != "workspaces" {
-        return;
+        return publish(app);
     }
     refresh_workspaces(app).await;
     local::refresh(app).await;
-    let hosted_here: Vec<_> = local::views(app).into_iter().filter(|item| item.status == "running").collect();
-    let own: Vec<_> = {
+    let hosted_here: Vec<_> =
+        local::views(app).into_iter().map(|item| (item.id, item.status == "running")).collect();
+    let place = {
         let desktop = desktop(app);
-        let inner = desktop.lock();
+        let mut inner = desktop.lock();
         // Signed out, or a workspace was opened on it, meanwhile.
         if inner.state.screen != "workspaces" || inner.state.shared_app.is_none() {
             return;
         }
-        let own = |item: &&Workspace| item.kind != "shared" && item.status == "running";
-        inner.state.workspaces.iter().filter(own).map(|item| item.url.clone()).collect()
+        let place = shared_app_place(&inner.state.workspaces, &hosted_here);
+        // Nothing to choose: whatever is open stays open. (The list says why it couldn't load.)
+        if place == SharedAppPlace::Nowhere && inner.current.is_some() && inner.state.error.is_none() {
+            inner.state.shared_app = None;
+            drop(inner);
+            return say_shared_app_needs_own(app);
+        }
+        inner.state.shared_app_asks = matches!(place, SharedAppPlace::Ask | SharedAppPlace::Nowhere);
+        place
     };
-    match (own.as_slice(), hosted_here.as_slice()) {
-        ([url], []) => open_workspace(app, url.clone(), None, None).await,
-        ([], [item]) => local::open(app, &item.id),
-        _ => show_workspace_list(app),
+    match place {
+        SharedAppPlace::Workspace(url) => open_workspace(app, url, None, None).await,
+        SharedAppPlace::HostedHere(id) => local::open(app, &id),
+        SharedAppPlace::Ask | SharedAppPlace::Nowhere => show_workspace_list(app),
     }
+}
+
+fn say_shared_app_needs_own(app: &AppHandle) {
+    let mut dialog = app
+        .dialog()
+        .message("You don't have one yet. You can set one up on mobius.you.")
+        .title("The app you were sent needs a workspace of your own")
+        .kind(MessageDialogKind::Info);
+    if let Some(window) = main_window(app) {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(|_| {});
 }
 
 pub fn spawn_refresh(app: &AppHandle) {
@@ -1121,6 +1170,7 @@ pub fn receive_link(app: &AppHandle, link: String) {
         }
         if shared_app.is_some() {
             inner.state.shared_app = shared_app.clone();
+            inner.state.shared_app_asks = false;
         }
     }
     let app = app.clone();
@@ -1313,21 +1363,42 @@ mod tests {
         pkce
     }
 
+    fn workspace(url: &str, kind: &str, status: &str) -> Workspace {
+        Workspace { id: url.into(), name: "Möbius".into(), url: url.into(), status: status.into(), kind: kind.into() }
+    }
+
+    #[test]
+    fn a_shared_app_opens_by_itself_only_where_there_is_no_choice() {
+        use std::slice::from_ref;
+        let own = workspace("https://own.example/", "owned", "running");
+        let linked = workspace("https://home.example/", "linked", "running");
+        let starting = workspace("https://new.example/", "owned", "starting");
+        let shared = workspace("https://shared.example/", "shared", "running");
+        let here = |running| ("m1".to_string(), running);
+        let only = SharedAppPlace::Workspace(own.url.clone());
+        assert_eq!(shared_app_place(&[own.clone(), shared.clone(), starting.clone()], &[]), only);
+        assert_eq!(shared_app_place(from_ref(&own), &[here(false)]), only);
+        assert_eq!(shared_app_place(from_ref(&shared), &[here(true)]), SharedAppPlace::HostedHere("m1".into()));
+        assert_eq!(shared_app_place(&[own.clone(), linked], &[]), SharedAppPlace::Ask);
+        assert_eq!(shared_app_place(&[own], &[here(true)]), SharedAppPlace::Ask);
+        assert_eq!(shared_app_place(&[starting], &[]), SharedAppPlace::Ask);
+        assert_eq!(shared_app_place(&[shared], &[]), SharedAppPlace::Nowhere);
+        assert_eq!(shared_app_place(&[], &[]), SharedAppPlace::Nowhere);
+    }
+
     #[test]
     fn a_shared_app_opens_in_the_next_workspace_of_your_own_once() {
         let mut inner = inner();
-        let workspace = |url: &str, kind: &str| Workspace {
-            id: url.into(),
-            name: "Möbius".into(),
-            url: url.into(),
-            status: "running".into(),
-            kind: kind.into(),
-        };
-        let (own, shared) = ("https://own.example/", "https://shared.example/");
-        inner.state.workspaces = vec![workspace(own, "owned"), workspace(shared, "shared")];
+        let (own, shared, starting) = ("https://own.example/", "https://shared.example/", "https://new.example/");
+        inner.state.workspaces = vec![
+            workspace(own, "owned", "running"),
+            workspace(shared, "shared", "running"),
+            workspace(starting, "owned", "starting"),
+        ];
         assert_eq!(inner.first_page(own), own);
         inner.state.shared_app = Some("pages".into());
         assert_eq!(inner.first_page(shared), shared);
+        assert_eq!(inner.first_page(starting), starting);
         assert_eq!(inner.first_page(own), "https://own.example/shell/?app=store&intent=app%3Apages");
         assert_eq!(inner.first_page(own), own);
     }

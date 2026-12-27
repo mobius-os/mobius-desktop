@@ -98,7 +98,10 @@ function render(state) {
   $('list-error').textContent = message || ''
   const local = state.local || []
   const own = local.length > 0 || state.workspaces.some((item) => item.kind !== 'shared')
-  $('shared-app').hidden = !state.sharedApp || !own
+  $('shared-app').hidden = !state.sharedApp || !state.sharedAppAsks || state.busy || !!message
+  $('shared-app').textContent = own
+    ? 'Choose where to open the app you were sent.'
+    : 'The app you were sent needs a workspace of your own.'
   $('loading').hidden = !state.busy
   $('empty').hidden = state.busy || !!message || state.workspaces.length > 0 || local.length > 0
 
