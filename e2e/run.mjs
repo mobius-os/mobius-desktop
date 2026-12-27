@@ -3,7 +3,8 @@
 // open the workspace (signed in through the header hand-off), check the
 // bridge, the link rules and who may use web permissions, sign out from the
 // workspace, sign in with Google (which continues in the "browser" and comes
-// back through the app's link to the running copy), then relaunch signed in.
+// back through the app's link to the running copy), relaunch signed in, then
+// open a shared App Store link, in the running copy and as the app starts.
 // Saves screenshots.
 //
 // Linux, under a virtual display with an unlocked keyring (see e2e/linux.sh,
@@ -27,6 +28,8 @@ const HANDOFF = 'mobius-web-session-code'
 const seen = []
 const reports = {}
 const commands = []
+// The page each hand-off was asked for.
+const handoffs = []
 const results = {}
 let mode = 'email'
 let authState = null
@@ -133,7 +136,10 @@ const account = http.createServer((req, res) => {
         { id: 'b', name: 'Kodecta team', url: 'https://team.example.com/', status: 'starting', kind: 'shared' },
       ] })
     case '/app/v1/web-session':
-      return json(200, { url: `${base}/consume`, headers: { 'Mobius-Web-Session-Code': 'handoff_1' } })
+      return read((body) => {
+        handoffs.push(JSON.parse(body).return_to)
+        json(200, { url: `${base}/consume`, headers: { 'Mobius-Web-Session-Code': 'handoff_1' } })
+      })
     case '/consume':
       results.handoffHeader = req.headers[HANDOFF] || null
       res.writeHead(302, { Location: workspaceUrl })
@@ -239,8 +245,8 @@ function clickPurple(kind) {
 
 let app
 let home
-function launch() {
-  app = spawn(APP, [], {
+function launch(...args) {
+  return spawn(APP, args, {
     env: {
       ...process.env,
       HOME: home,
@@ -268,7 +274,7 @@ async function main() {
   fs.copyFileSync(path.join(here, 'fake-browser.sh'), path.join(home, 'bin', 'xdg-open'))
   fs.chmodSync(path.join(home, 'bin', 'xdg-open'), 0o755)
 
-  launch()
+  app = launch()
   await wait(4000)
   shot('01-start')
 
@@ -324,10 +330,26 @@ async function main() {
   const listed = seen.filter((item) => item === 'GET /api/app/v1/workspaces').length
   app.kill('SIGTERM')
   await wait(1500)
-  launch()
+  app = launch()
   await until('the relaunch to list workspaces', () => seen.filter((item) => item === 'GET /api/app/v1/workspaces').length > listed)
   await wait(2000)
   shot('09-relaunched')
+
+  // As mobius.you's "Open in the desktop app" does: to the running copy, then to none.
+  const storePage = `${workspaceUrl}shell/?app=store&intent=app%3Apages`
+  handoffs.length = 0
+  launch('you.mobius.desktop://store/pages')
+  await until('the shared app in the running copy', () => handoffs.includes(storePage))
+  await wait(2000)
+  shot('10-shared-app')
+  app.kill('SIGTERM')
+  await wait(1500)
+  handoffs.length = 0
+  app = launch('you.mobius.desktop://store/pages')
+  await until('the shared app as the app starts', () => handoffs.includes(storePage))
+  await wait(2000)
+  // Straight to the shared app, not to the last workspace first.
+  results.sharedAppHandoffs = [...handoffs]
   app.kill('SIGTERM')
 
   results.reports = reports
@@ -355,6 +377,7 @@ async function main() {
     signOutFromWorkspace: results.revoked === 'tok_e2e' && reports.signOut !== false,
     googleThroughBrowserAndLink: saw('token code_2'),
     staysSignedInAfterRelaunch: true,
+    sharedAppAtStart: results.sharedAppHandoffs.length === 1,
   }
   console.log(JSON.stringify(results, null, 2))
   const failed = Object.entries(results.checks).filter(([, ok]) => !ok)

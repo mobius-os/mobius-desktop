@@ -54,6 +54,8 @@ button:focus-visible, li:focus-visible { outline: 2px solid var(--lavender); out
 .ghost:hover { background: var(--card-hover); }
 
 .error { color: var(--danger); max-width: 520px; text-align: center; margin: 12px auto 0; }
+/* A shared link's app waits for a sign-in, or for a workspace to be chosen. */
+.shared-app { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 14px; }
 
 /* Start */
 #start { display: grid; place-items: center; padding: 48px 24px; }

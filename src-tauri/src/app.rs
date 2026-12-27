@@ -61,6 +61,9 @@ pub struct LauncherState {
     pub error_message: Option<String>,
     pub account: Option<Account>,
     pub workspaces: Vec<Workspace>,
+    /// The App Store listing of a shared link that waits for a workspace:
+    /// the next one opened starts on it.
+    pub shared_app: Option<String>,
     /// Whether this computer can host workspaces (local/mod.rs).
     pub local_available: bool,
     /// Where it could once WSL is added (Windows): how far adding it from
@@ -177,6 +180,19 @@ impl Inner {
         Ok(self.current.replace(current))
     }
 
+    /// The page the workspace at `url` opens on: the waiting shared app's, now
+    /// delivered, or its own. Apps are installed by a workspace's owner, so one
+    /// someone else shared opens as usual and the app waits on.
+    fn first_page(&mut self, url: &str) -> String {
+        if self.state.workspaces.iter().any(|item| item.url == url && item.kind == "shared") {
+            return url.to_string();
+        }
+        match self.state.shared_app.take() {
+            Some(listing) => account::store_page(url, &listing),
+            None => url.to_string(),
+        }
+    }
+
     /// Signs out in one step: forgets the account, moves the session on (so
     /// nothing begun in it shows, saves or hands over anything later) and
     /// takes the shown workspace for the caller to close. One step under one
@@ -281,10 +297,14 @@ pub fn start(app: &AppHandle) {
     };
     create_window(app);
     menu::rebuild(app);
+    for link in links {
+        receive_link(app, link);
+    }
     let last: Option<String> = {
         let desktop = desktop(app);
         let inner = desktop.lock();
-        if inner.state.screen == "workspaces" {
+        // Opened with a shared app's link: the app chooses the workspace.
+        if inner.state.screen == "workspaces" && inner.state.shared_app.is_none() {
             inner.store.get("lastWorkspace")
         } else {
             None
@@ -302,9 +322,6 @@ pub fn start(app: &AppHandle) {
         local::spawn_refresh(app);
     }
     publish(app);
-    for link in links {
-        receive_link(app, link);
-    }
 }
 
 // ---- window ----
@@ -521,7 +538,7 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     };
     // Only now does the open replace the shown workspace, and only if no newer
     // open, the workspace list or Sign out came while it waited.
-    let (replaced, name) = {
+    let (replaced, name, page) = {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
         let name = inner
@@ -534,7 +551,7 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
                 Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
             });
         match inner.claim_open(id, epoch, Current { origin: origin.clone(), label: label.clone() }) {
-            Ok(replaced) => (replaced, name),
+            Ok(replaced) => (replaced, name, inner.first_page(&url)),
             Err(()) => return,
         }
     };
@@ -593,10 +610,10 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
     drop(held);
 
     if hosted_here.is_some() {
-        return load_if_still_open(app, &view, &label, epoch, url, BTreeMap::new());
+        return load_if_still_open(app, &view, &label, epoch, page, BTreeMap::new());
     }
     let account = desktop(app).account.clone();
-    let first = match account.web_session(&token, &url).await {
+    let first = match account.web_session(&token, &page).await {
         Ok(session) => session,
         Err(AccountError::Unauthorized) => {
             if is_current(app, &label) {
@@ -605,7 +622,7 @@ pub async fn open_workspace(app: &AppHandle, url: String, ticket: Option<local::
             return;
         }
         // Without a hand-off the workspace still opens; it asks to sign in itself.
-        Err(_) => account::WebSession { url: url.clone(), headers: BTreeMap::new() },
+        Err(_) => account::WebSession { url: page, headers: BTreeMap::new() },
     };
     load_if_still_open(app, &view, &label, epoch, first.url, first.headers);
 }
@@ -809,6 +826,35 @@ pub fn show_workspace_list(app: &AppHandle) {
     // reflects the current setup state (no retired code, Open can recover). The
     // launcher refreshes this on focus; reaching the list from the menu didn't.
     local::spawn_refresh(app);
+}
+
+/// Opens the shared app that waits, on its App Store page: in your workspace
+/// if exactly one is running, else in the one you choose from the list. Signed
+/// out, it waits for the sign-in.
+async fn open_shared_app(app: &AppHandle) {
+    show_window(app);
+    publish(app);
+    if desktop(app).lock().state.screen != "workspaces" {
+        return;
+    }
+    refresh_workspaces(app).await;
+    local::refresh(app).await;
+    let hosted_here: Vec<_> = local::views(app).into_iter().filter(|item| item.status == "running").collect();
+    let own: Vec<_> = {
+        let desktop = desktop(app);
+        let inner = desktop.lock();
+        // Signed out, or a workspace was opened on it, meanwhile.
+        if inner.state.screen != "workspaces" || inner.state.shared_app.is_none() {
+            return;
+        }
+        let own = |item: &&Workspace| item.kind != "shared" && item.status == "running";
+        inner.state.workspaces.iter().filter(own).map(|item| item.url.clone()).collect()
+    };
+    match (own.as_slice(), hosted_here.as_slice()) {
+        ([url], []) => open_workspace(app, url.clone(), None, None).await,
+        ([], [item]) => local::open(app, &item.id),
+        _ => show_workspace_list(app),
+    }
 }
 
 pub fn spawn_refresh(app: &AppHandle) {
@@ -1065,6 +1111,7 @@ fn sign_in_ended(app: &AppHandle, error: Option<&'static str>) {
 /// A sign-in answer: from the app's own window, the Mac's sheet, or the
 /// computer handing the app its link (after Google in the browser).
 pub fn receive_link(app: &AppHandle, link: String) {
+    let shared_app = account::store_listing(&link);
     {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
@@ -1072,8 +1119,15 @@ pub fn receive_link(app: &AppHandle, link: String) {
             inner.pending_links.push(link);
             return;
         }
+        if shared_app.is_some() {
+            inner.state.shared_app = shared_app.clone();
+        }
     }
     let app = app.clone();
+    if shared_app.is_some() {
+        tauri::async_runtime::spawn(async move { open_shared_app(&app).await });
+        return;
+    }
     tauri::async_runtime::spawn(async move { finish_sign_in(&app, link).await });
 }
 
@@ -1130,7 +1184,11 @@ async fn finish_sign_in(app: &AppHandle, link: String) {
         Ok(()) => {
             publish(app);
             menu::rebuild(app);
-            refresh_workspaces(app).await;
+            if desktop(app).lock().state.shared_app.is_some() {
+                open_shared_app(app).await;
+            } else {
+                refresh_workspaces(app).await;
+            }
         }
         Err(error) => {
             {
@@ -1157,6 +1215,8 @@ pub async fn sign_out(app: &AppHandle) {
             let _ = account.revoke(&token).await;
         });
     }
+    // Whoever signs in next didn't open the shared link.
+    desktop(app).lock().state.shared_app = None;
     signed_out(app, None);
     // Every view of the app shares one store of web data (the sign-in window's is in memory).
     if let Some(launcher) = app.get_webview(LAUNCHER) {
@@ -1171,7 +1231,8 @@ pub fn signed_out(app: &AppHandle, reason: Option<&'static str>) {
     {
         let desktop = desktop(app);
         let mut inner = desktop.lock();
-        inner.state = LauncherState { screen: "start", error: reason, ..Default::default() };
+        let shared_app = inner.state.shared_app.take();
+        inner.state = LauncherState { screen: "start", error: reason, shared_app, ..Default::default() };
     }
     publish(app);
     menu::rebuild(app);
@@ -1250,6 +1311,25 @@ mod tests {
         let pkce = account::new_pkce();
         inner.start_attempt(pkce.clone());
         pkce
+    }
+
+    #[test]
+    fn a_shared_app_opens_in_the_next_workspace_of_your_own_once() {
+        let mut inner = inner();
+        let workspace = |url: &str, kind: &str| Workspace {
+            id: url.into(),
+            name: "Möbius".into(),
+            url: url.into(),
+            status: "running".into(),
+            kind: kind.into(),
+        };
+        let (own, shared) = ("https://own.example/", "https://shared.example/");
+        inner.state.workspaces = vec![workspace(own, "owned"), workspace(shared, "shared")];
+        assert_eq!(inner.first_page(own), own);
+        inner.state.shared_app = Some("pages".into());
+        assert_eq!(inner.first_page(shared), shared);
+        assert_eq!(inner.first_page(own), "https://own.example/shell/?app=store&intent=app%3Apages");
+        assert_eq!(inner.first_page(own), own);
     }
 
     #[test]

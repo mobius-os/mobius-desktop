@@ -125,6 +125,31 @@ pub fn parse_callback(link: &str, expected_state: &str) -> Result<String, Accoun
     param("code").filter(|code| !code.is_empty()).ok_or(AccountError::Invalid)
 }
 
+/// The App Store listing named by a mobius.you shared link's "Open in the
+/// desktop app" (`you.mobius.desktop://store/<listing>`), or None for any
+/// other link. Any page can open such a link, so only a listing's id passes.
+pub fn store_listing(link: &str) -> Option<String> {
+    let url = Url::parse(link).ok()?;
+    if url.scheme() != AUTH_CALLBACK_SCHEME || url.host_str() != Some("store") {
+        return None;
+    }
+    let listing = url.path().strip_prefix('/')?;
+    let id = listing.strip_prefix("community:").unwrap_or(listing);
+    let valid = id.len() <= 100
+        && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    valid.then(|| listing.to_string())
+}
+
+/// The listing's App Store page in a workspace.
+pub fn store_page(workspace_url: &str, listing: &str) -> String {
+    let Ok(mut url) = Url::parse(workspace_url).and_then(|url| url.join("/shell/")) else {
+        return workspace_url.to_string();
+    };
+    url.query_pairs_mut().append_pair("app", "store").append_pair("intent", &format!("app:{listing}"));
+    url.into()
+}
+
 /// `https://host[:port]` of a workspace address, or None when it isn't https.
 pub fn workspace_origin(url: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
@@ -354,6 +379,26 @@ mod tests {
             parse_callback("you.mobius.desktop://auth/callback?error=server_error&state=s", "s"),
             Err(AccountError::Server { code: "server_error".into(), message: None })
         );
+    }
+
+    #[test]
+    fn a_shared_app_link_names_a_listing_and_nothing_else() {
+        let listing = |id: &str| store_listing(&format!("you.mobius.desktop://store/{id}"));
+        assert_eq!(listing("community:app_49ad11").as_deref(), Some("community:app_49ad11"));
+        assert_eq!(listing("pages").as_deref(), Some("pages"));
+        for id in ["", "community:", "other:app_1", "-a", "a/b", "a%26app%3D2", "Pages", &"a".repeat(101)] {
+            assert_eq!(listing(id), None, "{id}");
+        }
+        assert_eq!(store_listing("you.mobius.desktop://auth/callback?code=c&state=s"), None);
+        assert_eq!(store_listing("https://store/pages"), None);
+    }
+
+    #[test]
+    fn a_shared_app_opens_on_its_store_page() {
+        let page = "/shell/?app=store&intent=app%3Acommunity%3Aapp_1";
+        assert_eq!(store_page("https://sam.example/", "community:app_1"), format!("https://sam.example{page}"));
+        assert_eq!(store_page("https://sam.example/x?y=1", "community:app_1"), format!("https://sam.example{page}"));
+        assert_eq!(store_page("http://127.0.0.1:47001/", "community:app_1"), format!("http://127.0.0.1:47001{page}"));
     }
 
     #[test]

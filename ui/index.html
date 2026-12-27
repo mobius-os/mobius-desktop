@@ -13,6 +13,7 @@
       <p class="tagline">Möbius · A self-hosted AI workspace</p>
       <h1>Your apps and AI agents. <span class="highlight">One workspace.</span></h1>
       <p class="description">Möbius brings chat, AI agents, and the apps they build into one workspace. Ask for a habit tracker, a news brief, or a tool for your project. Use the result beside the conversation, keep its source, and open the same workspace on your phone.</p>
+      <p id="start-shared-app" class="shared-app" hidden>Sign in to open the app you were sent.</p>
       <button id="sign-in" class="primary" type="button">Sign in with Möbius</button>
       <p id="waiting" class="waiting" hidden><span id="waiting-text">Finish signing in in the Möbius window.</span> <button id="cancel" class="link" type="button">Cancel</button></p>
       <button id="other-account" class="link" type="button">Use a different account</button>
@@ -34,6 +35,7 @@
         <button id="sign-out" class="ghost" type="button">Sign out</button>
       </div>
     </header>
+    <p id="shared-app" class="shared-app" role="status" hidden>Choose where to open the app you were sent.</p>
     <p id="list-error" class="error" role="alert" hidden></p>
     <div id="loading" class="loading" hidden>Loading your workspaces…</div>
     <div id="empty" class="empty" hidden>
