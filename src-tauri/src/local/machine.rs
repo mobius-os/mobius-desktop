@@ -6,8 +6,9 @@ use std::net::{Ipv4Addr, TcpListener};
 
 use serde::{Deserialize, Serialize};
 
-/// The Möbius image a new workspace starts from. Updates replace it later.
-pub const MOBIUS_IMAGE: &str = "ghcr.io/mobius-os/mobius:main";
+/// The Möbius image a new workspace starts from: the newest Stable release,
+/// which a new workspace then follows. Updates replace it later.
+pub const MOBIUS_IMAGE: &str = "ghcr.io/mobius-os/mobius:stable";
 /// The reviewed Möbius commit whose desktop layout (deploy/desktop/compose.yml)
 /// a workspace runs, and whose update helper it installs: mobius-os/mobius#2601
 /// as merged. Official images are amd64-only for now: that layout asks for
