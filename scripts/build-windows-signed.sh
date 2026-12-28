@@ -19,7 +19,9 @@ command -v llvm-rc >/dev/null || PATH="$(brew --prefix llvm)/bin:$PATH"
 for TOOL in jsign makensis osslsigncode llvm-rc lld-link cargo-xwin rustup npm; do
   command -v "$TOOL" >/dev/null || fail "$TOOL is missing; see Sign the Windows installer in README.md"
 done
-[ -z "$(git status --porcelain)" ] || fail "there are uncommitted changes; sign only what's in Git"
+# Asks for untracked files by name, because Git's settings can hide them.
+CHANGES=$(git status --porcelain --untracked-files=normal) || fail "Git can't say whether this is a clean commit"
+[ -z "$CHANGES" ] || fail "there are uncommitted changes; sign only what's in Git"
 
 # A bad login or certificate should show now, not after the whole build.
 TRIAL=$(mktemp -d)
