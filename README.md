@@ -220,10 +220,11 @@ plan. With one, name it in the workflow's job (`environment: <name>`) and add th
 
 ## Sign the Linux checksums
 
-Each release's Linux installers come with `SHA256SUMS`, their checksums, and
-`SHA256SUMS.asc`, its GPG signature. Once, make the release key (`gpg --full-generate-key`),
-back it up, and publish its public half (`gpg --armor --export <fingerprint>`) and
-fingerprint on mobius.you. Use the same key for every release.
+From the first signed release on, each release's Linux installers come with `SHA256SUMS`,
+their checksums, and `SHA256SUMS.asc`, its GPG signature. Once, make the release key
+(`gpg --full-generate-key`), back it up, and publish its public half
+(`gpg --armor --export <fingerprint>`) and fingerprint on mobius.you. Use the same key for
+every release.
 
 For a release, put its .deb and .AppImage in one folder, with the names they're published
 under, then:
