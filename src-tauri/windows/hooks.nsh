@@ -14,6 +14,7 @@
 !define MOBIUS_PRODUCTNAME "Möbius"
 !define MOBIUS_PRODUCTKEY "Software\Möbius\${MOBIUS_PRODUCTNAME}"
 !define MOBIUS_OLD_PRODUCTKEY "Software\Kodecta\${MOBIUS_PRODUCTNAME}"
+!define MOBIUS_SCRIPTS "${__FILEDIR__}/../../scripts"
 
 Var MobiusOldInstallDir
 Var MobiusDefaultInstallDir
@@ -60,4 +61,10 @@ FunctionEnd
   !endif
   DeleteRegKey SHCTX "${MOBIUS_OLD_PRODUCTKEY}"
   DeleteRegKey /ifempty SHCTX "Software\Kodecta"
+
+  ; Tauri's own !uninstfinalize signs the uninstaller, but NSIS ignores it when
+  ; that fails. This one runs after it and stops the build ("= 0").
+  !if "${UNINSTALLERSIGNCOMMAND}" != ""
+    !uninstfinalize 'sh "${MOBIUS_SCRIPTS}/check-windows-signing.sh" "%1"' = 0
+  !endif
 !macroend

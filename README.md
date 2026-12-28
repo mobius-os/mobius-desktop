@@ -148,7 +148,8 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
   `linux` device (mobius-os/mobius.you#257).
 - Unsigned builds: the Mac app is ad-hoc signed until it's released with a Developer ID (see
-  Sign the Mac app), the Windows installer is unsigned.
+  Sign the Mac app), the Windows installer is unsigned until it's released with a
+  code-signing certificate (see Sign the Windows installer).
 - No desktop notifications yet: the shell's web push doesn't work in an embedded web engine.
 - Dictation is Mac only. On Linux the keychain is the Secret Service (GNOME Keyring,
   KWallet); without one the app can't keep you signed in.
@@ -237,3 +238,39 @@ compared with the published one:
 
     gpg --verify SHA256SUMS.asc SHA256SUMS
     sha256sum --ignore-missing -c SHA256SUMS
+
+## Sign the Windows installer
+
+Windows shows who published a program only when it's signed. SmartScreen can still warn
+until enough people have installed the app. The installer is signed with a **Certum Standard
+Code Signing in the Cloud** certificate, on a Mac of the person it's issued to: Certum
+doesn't let them give the signing key to anyone else, so nobody else signs, and GitHub
+Actions doesn't either.
+
+Once, on that Mac:
+
+1. Install the tools. Besides [Tauri's prerequisites](https://tauri.app/start/prerequisites/)
+   and Node:
+
+       brew install jsign makensis osslsigncode llvm lld
+       cargo install --locked cargo-xwin
+
+   jsign must be 7.7 or later, the first with Certum's cloud.
+2. Save the Certum login in the keychain:
+
+       security add-generic-password -U -a certum -s mobius-windows-signing -w
+
+   It asks for the login twice and doesn't show it. Enter `<email>|<setup code>`: the email
+   of the Certum account, and the `secret` in the `otpauth://` link inside the QR code that
+   sets up the SimplySign app.
+3. Try it on a copy of any installer, and look at Properties → Digital Signatures on Windows:
+
+       sh scripts/sign-windows.sh <copy of an installer>
+
+For each release, with the release's commit checked out:
+
+    sh scripts/build-windows-signed.sh
+
+It tries the login, builds, signs the app, the uninstaller and the installer, stops if any
+of that fails, and says where the installer is. Before publishing it, install it on
+Windows, upgrade from the previous version, and uninstall.
