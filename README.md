@@ -217,3 +217,22 @@ plan. With one, name it in the workflow's job (`environment: <name>`) and add th
   (`base64 -i certificate.p12`), and `APPLE_CERTIFICATE_PASSWORD`, the .p12's password.
 - `APPLE_SIGNING_IDENTITY`: the certificate's full name, as above.
 - `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key ID) and `APPLE_API_KEY_P8` (the .p8's text).
+
+## Sign the Linux checksums
+
+Each release's Linux installers come with `SHA256SUMS`, their checksums, and
+`SHA256SUMS.asc`, its GPG signature. Once, make the release key (`gpg --full-generate-key`),
+back it up, and publish its public half (`gpg --armor --export <fingerprint>`) and
+fingerprint on mobius.you. Use the same key for every release.
+
+For a release, put its .deb and .AppImage in one folder, with the names they're published
+under, then:
+
+    GPG_KEY=<fingerprint> sh scripts/sign-checksums.sh <folder>
+    gh release upload v<version> <folder>/SHA256SUMS <folder>/SHA256SUMS.asc
+
+To check a download, with the public key imported (`gpg --import`) and its fingerprint
+compared with the published one:
+
+    gpg --verify SHA256SUMS.asc SHA256SUMS
+    sha256sum --ignore-missing -c SHA256SUMS
