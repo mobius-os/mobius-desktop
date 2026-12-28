@@ -1201,7 +1201,7 @@ async fn look(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn refresh(app: &AppHandle) {
+pub async fn refresh(app: &AppHandle) {
     if !hosting(app).available() {
         return;
     }

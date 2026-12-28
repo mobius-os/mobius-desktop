@@ -1,3 +1,4 @@
+// The start screen's note about a shared app shows only when it waits for you.
 // The workspace list keeps a press on a row's button through state updates;
 // Windows without WSL working is walked through setting it up (check this PC,
 // choose a drive, install or finish, restart; or remove and start over);
@@ -526,6 +527,25 @@ try {
     await refresh({ freeGib: 9, enough: false })
     check(`${picker} moves the focus to the chosen drive once the focused one has no room`,
       await nameOf('document.activeElement'), 'D:')
+  }
+
+  // The note about a shared link's app that waits for a workspace.
+  const waiting = { ...state(0), local: [], localAvailable: false, sharedApp: 'pages', sharedAppAsks: true }
+  const own = { id: 'o', name: 'Home', url: 'https://home.example/', status: 'running', kind: 'owned' }
+  const theirs = { ...own, id: 't', name: 'Team', kind: 'shared' }
+  const choose = 'Choose where to open the app you were sent.'
+  const needsOwn = 'The app you were sent needs a workspace of your own.'
+  for (const [name, change, expected] of [
+    ['Asks where to open a shared app', { workspaces: [own, theirs] }, choose],
+    ['Says a shared app needs a workspace of your own', { workspaces: [theirs] }, needsOwn],
+    ['Says so with no workspaces at all', {}, needsOwn],
+    ['Says nothing before the app has looked', { workspaces: [own], sharedAppAsks: false }, null],
+    ['Says nothing while the list loads', { busy: true }, null],
+    ['Says nothing when the list failed to load', { error: 'network' }, null],
+    ['Says nothing without a shared app', { workspaces: [own], sharedApp: null }, null],
+  ]) {
+    await load(1000, { ...waiting, ...change })
+    check(name, await run(`(() => { const note = document.getElementById('shared-app'); return note.hidden ? null : note.textContent })()`), expected)
   }
 } finally {
   socket.close()
