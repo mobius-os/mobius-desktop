@@ -61,7 +61,13 @@ gh auth status --hostname github.com >/dev/null 2>&1 ||
 gh auth setup-git --hostname github.com
 gh repo view "$REPO" --json name >/dev/null ||
   fail "your GitHub account can't open $REPO; ask the developer for read access"
-[ -d "$CODE" ] || gh repo clone "$REPO" "$CODE"
+if [ -d "$CODE" ]; then
+  # The scripts used below come from here, so a repeat has to get their fixes.
+  git -C "$CODE" switch -q main && git -C "$CODE" pull -q --ff-only ||
+    fail "couldn't update $CODE; ask the developer"
+else
+  gh repo clone "$REPO" "$CODE"
+fi
 
 if [ -n "$QR" ]; then
   step "Saving the Certum login"

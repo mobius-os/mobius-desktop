@@ -257,7 +257,8 @@ installs the tools, clones this repository to `~/mobius-desktop-app`, and saves 
 login in the keychain, as `<email>|<secret from the QR code>` under
 `mobius-windows-signing`. Then it signs a copy of the latest installer and leaves it on the
 desktop as `mobius-signing-test.exe`. Look at that file's Properties → Digital Signatures on
-Windows, and don't publish it.
+Windows, and don't publish it. Running setup again updates `~/mobius-desktop-app` to the
+latest `main`.
 
 For each release, with the release's commit checked out:
 

@@ -8,6 +8,8 @@ set -eu
 cd "$(dirname "$0")/.."
 TARGET=x86_64-pc-windows-msvc
 OUT=src-tauri/target/$TARGET/release/bundle/nsis
+# As in setup-windows-signing.sh: Terminal may not find Homebrew and Rust itself.
+PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
 fail() {
   echo "build-windows-signed: $1" >&2
