@@ -111,6 +111,30 @@ pub fn popup_navigation_allowed(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") || url.as_str() == "about:blank"
 }
 
+/// A provider's sign-in that a workspace's blank pop-up is sent to, and that
+/// must run in the computer's browser: it refuses, or breaks in, an app's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserSignIn {
+    /// Ends with a code to paste in the workspace, which no longer needs the pop-up.
+    Claude,
+    /// Comes back to the workspace's server. Its page takes a closed pop-up
+    /// for a cancelled sign-in, so the pop-up stays.
+    Google,
+}
+
+/// Only sign-ins whose address carries all they need: the browser has none of
+/// the app's cookies. Railway's starts on mobius.you, signed in here, so it stays.
+pub fn browser_sign_in(url: &Url) -> Option<BrowserSignIn> {
+    if url.scheme() != "https" {
+        return None;
+    }
+    match url.host_str()? {
+        "claude.com" | "claude.ai" => Some(BrowserSignIn::Claude),
+        "accounts.google.com" => Some(BrowserSignIn::Google),
+        _ => None,
+    }
+}
+
 /// A navigation of the app's own sign-in window:
 /// - `Callback`: the sign-in's answer (the app's own return link);
 /// - `Browser`:  Google's sign-in, which refuses to run inside apps;
@@ -181,6 +205,26 @@ mod tests {
         assert_eq!(popup_target(&url("file:///tmp/x"), WS), Target::Block);
         assert!(popup_navigation_allowed(&url("https://accounts.google.com/o/oauth2")));
         assert!(!popup_navigation_allowed(&url("file:///tmp/x")));
+    }
+
+    #[test]
+    fn popups_send_claude_and_google_sign_ins_to_the_browser() {
+        let claude = Some(BrowserSignIn::Claude);
+        assert_eq!(browser_sign_in(&url("https://claude.com/cai/oauth/authorize?code=true")), claude);
+        assert_eq!(browser_sign_in(&url("https://claude.ai/oauth/authorize?code=true")), claude);
+        assert_eq!(
+            browser_sign_in(&url("https://accounts.google.com/o/oauth2/v2/auth?client_id=x")),
+            Some(BrowserSignIn::Google)
+        );
+        for stays in [
+            "https://www.mobius.you/railway/connect?popup=1",
+            "https://sam.mobius.you/api/connectors/oauth/callback?code=c",
+            "https://claude.com.example.com/cai/oauth/authorize",
+            "http://claude.com/cai/oauth/authorize",
+            "about:blank",
+        ] {
+            assert_eq!(browser_sign_in(&url(stays)), None, "{stays}");
+        }
     }
 
     #[test]

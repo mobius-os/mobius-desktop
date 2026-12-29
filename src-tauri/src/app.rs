@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, MutexGuard,
     },
 };
@@ -27,7 +27,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::{
     account::{self, Account, AccountError, AccountService, Pkce, Workspace, AUTH_CALLBACK_SCHEME},
-    links::{self, Target},
+    links::{self, BrowserSignIn, Target},
     local, menu, native, platform,
     store::{Keychain, Store},
 };
@@ -770,15 +770,37 @@ fn workspace_permission_rule(origin: &str) -> platform::Allow {
 
 /// A window the workspace opens: integrations open a blank one, then send it
 /// to a provider's sign-in, which comes back to the page that opened it.
+/// Claude's and Google's continue in the computer's browser instead.
 fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> NewWindowResponse<tauri::Wry> {
     let label = format!("popup-{}", next_id());
     let opener = app.clone();
+    let (navigate_app, navigate_label) = (app.clone(), label.clone());
+    let left_blank = AtomicBool::new(false);
     let blank = Url::parse("about:blank").expect("about:blank");
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
         .title("Möbius")
         .inner_size(520.0, 720.0)
         .window_features(features)
-        .on_navigation(links::popup_navigation_allowed)
+        .on_navigation(move |url| {
+            if !links::popup_navigation_allowed(url) {
+                return false;
+            }
+            if url.as_str() == "about:blank" {
+                return true;
+            }
+            // Only from the blank page: a sign-in already under way here keeps
+            // its cookies here, and a frame of its page may show Google's too.
+            if !left_blank.load(Ordering::Relaxed) {
+                if let Some(provider) = links::browser_sign_in(url) {
+                    let (app, label, url) = (navigate_app.clone(), navigate_label.clone(), url.clone());
+                    // Acted on after this check returns, never inside it.
+                    tauri::async_runtime::spawn(async move { continue_popup_in_browser(&app, &label, &url, provider) });
+                    return false;
+                }
+            }
+            left_blank.store(true, Ordering::Relaxed);
+            true
+        })
         // A pop-up shows a provider's sign-in, often another site than the
         // workspace's: it uses no camera, microphone or the like. Said here,
         // as on a Mac Tauri's engine grants them when nothing is said.
@@ -797,6 +819,20 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
         }
         Err(_) => NewWindowResponse::Deny,
     }
+}
+
+/// Opens a pop-up's sign-in in the computer's browser. Claude's pop-up closes,
+/// as the workspace itself asks for the code; any other, or one whose browser
+/// didn't open, says where to continue (popup-in-browser.js).
+fn continue_popup_in_browser(app: &AppHandle, label: &str, url: &Url, provider: BrowserSignIn) {
+    let opened = app.opener().open_url(url.as_str(), None::<&str>).is_ok();
+    let Some(popup) = app.get_webview_window(label) else { return };
+    if opened && provider == BrowserSignIn::Claude {
+        let _ = popup.close();
+        return;
+    }
+    let address = serde_json::to_string(url.as_str()).unwrap_or_else(|_| "null".into());
+    let _ = popup.eval(include_str!("popup-in-browser.js").replace("__URL__", &address));
 }
 
 pub fn close_workspace(app: &AppHandle) {
