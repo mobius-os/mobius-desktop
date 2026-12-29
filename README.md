@@ -247,25 +247,17 @@ Code Signing in the Cloud** certificate, on a Mac of the person it's issued to: 
 doesn't let them give the signing key to anyone else, so nobody else signs, and GitHub
 Actions doesn't either.
 
-Once, on that Mac:
+Once, on that Mac, with read access to this repository and a screenshot of the QR code that
+sets up the SimplySign app:
 
-1. Install the tools. Besides [Tauri's prerequisites](https://tauri.app/start/prerequisites/)
-   and Node:
+    sh setup-windows-signing.sh <screenshot of the QR code>
 
-       brew install jsign makensis osslsigncode llvm lld
-       cargo install --locked cargo-xwin
-
-   jsign must be 7.7 or later, the first with Certum's cloud.
-2. Save the Certum login in the keychain:
-
-       security add-generic-password -U -a certum -s mobius-windows-signing -w
-
-   It asks for the login twice and doesn't show it. Enter `<email>|<setup code>`: the email
-   of the Certum account, and the `secret` in the `otpauth://` link inside the QR code that
-   sets up the SimplySign app.
-3. Try it on a copy of any installer, and look at Properties → Digital Signatures on Windows:
-
-       sh scripts/sign-windows.sh <copy of an installer>
+Send them `scripts/setup-windows-signing.sh` on its own; it needs nothing else from here. It
+installs the tools, clones this repository to `~/mobius-desktop-app`, and saves the Certum
+login in the keychain, as `<email>|<secret from the QR code>` under
+`mobius-windows-signing`. Then it signs a copy of the latest installer and leaves it on the
+desktop as `mobius-signing-test.exe`. Look at that file's Properties → Digital Signatures on
+Windows, and don't publish it.
 
 For each release, with the release's commit checked out:
 
