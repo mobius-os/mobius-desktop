@@ -142,7 +142,7 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
   as `Mobius-m-<id>` in `wsl --list`. A process of the app's keeps a started one running,
   also after the app quits.
 
-## Limits (0.2.4)
+## Limits (0.2.5)
 
 - Signs in as the `mobius-desktop` client with its own return link
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or

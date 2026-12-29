@@ -40,7 +40,8 @@ esac
 # On a Mac the identity counts too: a release build must not reuse the ad-hoc
 # signed limactl of an earlier build, which Apple refuses to notarize.
 IDENTITY=${APPLE_SIGNING_IDENTITY:--}
-READY="$VERSION $PLATFORM"
+# So does this script: a change to what it ships must reach copies fetched before.
+READY="$VERSION $PLATFORM $(cksum < "$0")"
 if [ "$(uname -s)" = Darwin ]; then READY="$READY $IDENTITY"; fi
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$READY" ] && [ -x "$DEST/bin/limactl" ]; then
   exit 0
@@ -61,6 +62,9 @@ rm -rf "$DEST"
 mkdir -p "$DEST/bin" "$DEST/share"
 cp "$WORK/lima/bin/limactl" "$DEST/bin/limactl"
 cp -R "$WORK/lima/share/lima" "$DEST/share/lima"
+# The guest agent for macOS machines: the app only runs Linux ones, and Apple
+# refuses to notarize an app with this unsigned program in it.
+rm -f "$DEST"/share/lima/lima-guestagent.Darwin-*
 cp "$WORK/lima/share/doc/lima/LICENSE" "$DEST/LICENSE" 2>/dev/null || true
 
 if [ "$(uname -s)" = Darwin ]; then
