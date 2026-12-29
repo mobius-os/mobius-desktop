@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, MutexGuard,
     },
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,9 @@ const WORKSPACE_PERMISSIONS: [&str; 4] = [
     "allow-native-start-dictation",
     "allow-native-stop-dictation",
 ];
+
+/// How long a pop-up that is still blank stays hidden (`open_popup`).
+const POPUP_HIDDEN_FOR: Duration = Duration::from_secs(2);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -770,7 +774,8 @@ fn workspace_permission_rule(origin: &str) -> platform::Allow {
 
 /// A window the workspace opens: integrations open a blank one, then send it
 /// to a provider's sign-in, which comes back to the page that opened it.
-/// Claude's and Google's continue in the computer's browser instead.
+/// Claude's and Google's continue in the computer's browser instead. It stays
+/// hidden until it is known to be needed, so one that isn't never flashes up.
 fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> NewWindowResponse<tauri::Wry> {
     let label = format!("popup-{}", next_id());
     let opener = app.clone();
@@ -781,6 +786,7 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
         .title("Möbius")
         .inner_size(520.0, 720.0)
         .window_features(features)
+        .visible(false)
         .on_navigation(move |url| {
             if !links::popup_navigation_allowed(url) {
                 return false;
@@ -798,7 +804,10 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
                     return false;
                 }
             }
-            left_blank.store(true, Ordering::Relaxed);
+            if !left_blank.swap(true, Ordering::Relaxed) {
+                let (app, label) = (navigate_app.clone(), navigate_label.clone());
+                tauri::async_runtime::spawn(async move { show_popup(&app, &label) });
+            }
             true
         })
         // A pop-up shows a provider's sign-in, often another site than the
@@ -815,9 +824,32 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
         Ok(window) => {
             #[cfg(not(target_os = "macos"))]
             let _ = window.remove_menu();
+            let closing = window.clone();
+            platform::on_page_close(window.as_ref(), move || {
+                // After the page's own call returns, never inside it.
+                let window = closing.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = window.close();
+                });
+            });
+            // A page may also fill its blank window itself, or take long to send it on.
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(POPUP_HIDDEN_FOR).await;
+                show_popup(&app, &label);
+            });
             NewWindowResponse::Create { window }
         }
         Err(_) => NewWindowResponse::Deny,
+    }
+}
+
+/// Shows a pop-up that is still hidden; one already shown isn't raised again.
+fn show_popup(app: &AppHandle, label: &str) {
+    if let Some(popup) = app.get_webview_window(label) {
+        if !popup.is_visible().unwrap_or(false) {
+            let _ = popup.show();
+        }
     }
 }
 
@@ -825,14 +857,22 @@ fn open_popup(app: &AppHandle, features: tauri::webview::NewWindowFeatures) -> N
 /// as the workspace itself asks for the code; any other, or one whose browser
 /// didn't open, says where to continue (popup-in-browser.js).
 fn continue_popup_in_browser(app: &AppHandle, label: &str, url: &Url, provider: BrowserSignIn) {
-    let opened = app.opener().open_url(url.as_str(), None::<&str>).is_ok();
-    let Some(popup) = app.get_webview_window(label) else { return };
-    if opened && provider == BrowserSignIn::Claude {
-        let _ = popup.close();
+    let open = || app.opener().open_url(url.as_str(), None::<&str>).is_ok();
+    if provider == BrowserSignIn::Claude && open() {
+        if let Some(popup) = app.get_webview_window(label) {
+            let _ = popup.close();
+        }
         return;
     }
-    let address = serde_json::to_string(url.as_str()).unwrap_or_else(|_| "null".into());
-    let _ = popup.eval(include_str!("popup-in-browser.js").replace("__URL__", &address));
+    if let Some(popup) = app.get_webview_window(label) {
+        let address = serde_json::to_string(url.as_str()).unwrap_or_else(|_| "null".into());
+        let _ = popup.eval(include_str!("popup-in-browser.js").replace("__URL__", &address));
+    }
+    show_popup(app, label);
+    // Last, so the browser comes up in front of the pop-up.
+    if provider != BrowserSignIn::Claude {
+        open();
+    }
 }
 
 pub fn close_workspace(app: &AppHandle) {

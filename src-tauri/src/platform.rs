@@ -1,4 +1,4 @@
-//! Two things Tauri can't do for the app, asked of each computer's own web
+//! Things Tauri can't do for the app, asked of each computer's own web
 //! engine directly (WebKitGTK, WKWebView, WebView2), the way Tauri's engine
 //! (wry) does them itself:
 //! - a workspace's first page is mobius.you's sign-in hand-off, which reads a
@@ -7,7 +7,8 @@
 //! - on Linux and the Mac, a rule for the page itself that frames don't
 //!   trip ([`guard_main_frame`]; see links::NAVIGATIONS_INCLUDE_FRAMES);
 //! - deciding a web permission by who asks for it, which Tauri's permission
-//!   callback doesn't say ([`guard_permissions`]).
+//!   callback doesn't say ([`guard_permissions`]);
+//! - on the Mac, noticing that a page closed its own window ([`on_page_close`]).
 
 use std::collections::BTreeMap;
 
@@ -189,6 +190,39 @@ fn permissions(engine: tauri::webview::PlatformWebview, allow: Allow) {
         let mut token = 0;
         let _ = core.add_PermissionRequested(&handler, &mut token);
     }
+}
+
+/// Runs `closed` when the page of `view` closes its own window, which on a Mac
+/// nothing else acts on. Linux's and Windows' engines deal with it themselves.
+pub fn on_page_close(view: &Webview, closed: impl Fn() + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    let _ = view.with_webview(move |engine| page_close(engine, Box::new(closed)));
+    #[cfg(not(target_os = "macos"))]
+    let _ = (view, closed);
+}
+
+#[cfg(target_os = "macos")]
+type Closed = Box<dyn Fn() + Send + 'static>;
+
+#[cfg(target_os = "macos")]
+fn page_close(engine: tauri::webview::PlatformWebview, closed: Closed) {
+    use std::ffi::c_void;
+
+    type McgCall = extern "C" fn(context: *mut c_void);
+    extern "C" {
+        fn mcg_install(view: *mut c_void, closed: McgCall, release: McgCall, context: *mut c_void);
+    }
+    extern "C" fn page_closed(context: *mut c_void) {
+        // Safety: `context` is the Box made below, alive until `release_context`.
+        let closed = unsafe { &*(context as *const Closed) };
+        closed();
+    }
+    extern "C" fn release_context(context: *mut c_void) {
+        drop(unsafe { Box::from_raw(context as *mut Closed) });
+    }
+    let context = Box::into_raw(Box::new(closed)) as *mut c_void;
+    // Safety: Tauri hands over its live WKWebView, on the main thread.
+    unsafe { mcg_install(engine.inner(), page_closed, release_context, context) };
 }
 
 pub fn load_with_headers(view: &Webview, url: String, headers: BTreeMap<String, String>) {
