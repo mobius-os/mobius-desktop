@@ -145,14 +145,14 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
   as `Mobius-m-<id>` in `wsl --list`. A process of the app's keeps a started one running,
   also after the app quits.
 
-## Limits (0.2.5)
+## Limits (1.0.0)
 
 - Signs in as the `mobius-desktop` client with its own return link
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
   `linux` device (mobius-os/mobius.you#257).
-- Unsigned builds: the Mac app is ad-hoc signed until it's released with a Developer ID (see
-  Sign the Mac app), the Windows installer is unsigned until it's released with a
-  code-signing certificate (see Sign the Windows installer).
+- The Mac app is signed and notarized from 1.0.0 on (see Sign the Mac app). The Windows
+  installer is unsigned until it's released with a code-signing certificate (see Sign the
+  Windows installer).
 - No desktop notifications yet: the shell's web push doesn't work in an embedded web engine.
 - Dictation is Mac only. On Linux the keychain is the Secret Service (GNOME Keyring,
   KWallet); without one the app can't keep you signed in.
