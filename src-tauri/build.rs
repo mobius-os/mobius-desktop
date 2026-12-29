@@ -1,5 +1,5 @@
 fn main() {
-    // The Mac's sign-in sheet, dictation, page navigation and permission guards are small
+    // The Mac's sign-in sheet, dictation, page navigation, permission and close guards are small
     // Objective-C files with a plain C interface (src/mac/*.m).
     // They need Apple's SDK, so they build on a Mac only; elsewhere (checking
     // the Mac code from Linux) they're left out and the app wouldn't link.
@@ -13,6 +13,7 @@ fn main() {
             .file("src/mac/dictation.m")
             .file("src/mac/navigation_guard.m")
             .file("src/mac/permission_guard.m")
+            .file("src/mac/close_guard.m")
             .flag("-fobjc-arc")
             .flag("-fmodules");
         build.compile("mobius_mac");

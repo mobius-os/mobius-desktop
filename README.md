@@ -35,11 +35,14 @@ Windows) instead of shipping Chromium.
   workspace's first page carries mobius.you's one-time sign-in code in a request header,
   and on Mac and Linux the "stay on the workspace" rule is applied to the page itself, not
   to the sites it embeds in frames.
+- A workspace's pop-ups open in a small window of the app, except Claude's and Google's
+  sign-ins, which continue in the computer's browser (`links.rs` `browser_sign_in`,
+  `popup-in-browser.js`).
 - `workspace-bridge.js`: `window.MobiusNative` for the Möbius shell (sign out, Mac dictation),
   only in the workspace's own top-level page; only that workspace's address may call it.
 - `src/mac/*.m`: the Mac's sign-in sheet (ASWebAuthenticationSession), dictation
-  (SFSpeechRecognizer) and the page navigation guard, small Objective-C files with a plain C
-  interface, compiled by `build.rs` on a Mac.
+  (SFSpeechRecognizer) and the guards on page navigation, permissions and closing, small
+  Objective-C files with a plain C interface, compiled by `build.rs` on a Mac.
 
 ## Workspaces on this computer (Apple silicon Macs on macOS 13 or later, Windows with WSL, and Intel or AMD Linux PCs)
 
