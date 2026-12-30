@@ -258,7 +258,7 @@ sets up the SimplySign app:
 Send them `scripts/setup-windows-signing.sh` on its own; it needs nothing else from here. It
 installs the tools, clones this repository to `~/mobius-desktop-app`, and saves the Certum
 login in the keychain, as `<email>|<secret from the QR code>` under
-`mobius-windows-signing`. Then it signs a copy of the latest installer and leaves it on the
+`mobius-windows-signing`. Then it signs a copy of the 0.2.4 installer and leaves it on the
 desktop as `mobius-signing-test.exe`. Look at that file's Properties → Digital Signatures on
 Windows, and don't publish it. Running setup again updates `~/mobius-desktop-app` to the
 latest `main`.

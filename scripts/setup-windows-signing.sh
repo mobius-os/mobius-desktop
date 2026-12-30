@@ -81,8 +81,9 @@ if [ -n "$QR" ]; then
 fi
 
 step "Signing a test file"
-# Signed elsewhere first, so an unsigned file never ends up on the desktop.
-gh release download --repo "$REPO" --pattern '*-setup.exe' --output "$WORK/test.exe"
+# 0.2.4, because the latest release may have no Windows installer. Signed elsewhere
+# first, so an unsigned file never ends up on the desktop.
+gh release download v0.2.4 --repo "$REPO" --pattern '*-setup.exe' --output "$WORK/test.exe"
 sh "$CODE/scripts/sign-windows.sh" "$WORK/test.exe" ||
   fail "Certum didn't sign the test file. Once it has issued the certificate, run this again with the screenshot and check the email you enter"
 sh "$CODE/scripts/check-windows-signing.sh" "$WORK/test.exe"
