@@ -151,8 +151,8 @@ layer, downloaded from Docker Hub on the first New workspace and checked against
   (`you.mobius.desktop://auth/callback`) and reports itself as a `macos`, `windows` or
   `linux` device (mobius-os/mobius.you#257).
 - The Mac app is signed and notarized from 1.0.0 on (see Sign the Mac app). The Windows
-  installer is unsigned until it's released with a code-signing certificate (see Sign the
-  Windows installer).
+  installer is signed from 1.0.0 on too, with BaseLoop LTD as its publisher (see Sign the
+  Windows installer). Windows installers up to 0.2.4 are unsigned.
 - No desktop notifications yet: the shell's web push doesn't work in an embedded web engine.
 - Dictation is Mac only. On Linux the keychain is the Secret Service (GNOME Keyring,
   KWallet); without one the app can't keep you signed in.
@@ -246,17 +246,17 @@ compared with the published one:
 
 Windows shows who published a program only when it's signed. SmartScreen can still warn
 until enough people have installed the app. The installer is signed with a **Certum Standard
-Code Signing in the Cloud** certificate, on a Mac of the person it's issued to: Certum
-doesn't let them give the signing key to anyone else, so nobody else signs, and GitHub
-Actions doesn't either.
+Code Signing in the Cloud** certificate issued to BaseLoop LTD, the publisher Windows shows.
+Certum lets only people the company authorizes use it, so it's signed on the Mac of one of
+them, and not in GitHub Actions.
 
 Once, on that Mac, with read access to this repository and a screenshot of the QR code that
 sets up the SimplySign app:
 
     sh setup-windows-signing.sh <screenshot of the QR code>
 
-Send them `scripts/setup-windows-signing.sh` on its own; it needs nothing else from here. It
-installs the tools, clones this repository to `~/mobius-desktop-app`, and saves the Certum
+Send whoever signs `scripts/setup-windows-signing.sh` on its own; it needs nothing else from
+here. It installs the tools, clones this repository to `~/mobius-desktop-app`, and saves the Certum
 login in the keychain, as `<email>|<secret from the QR code>` under
 `mobius-windows-signing`. Then it builds the latest release's signed installer and leaves it
 on the desktop. Running it again does the same for whatever release is then the latest.
