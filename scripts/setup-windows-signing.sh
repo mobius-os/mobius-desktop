@@ -11,7 +11,7 @@
 # shown and stays in this Mac's keychain, where sign-windows.sh reads it.
 set -eu
 
-REPO=mobius-os/mobius-desktop-app
+REPO=mobius-os/mobius-desktop
 CODE=$HOME/mobius-desktop-app
 # A new Rust or Homebrew is otherwise only found by the next Terminal window.
 PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
