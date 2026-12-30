@@ -1,7 +1,8 @@
 #!/bin/sh
-# Prepares the Mac of the person the Certum certificate is issued to: installs the
-# tools, downloads the app's code, saves the Certum login and signs a test file.
-# It needs nothing else from this repository, so it can be sent to them on its own.
+# Prepares the Mac of the person the Certum certificate is issued to, and builds the
+# latest release's signed Windows installer on it: installs the tools, downloads the
+# app's code, saves the Certum login, and runs build-windows-signed.sh. It needs
+# nothing else from this repository, so it can be sent to them on its own.
 # If it stops, run it again; it's safe to repeat.
 #
 #   sh setup-windows-signing.sh <screenshot of the SimplySign QR code>
@@ -12,7 +13,6 @@ set -eu
 
 REPO=mobius-os/mobius-desktop-app
 CODE=$HOME/mobius-desktop-app
-TEST_FILE=$HOME/Desktop/mobius-signing-test.exe
 # A new Rust or Homebrew is otherwise only found by the next Terminal window.
 PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
@@ -61,13 +61,10 @@ gh auth status --hostname github.com >/dev/null 2>&1 ||
 gh auth setup-git --hostname github.com
 gh repo view "$REPO" --json name >/dev/null ||
   fail "your GitHub account can't open $REPO; ask the developer for read access"
-if [ -d "$CODE" ]; then
-  # The scripts used below come from here, so a repeat has to get their fixes.
-  git -C "$CODE" switch -q main && git -C "$CODE" pull -q --ff-only ||
-    fail "couldn't update $CODE; ask the developer"
-else
-  gh repo clone "$REPO" "$CODE"
-fi
+[ -d "$CODE" ] || gh repo clone "$REPO" "$CODE"
+TAG=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
+git -C "$CODE" fetch -q --tags && git -C "$CODE" checkout -q "$TAG" ||
+  fail "couldn't switch $CODE to $TAG; ask the developer"
 
 if [ -n "$QR" ]; then
   step "Saving the Certum login"
@@ -80,22 +77,20 @@ if [ -n "$QR" ]; then
   [ "$(saved_login)" = "$EMAIL|$SECRET" ] || fail "the keychain didn't save the login"
 fi
 
-step "Signing a test file"
-# Signed elsewhere first, so an unsigned file never ends up on the desktop.
-gh release download --repo "$REPO" --pattern '*-setup.exe' --output "$WORK/test.exe"
-sh "$CODE/scripts/sign-windows.sh" "$WORK/test.exe" ||
-  fail "Certum didn't sign the test file. Once it has issued the certificate, run this again with the screenshot and check the email you enter"
-sh "$CODE/scripts/check-windows-signing.sh" "$WORK/test.exe"
-mv "$WORK/test.exe" "$TEST_FILE"
-
-step "Installing Rust, which builds the app (this can take a while)"
+step "Installing Rust, which builds the app"
 if ! command -v rustup >/dev/null; then
   curl -fsSL https://sh.rustup.rs -o "$WORK/rustup.sh"
   sh "$WORK/rustup.sh" -y
 fi
 cargo install --locked cargo-xwin
 
+step "Building and signing $TAG (this can take a while)"
+sh "$CODE/scripts/build-windows-signed.sh" ||
+  fail "$TAG isn't ready. If Certum refused the login, run this again with the screenshot and check the email you enter"
+INSTALLER=$HOME/Desktop/Mobius_${TAG#v}_x64-setup.exe
+cp "$CODE/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/"*-setup.exe "$INSTALLER"
+
 step "Done"
-echo "Send the developer the test file from your desktop: $(basename "$TEST_FILE")"
+echo "Send the developer the signed installer from your desktop: $(basename "$INSTALLER")"
 echo "Move the QR code screenshot to a password manager and delete it from this Mac."
 echo "Never send the QR code or your Certum login to anyone, including the developer."

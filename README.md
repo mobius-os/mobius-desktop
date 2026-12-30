@@ -258,15 +258,14 @@ sets up the SimplySign app:
 Send them `scripts/setup-windows-signing.sh` on its own; it needs nothing else from here. It
 installs the tools, clones this repository to `~/mobius-desktop-app`, and saves the Certum
 login in the keychain, as `<email>|<secret from the QR code>` under
-`mobius-windows-signing`. Then it signs a copy of the latest installer and leaves it on the
-desktop as `mobius-signing-test.exe`. Look at that file's Properties → Digital Signatures on
-Windows, and don't publish it. Running setup again updates `~/mobius-desktop-app` to the
-latest `main`.
+`mobius-windows-signing`. Then it builds the latest release's signed installer and leaves it
+on the desktop. Running it again does the same for whatever release is then the latest.
 
-For each release, with the release's commit checked out:
+To build another version on that Mac, with its commit checked out:
 
     sh scripts/build-windows-signed.sh
 
 It tries the login, builds, signs the app, the uninstaller and the installer, stops if any
-of that fails, and says where the installer is. Before publishing it, install it on
-Windows, upgrade from the previous version, and uninstall.
+of that fails, and says where the installer is. Before publishing any signed installer, look
+at its Properties → Digital Signatures on Windows, install it, upgrade from the previous
+version, and uninstall.
