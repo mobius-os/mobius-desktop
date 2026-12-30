@@ -1,18 +1,18 @@
 # Möbius desktop
 
-The screenshots are from the earlier Electron build; the Tauri app shows the same screens.
+The pictures show the app's own screens with example data.
 
-**Mac: the start screen.** What you see before signing in, with the button that signs you in with your mobius.you account.
+**The start screen.** What you see before signing in, with the button that signs you in with your mobius.you account.
 
-![The Möbius desktop start screen on a Mac](assets/screenshot-mac.png)
+![The Möbius desktop start screen, with the Sign in with Möbius button](assets/screenshot-start.png)
 
-**Mac: a workspace open in the app.** After signing in you pick a workspace, and it opens in the app window. This one shows the Contribute app.
+**Your workspaces.** After signing in you pick a workspace, and it opens in the app window. Below them are the workspaces this computer hosts itself.
 
-![A workspace open in Möbius desktop on a Mac](assets/screenshot-mac-workspace.png)
+![The workspace list: two workspaces of the account, and two hosted on this computer, one running and one stopped](assets/screenshot-workspaces.png)
 
-**Windows: the same workspace.** It has the Windows title bar and the app's menu (File, Edit, View, Workspace, Window).
+**A new workspace on this computer.** On a Mac or Linux you choose its processors, memory and disk.
 
-![A workspace open in Möbius desktop on Windows](assets/screenshot-windows-workspace.png)
+![The New workspace form, with a name and sliders for processors, memory and disk](assets/screenshot-new-workspace.png)
 
 Möbius for Mac, Windows and Linux, built with [Tauri](https://tauri.app). Like the
 phone app: sign in once with mobius.you (on a Mac in the system sign-in sheet; on
@@ -269,3 +269,7 @@ It tries the login, builds, signs the app, the uninstaller and the installer, st
 of that fails, and says where the installer is. Before publishing any signed installer, look
 at its Properties → Digital Signatures on Windows, install it, upgrade from the previous
 version, and uninstall.
+
+## License
+
+[MIT](LICENSE)
