@@ -193,13 +193,30 @@ Pull requests and Actions → Build → Run workflow build all three in GitHub A
 Actions → Release → Run workflow builds `main` for Mac and Linux, waits for an approval, signs
 the files and puts them on a draft release. Windows joins them once it's switched on (below).
 
+It asks what to release:
+
+| Choice | Draft releases |
+|---|---|
+| all together | `v<version>`, with the files of every system |
+| all separately | `v<version>-mac`, `v<version>-linux` and, once it's on, `v<version>-windows` |
+| only Mac, only Linux, only Windows | that system's own, such as `v<version>-mac` |
+
+A version is released once for each system: after `v1.1.0-mac`, 1.1.0 can still follow for Linux,
+also from a later commit, but not for Mac again. GitHub calls only one release the latest, so
+once systems are released separately, link to a release itself, not to `/releases/latest`.
+
 1. Raise the version (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and
    its lock file) and merge that.
 2. Run the workflow. When it asks, look at what changed since the last release, above all in
    `scripts/` and `.github/`, then approve: **the approval lets that code use the keys.**
 3. While Windows is off, build its installer from the same commit (`git checkout` the one in
    the run's summary, then `sh scripts/build-windows-signed.sh`, see Sign the Windows
-   installer) and add it to the draft as `Mobius_<version>_x64-setup.exe`.
+   installer) and add it to the draft as `Mobius_<version>_x64-setup.exe`. For a release of its
+   own, make that draft with it:
+
+       gh release create v<version>-windows Mobius_<version>_x64-setup.exe --draft \
+         --target <commit> --title "Möbius <version> for Windows" --notes ""
+
 4. Test the files of the draft release, add its notes, and publish it. If you made the draft
    first, your notes stay.
 
@@ -276,7 +293,7 @@ The Release workflow (see Release) signs them. To do it by hand, put the .deb an
 in one folder, with the names they're published under, then:
 
     GPG_KEY=<fingerprint> sh scripts/sign-checksums.sh <folder>
-    gh release upload v<version> <folder>/SHA256SUMS <folder>/SHA256SUMS.asc
+    gh release upload <v<version> or v<version>-linux> <folder>/SHA256SUMS <folder>/SHA256SUMS.asc
 
 To check a download, with the public key imported (`gpg --import`) and its fingerprint
 compared with the published one:

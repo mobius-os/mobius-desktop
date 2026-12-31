@@ -62,7 +62,9 @@ gh auth setup-git --hostname github.com
 gh repo view "$REPO" --json name >/dev/null ||
   fail "your GitHub account can't open $REPO; ask the developer for read access"
 [ -d "$CODE" ] || gh repo clone "$REPO" "$CODE"
-TAG=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
+# Not simply the latest: that can be a release for Mac or Linux alone.
+TAG=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
+  --jq 'first(.[].tagName | select(test("^v[0-9.]+(-windows)?$")))')
 git -C "$CODE" fetch -q --tags && git -C "$CODE" checkout -q "$TAG" ||
   fail "couldn't switch $CODE to $TAG; ask the developer"
 
@@ -87,7 +89,8 @@ cargo install --locked cargo-xwin
 step "Building and signing $TAG (this can take a while)"
 sh "$CODE/scripts/build-windows-signed.sh" ||
   fail "$TAG isn't ready. If Certum refused the login, run this again with the screenshot and check the email you enter"
-INSTALLER=$HOME/Desktop/Mobius_${TAG#v}_x64-setup.exe
+VERSION=${TAG#v}
+INSTALLER=$HOME/Desktop/Mobius_${VERSION%-windows}_x64-setup.exe
 cp "$CODE/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/"*-setup.exe "$INSTALLER"
 
 step "Done"

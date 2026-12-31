@@ -31,15 +31,15 @@ works() { # <name> <command...>
 # --- Stand-ins ---------------------------------------------------------------
 cat > "$T/bin/gh" <<'GH'
 #!/usr/bin/env bash
-# Answers from files in $T: tag_sha, releases, draft, environment and branches (JSON), fail_releases.
+# Answers from files in $T: tag, tag_sha, releases, draft, environment and branches (JSON), fail_releases.
 case "$*" in
   "repo view "*) echo me/app ;;
   *"/deployment-branch-policies "*) jq -r "${@: -1}" "$T/branches" ;;
   *"/environments/"*" --jq "*) jq -r "${@: -1}" "$T/environment" ;;
   *"/environments/"*) cat "$T/environment" ;;
-  *"/matching-refs/tags/"*) [ ! -s "$T/tag_sha" ] || echo refs/tags/v1.2.3 ;;
-  *"/commits/v1.2.3 "*) cat "$T/tag_sha" ;;
-  "release list "*) [ ! -e "$T/fail_releases" ] || { echo "no answer"; exit 1; } >&2; jq -r "${@: -1}" "$T/releases" ;;
+  *"/matching-refs/tags/"*) [ ! -s "$T/tag_sha" ] || jq -nr --arg ref "refs/tags/$(cat "$T/tag")" "[{\$ref}] | ${@: -1}" ;;
+  *"/commits/$(cat "$T/tag") "*) cat "$T/tag_sha" ;;
+  *"/releases?per_page=100") [ ! -e "$T/fail_releases" ] || { echo "no answer"; exit 1; } >&2; cat "$T/releases" ;;
   "secret set "*"--env release-signing") cat > "$T/secret.$3" ;;
   "secret delete "*) exit 1 ;;
   "release view "*"--json targetCommitish"* | "release view "*"--json assets"*) jq -r "${@: -1}" "$T/draft" ;;
@@ -76,23 +76,52 @@ chmod +x "$T"/bin/*
 C=$T/code; mkdir -p "$C/src-tauri" "$C/scripts"; cp -R "$ROOT/scripts/release" "$C/scripts/"
 echo '{"version":"1.2.3"}' > "$C/src-tauri/tauri.conf.json"
 printf '[package]\nversion = "1.2.3"\n[dependencies.x]\nversion = "9.9.9"\n' > "$C/src-tauri/Cargo.toml"
-check() { DRAFT=${1:-true} bash "$C/scripts/release/check-version.sh"; }
-echo '{"version":"1.2.3"}' > "$C/package.json"; : > "$T/tag_sha"; echo '[]' > "$T/releases"
+check() { DRAFT=${1:-true} RELEASE=${2:-all together} WINDOWS_SIGNING=${3:-} bash "$C/scripts/release/check-version.sh"; }
+on_github() { # <tag> <is it a draft> <its files>...: the only release there
+  jq -nc '[{tag_name: $ARGS.positional[0], draft: ($ARGS.positional[1] == "true"), assets: [$ARGS.positional[2:][] | {name: .}]}]' --args "$@" > "$T/releases"
+}
+outputs() { # <name> <platforms> <releases, as "tag|title|platforms;">
+  local got
+  got=$(sed -n 's/^platforms=//p' "$GITHUB_OUTPUT" | tail -n 1)/$(sed -n 's/^releases=//p' "$GITHUB_OUTPUT" | tail -n 1 | jq -r '[.[] | "\(.tag)|\(.title)|\(.platforms);"] | add')
+  [ "$got" = "$2/$3" ] || { echo "$got" > "$T/last"; broken "$1"; }
+  passed "$1"
+}
+echo '{"version":"1.2.3"}' > "$C/package.json"; : > "$T/tag_sha"; echo v1.2.3 > "$T/tag"; echo '[]' > "$T/releases"
 works "a new version on main is built" check
 grep -qx "version=1.2.3" "$GITHUB_OUTPUT" || broken "its version is passed on"
-stops_with "another branch is refused" "Run this on main" env GITHUB_REF=refs/heads/other DRAFT=false bash "$C/scripts/release/check-version.sh"
+outputs "all together is one release" "linux mac" "v1.2.3|Möbius 1.2.3|linux mac;"
+check true "all together" on > /dev/null
+outputs "Windows joins it once it's on" "linux mac windows" "v1.2.3|Möbius 1.2.3|linux mac windows;"
+check true "all separately" on > /dev/null
+outputs "separately is one release each" "linux mac windows" \
+  "v1.2.3-linux|Möbius 1.2.3 for Linux|linux;v1.2.3-mac|Möbius 1.2.3 for Mac|mac;v1.2.3-windows|Möbius 1.2.3 for Windows|windows;"
+check true "only Mac" on > /dev/null
+outputs "only Mac is one release for Mac" mac "v1.2.3-mac|Möbius 1.2.3 for Mac|mac;"
+stops_with "only Windows needs Windows to be on" "Signing for Windows is off" check true "only Windows"
+stops_with "an unknown choice is refused" "There is no release" check true "all of it"
+stops_with "another branch is refused" "Run this on main" env GITHUB_REF=refs/heads/other DRAFT=false RELEASE="all together" WINDOWS_SIGNING= bash "$C/scripts/release/check-version.sh"
 echo '{"version":"1.2.4"}' > "$C/package.json"
 stops_with "two different versions are refused" "different versions" check
-echo '{"version":"1.2.3"}' > "$C/package.json"; echo '[{"tagName":"v1.2.3","isDraft":false}]' > "$T/releases"
+echo '{"version":"1.2.3"}' > "$C/package.json"; on_github v1.2.3 false Mobius_1.2.3_universal.dmg
 stops_with "a published version is refused" "already published" check
 works "a published version can still be built as a trial" check false
-echo '[{"tagName":"v1.2.3","isDraft":true}]' > "$T/releases"; printf 'b%.0s' {1..40} > "$T/tag_sha"
+stops_with "a system isn't released twice in one version" "The release v1.2.3 already has Mobius_1.2.3_universal.dmg" check true "only Mac"
+stops_with "neither is one of several" "The release v1.2.3 already has Mobius_1.2.3_universal.dmg" check true "all separately"
+works "a system the version was not released for can follow" check true "only Linux"
+on_github v1.2.3-mac false Mobius_1.2.3_universal.dmg
+stops_with "a system released alone isn't released again with the others" "The release v1.2.3-mac already has" check
+on_github v1.2.3 true; printf 'b%.0s' {1..40} > "$T/tag_sha"
 stops_with "a tag on another commit is refused" "already names another commit" check
+works "a tag of the version doesn't stop a release for one system" check true "only Mac"
+echo v1.2.3-mac > "$T/tag"
+stops_with "that release's own tag does" "The tag v1.2.3-mac already names another commit" check true "only Mac"
+works "a tag for one system doesn't stop the others" check true "only Linux"
+echo v1.2.3 > "$T/tag"
 : > "$T/tag_sha"
 
 # --- draft-release.sh ----------------------------------------------------------
 mkdir -p "$T/files" && touch "$T/files/a.dmg"
-draft() { VERSION=1.2.3 bash "$ROOT/scripts/release/draft-release.sh" "$T/files"; }
+draft() { VERSION=1.2.3 TAG=v1.2.3 TITLE="Möbius 1.2.3" PLATFORMS="linux mac" bash "$ROOT/scripts/release/draft-release.sh" "$T/files"; }
 on_draft() { # <commit it's for> <its files (JSON)>
   echo "{\"targetCommitish\":\"$1\",\"assets\":$2}" > "$T/draft"
 }
@@ -109,7 +138,10 @@ on_draft "$(printf 'c%.0s' {1..40})" '[{"name":"a.dmg"},{"name":"by-hand.exe"},{
 echo '[]' > "$T/releases"; : > "$LOG"; works "a missing draft is made" draft
 grep -q "release create v1.2.3 .*--draft --target $SHA" "$LOG" || broken "it is a draft of this commit"
 ! grep -q -e "--notes .*$SHA" "$LOG" || broken "its notes name no commit, which a later run would leave wrong"
-echo '[{"tagName":"v1.2.3","isDraft":false}]' > "$T/releases"; : > "$LOG"
+on_github v1.2.3-mac true Mobius_1.2.3_universal.dmg; : > "$LOG"
+stops_with "a system is on one draft only" "The release v1.2.3-mac already has" draft
+[ ! -s "$LOG" ] || broken "nothing is sent when another draft has it"
+on_github v1.2.3 false; : > "$LOG"
 stops_with "files of a published release are never replaced" "already published" draft
 [ ! -s "$LOG" ] || broken "nothing is sent to a published release"
 touch "$T/fail_releases"; : > "$LOG"
