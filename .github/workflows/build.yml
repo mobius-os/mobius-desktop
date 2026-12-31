@@ -33,6 +33,8 @@ jobs:
         run: |
           cargo test
           cargo clippy --all-targets -- -D warnings
+      - name: Release scripts (throwaway keys and stand-ins)
+        run: bash scripts/release/test.sh
       - name: End-to-end run (stand-in mobius.you and workspace)
         run: |
           cargo build --manifest-path src-tauri/Cargo.toml

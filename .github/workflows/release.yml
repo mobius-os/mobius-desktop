@@ -1,0 +1,242 @@
+# Builds the Mac, Windows and Linux files of a release and signs them, by hand
+# (Actions → Release → Run workflow). README.md, Release, has the whole routine.
+#
+# The app is built from hundreds of packages, whose own programs run while it
+# compiles, so the build jobs get no keys. The jobs with keys only package and
+# sign what those built. Their environments hand the keys over once a reviewer
+# has approved the run, and only on main.
+#
+# Actions are pinned to commits, and nothing is cached: what another run left
+# behind must not end up in a signed app.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Put the files on a draft release (off = a trial, only keep them with this run)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: bash scripts/release/check-version.sh
+
+  build-linux:
+    needs: check
+    # The oldest Ubuntu still offered: the app needs at least the system
+    # libraries of the one it's built on.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci
+      - run: npx tauri build --bundles deb,appimage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-linux
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          overwrite: true
+
+  build-mac:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: npm ci
+      - run: npx tauri build --target universal-apple-darwin --no-bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-mac
+          path: src-tauri/target/universal-apple-darwin/release/mobius-desktop
+          if-no-files-found: error
+          overwrite: true
+
+  build-windows:
+    # Off until Certum agrees to signing on GitHub (README.md, Release).
+    if: vars.WINDOWS_SIGNING == 'on'
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci
+      - run: npx tauri build --target x86_64-pc-windows-msvc --no-bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/mobius-desktop.exe
+          if-no-files-found: error
+          overwrite: true
+
+  # The signing jobs wait for every build, so they ask for approval together.
+  sign-linux:
+    needs: [check, build-linux, build-mac]
+    runs-on: ubuntu-latest
+    environment: release-signing
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-linux
+          path: unsigned
+      - env:
+          VERSION: ${{ needs.check.outputs.version }}
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: bash scripts/release/sign-linux.sh unsigned signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-linux
+          path: signed
+          if-no-files-found: error
+          overwrite: true
+
+  sign-mac:
+    needs: [check, build-linux, build-mac]
+    runs-on: macos-latest
+    environment: release-signing
+    # Apple normally answers in minutes, but can take much longer.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # Only Tauri's packaging tool, without running any package's own programs.
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-mac
+          path: src-tauri/target/universal-apple-darwin/release
+      - env:
+          VERSION: ${{ needs.check.outputs.version }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: bash scripts/release/sign-mac.sh signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-mac
+          path: signed
+          if-no-files-found: error
+          overwrite: true
+
+  sign-windows:
+    needs: [check, build-linux, build-mac, build-windows]
+    # Jsign, NSIS and osslsigncode all run on Linux.
+    runs-on: ubuntu-latest
+    environment: release-signing-windows
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: |
+          curl -fsSLo "$RUNNER_TEMP/jsign.deb" https://github.com/ebourg/jsign/releases/download/7.7/jsign_7.7_all.deb
+          echo "426eb467c8f39d2acaf82b44cfeae47c674acc171c30666c278087a087a5f232  $RUNNER_TEMP/jsign.deb" | sha256sum -c
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/jsign.deb" nsis osslsigncode
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows
+          path: src-tauri/target/x86_64-pc-windows-msvc/release
+      - env:
+          VERSION: ${{ needs.check.outputs.version }}
+          CERTUM_LOGIN: ${{ secrets.CERTUM_LOGIN }}
+        run: bash scripts/release/sign-windows.sh signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows
+          path: signed
+          if-no-files-found: error
+          overwrite: true
+
+  draft:
+    needs: [check, sign-linux, sign-mac, sign-windows]
+    # Also when Windows is off, but not when anything before this failed.
+    if: inputs.draft && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # By name, so that nothing a build job left can join the release.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-linux
+          path: signed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-mac
+          path: signed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.sign-windows.result == 'success'
+        with:
+          name: signed-windows
+          path: signed
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: bash scripts/release/draft-release.sh signed

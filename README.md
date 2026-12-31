@@ -186,7 +186,52 @@ and relaunches; screenshots land in `OUT`.
     npx tauri build --bundles nsis                    # Windows installer (on Windows)
     npx tauri build --bundles deb,appimage            # Linux
 
-Pull requests and Actions → Build → Run workflow build all three in GitHub Actions.
+Pull requests and Actions → Build → Run workflow build all three in GitHub Actions, unsigned.
+
+## Release
+
+Actions → Release → Run workflow builds `main` for Mac and Linux, waits for an approval, signs
+the files and puts them on a draft release. Windows joins them once it's switched on (below).
+
+1. Raise the version (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and
+   its lock file) and merge that.
+2. Run the workflow. When it asks, look at what changed since the last release, above all in
+   `scripts/` and `.github/`, then approve: **the approval lets that code use the keys.**
+3. Test the files of the draft release, add its notes, and publish it. If you made the draft
+   first, your notes stay.
+
+With the draft option off, the files only stay with the run (Summary → Artifacts), so any
+version can be tried. If a signing job fails, such as when Apple is slow, **Re-run failed
+jobs** signs again without building again, after another approval.
+
+### Keys
+
+The jobs that compile the app, with the hundreds of packages it's built from, get no keys.
+The jobs that sign get them from two
+[environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments),
+`release-signing` (Mac and Linux) and `release-signing-windows`. Each needs, under Settings →
+Environments: required reviewers, no bypass for administrators, and `main` as its only
+deployment branch. Never save a key as a repository secret: anyone who can push a branch could
+read it.
+
+On the Mac that has the keys, once and whenever one is renewed:
+
+    bash scripts/release/set-up-keys.sh <certificate.p12> <.env with the Apple values>
+
+It checks the environment and every key before it saves any. For Linux it saves a subkey of
+the release key that can only sign; the release key itself stays on that Mac. If the subkey
+leaks, revoke it there (`gpg --edit-key <fingerprint>`, `key 1`, `revkey`) and publish the
+public key again.
+
+### Windows
+
+Windows is off until Certum agrees to signing on GitHub. Then, on a Mac that is set up to sign
+the Windows installer (below), by someone BaseLoop LTD authorizes:
+
+    bash scripts/release/check-environment.sh release-signing-windows &&
+      security find-generic-password -s mobius-windows-signing -w |
+      gh secret set CERTUM_LOGIN --env release-signing-windows &&
+      gh variable set WINDOWS_SIGNING --body on
 
 ## Sign the Mac app
 
@@ -209,18 +254,7 @@ Tauri signs, notarizes and staples the app, but only signs the .dmg, so
 `limactl` inside the app. The identity in the environment replaces the ad-hoc one in
 `tauri.macos.conf.json`.
 
-For now, sign only on that Mac. Actions → Signed Mac app → Run workflow does the same in
-GitHub and keeps the .dmg as an artifact (it doesn't publish a release), but don't add its
-secrets as repository secrets: anyone who can push a branch could read them with a workflow
-of their own, and sign software as us. They belong in an
-[environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-limited to a protected `main`, which GitHub offers for private repositories only on a paid
-plan. With one, name it in the workflow's job (`environment: <name>`) and add these to it:
-
-- `APPLE_CERTIFICATE`: the certificate with its private key, exported as .p12, in base64
-  (`base64 -i certificate.p12`), and `APPLE_CERTIFICATE_PASSWORD`, the .p12's password.
-- `APPLE_SIGNING_IDENTITY`: the certificate's full name, as above.
-- `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key ID) and `APPLE_API_KEY_P8` (the .p8's text).
+The Release workflow (see Release) does the same in GitHub.
 
 ## Sign the Linux checksums
 
@@ -230,8 +264,8 @@ their checksums, and `SHA256SUMS.asc`, its GPG signature. Once, make the release
 (`gpg --armor --export <fingerprint>`) and fingerprint on mobius.you. Use the same key for
 every release.
 
-For a release, put its .deb and .AppImage in one folder, with the names they're published
-under, then:
+The Release workflow (see Release) signs them. To do it by hand, put the .deb and .AppImage
+in one folder, with the names they're published under, then:
 
     GPG_KEY=<fingerprint> sh scripts/sign-checksums.sh <folder>
     gh release upload v<version> <folder>/SHA256SUMS <folder>/SHA256SUMS.asc
@@ -247,8 +281,8 @@ compared with the published one:
 Windows shows who published a program only when it's signed. SmartScreen can still warn
 until enough people have installed the app. The installer is signed with a **Certum Standard
 Code Signing in the Cloud** certificate issued to BaseLoop LTD, the publisher Windows shows.
-Certum lets only people the company authorizes use it, so it's signed on the Mac of one of
-them, and not in GitHub Actions.
+Certum lets only people the company authorizes use it, so for now it's signed on the Mac of
+one of them (see Release, Windows).
 
 Once, on that Mac, with read access to this repository and a screenshot of the QR code that
 sets up the SimplySign app:

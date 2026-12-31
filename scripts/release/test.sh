@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Runs the scripts on Linux with throwaway keys and stand-ins for GitHub (gh)
+# and the Mac's tools. It can't show that Apple accepts anything.
+#
+#   bash scripts/release/test.sh
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
+T=$(mktemp -d /tmp/release-test.XXXXXX)
+trap 'GNUPGHOME=$T/gpg gpgconf --kill gpg-agent; rm -rf "$T"' EXIT
+mkdir -p "$T/bin" "$T/home/Desktop"
+SHA=$(printf 'a%.0s' {1..40})
+export T HOME=$T/home PATH="$T/bin:$PATH" GITHUB_OUTPUT=$T/output GITHUB_STEP_SUMMARY=$T/summary \
+  GITHUB_REPOSITORY=me/app GITHUB_REF=refs/heads/main GITHUB_SHA=$SHA
+LOG=$T/log
+
+passed() { echo "ok - $1"; }
+broken() { echo "not ok - $1"; cat "$T/last"; exit 1; }
+stops_with() { # <name> <text it must say> <command...>
+  local name=$1 text=$2; shift 2
+  if "$@" > "$T/last" 2>&1; then broken "$name (it didn't stop)"; fi
+  grep -qF "$text" "$T/last" || broken "$name (without saying: $text)"
+  passed "$name"
+}
+works() { # <name> <command...>
+  local name=$1; shift
+  "$@" > "$T/last" 2>&1 || broken "$name"
+  passed "$name"
+}
+
+# --- Stand-ins ---------------------------------------------------------------
+cat > "$T/bin/gh" <<'GH'
+#!/usr/bin/env bash
+# Answers from files in $T: tag_sha, releases, environment and branches (JSON), fail_releases.
+case "$*" in
+  "repo view "*) echo me/app ;;
+  *"/deployment-branch-policies "*) jq -r "${@: -1}" "$T/branches" ;;
+  *"/environments/"*" --jq "*) jq -r "${@: -1}" "$T/environment" ;;
+  *"/environments/"*) cat "$T/environment" ;;
+  *"/matching-refs/tags/"*) [ ! -s "$T/tag_sha" ] || echo refs/tags/v1.2.3 ;;
+  *"/commits/v1.2.3 "*) cat "$T/tag_sha" ;;
+  "release list "*) [ ! -e "$T/fail_releases" ] || { echo "no answer"; exit 1; } >&2; jq -r "${@: -1}" "$T/releases" ;;
+  "secret set "*"--env release-signing") cat > "$T/secret.$3" ;;
+  "secret delete "*) exit 1 ;;
+  "release "*) echo "$*" >> "$T/log" ;;
+  *) echo "gh stand-in: $*" >&2; exit 1 ;;
+esac
+GH
+printf '#!/bin/sh\necho Darwin\n' > "$T/bin/uname"
+printf '#!/bin/sh\ntrue\n' > "$T/bin/open"
+cat > "$T/bin/security" <<'SEC'
+#!/bin/sh
+echo "security $1" >> "$T/log"
+case "$1" in
+  find-identity) echo '1) ABC "Developer ID Application: Test (TEAM1)"' ;;
+  import) case "$*" in *"-P right"*) ;; *) exit 1 ;; esac ;;
+esac
+SEC
+printf '#!/bin/sh\necho "xcrun $*" >> "$T/log"\n' > "$T/bin/xcrun"
+cat > "$T/bin/npx" <<'NPX'
+#!/bin/sh
+echo "npx $*" >> "$T/log"
+[ -x src-tauri/target/universal-apple-darwin/release/mobius-desktop ] || exit 1
+# The keys must not reach the packaging tool, only what it signs with.
+[ -z "$APPLE_CERTIFICATE_P12$APPLE_CERTIFICATE_P12_PASSWORD$APPLE_API_KEY_P8" ] || exit 1
+[ -f "$APPLE_API_KEY_PATH" ] || exit 1
+mkdir -p src-tauri/target/universal-apple-darwin/release/bundle/dmg
+echo dmg > "src-tauri/target/universal-apple-darwin/release/bundle/dmg/Möbius_1.2.3_universal.dmg"
+NPX
+chmod +x "$T"/bin/*
+
+# --- check-version.sh ------------------------------------------------------------
+# A copy of the app's version files, beside the scripts.
+C=$T/code; mkdir -p "$C/src-tauri" "$C/scripts"; cp -R "$ROOT/scripts/release" "$C/scripts/"
+echo '{"version":"1.2.3"}' > "$C/src-tauri/tauri.conf.json"
+printf '[package]\nversion = "1.2.3"\n[dependencies.x]\nversion = "9.9.9"\n' > "$C/src-tauri/Cargo.toml"
+check() { DRAFT=${1:-true} bash "$C/scripts/release/check-version.sh"; }
+echo '{"version":"1.2.3"}' > "$C/package.json"; : > "$T/tag_sha"; echo '[]' > "$T/releases"
+works "a new version on main is built" check
+grep -qx "version=1.2.3" "$GITHUB_OUTPUT" || broken "its version is passed on"
+stops_with "another branch is refused" "Run this on main" env GITHUB_REF=refs/heads/other DRAFT=false bash "$C/scripts/release/check-version.sh"
+echo '{"version":"1.2.4"}' > "$C/package.json"
+stops_with "two different versions are refused" "different versions" check
+echo '{"version":"1.2.3"}' > "$C/package.json"; echo '[{"tagName":"v1.2.3","isDraft":false}]' > "$T/releases"
+stops_with "a published version is refused" "already published" check
+works "a published version can still be built as a trial" check false
+echo '[{"tagName":"v1.2.3","isDraft":true}]' > "$T/releases"; printf 'b%.0s' {1..40} > "$T/tag_sha"
+stops_with "a tag on another commit is refused" "already names another commit" check
+: > "$T/tag_sha"
+
+# --- draft-release.sh ----------------------------------------------------------
+mkdir -p "$T/files" && touch "$T/files/a.dmg"
+draft() { VERSION=1.2.3 bash "$ROOT/scripts/release/draft-release.sh" "$T/files"; }
+: > "$LOG"; works "an existing draft is filled" draft
+! grep -q "release create" "$LOG" && grep -q "release upload v1.2.3 .*a.dmg" "$LOG" || broken "the existing draft is kept"
+echo '[]' > "$T/releases"; : > "$LOG"; works "a missing draft is made" draft
+grep -q "release create v1.2.3 .*--draft --target $SHA" "$LOG" || broken "it is a draft of this commit"
+echo '[{"tagName":"v1.2.3","isDraft":false}]' > "$T/releases"; : > "$LOG"
+stops_with "files of a published release are never replaced" "already published" draft
+[ ! -s "$LOG" ] || broken "nothing is sent to a published release"
+touch "$T/fail_releases"; : > "$LOG"
+stops_with "an unanswered question is not a missing release" "no answer" draft
+[ ! -s "$LOG" ] || broken "nothing is sent when GitHub doesn't answer"
+rm "$T/fail_releases"
+
+# --- set-up-keys.sh, then sign-linux.sh with what it saved ---------------------
+export GNUPGHOME=$T/gpg; mkdir -m 700 "$GNUPGHOME"
+gpg --batch --quiet --pinentry-mode loopback --passphrase secret --quick-gen-key "Test <t@example.com>" ed25519 sign never 2>/dev/null
+RELEASE_KEY=$(gpg --list-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+export RELEASE_KEY
+# Stands in for the window that asks for the passphrase on the Mac.
+printf 'pinentry-mode loopback\npassphrase-file %s\n' "$T/pass" > "$GNUPGHOME/gpg.conf"; printf secret > "$T/pass"
+echo cert > "$T/cert.p12"; echo p8 > "$T/key.p8"
+cat > "$T/env" <<ENV
+export APPLE_SIGNING_IDENTITY="Developer ID Application: Test (TEAM1)"
+APPLE_API_ISSUER=issuer
+APPLE_API_KEY='KEYID'
+APPLE_API_KEY_PATH=$T/key.p8
+ENV
+set_up() { (cd "$T" && printf '%s\n' "$@" | bash "$ROOT/scripts/release/set-up-keys.sh" cert.p12 env); }
+no_secrets() { ! compgen -G "$T/secret.*" >/dev/null || broken "$1"; }
+environment() { # <who approves (JSON)> <can admins skip it> <branches (JSON)>
+  echo "{\"can_admins_bypass\":$2,\"protection_rules\":[{\"type\":\"branch_policy\"},{\"type\":\"required_reviewers\",\"reviewers\":$1}],\"deployment_branch_policy\":{\"custom_branch_policies\":true}}" > "$T/environment"
+  echo "{\"branch_policies\":$3}" > "$T/branches"
+}
+MAINTAINER='[{"type":"User","reviewer":{"login":"maintainer"}}]' MAIN='[{"name":"main","type":"branch"}]'
+environment '[]' false "$MAIN"
+stops_with "keys need an environment someone approves" "nobody has to approve" set_up right secret
+environment "$MAINTAINER" true "$MAIN"
+stops_with "keys need an environment administrators can't skip" "administrators can skip" set_up right secret
+environment "$MAINTAINER" false '[{"name":"main","type":"branch"},{"name":"*","type":"branch"}]'
+stops_with "keys need an environment only main can use" "isn't limited to main" set_up right secret
+echo '{"can_admins_bypass":false,"protection_rules":[{"type":"required_reviewers","reviewers":[{"reviewer":{"login":"maintainer"}}]}],"deployment_branch_policy":null}' > "$T/environment"
+stops_with "keys need an environment with a branch rule" "isn't limited to main" set_up right secret
+environment "$MAINTAINER" false "$MAIN"
+stops_with "a wrong .p12 password stops it" "doesn't open" set_up wrong
+stops_with "a wrong passphrase stops it" "doesn't sign" set_up right wrong
+no_secrets "a stopped setup saves nothing"
+works "the keys are saved" set_up right secret
+works "running it again is safe" set_up right secret
+[ "$(gpg --list-keys --with-colons | grep -c '^sub')" = 1 ] || broken "running it again makes no second subkey"
+[ "$(cat "$T/secret.APPLE_SIGNING_IDENTITY")|$(cat "$T/secret.APPLE_API_KEY")" = \
+  "Developer ID Application: Test (TEAM1)|KEYID" ] || broken "the values are saved without quotes"
+[ "$(base64 -d < "$T/secret.APPLE_CERTIFICATE_P12")" = cert ] || broken "the certificate is saved whole"
+if gpg --homedir "$(mktemp -d "$T/x.XXXX")" --batch --import-options show-only --import --with-colons "$T/secret.GPG_SIGNING_KEY" 2>/dev/null |
+  awk -F: '$1 == "sec" && $15 != "#" { found = 1 } END { exit !found }'; then
+  broken "the release key itself is never saved"
+fi
+passed "only the signing subkey is saved, not the release key"
+
+mkdir -p "$T/built/deb" "$T/built/appimage"
+echo deb > "$T/built/deb/any name.deb"; echo img > "$T/built/appimage/x.AppImage"
+sign_linux() {
+  VERSION=1.2.3 GPG_SIGNING_KEY=$(cat "$T/secret.GPG_SIGNING_KEY") GPG_PASSPHRASE=$1 \
+    bash "$ROOT/scripts/release/sign-linux.sh" "$T/built" "$T/linux"
+}
+works "the Linux files are signed" sign_linux secret
+# Someone with only the published public key.
+mkdir -m 700 "$T/reader"
+GNUPGHOME=$T/reader gpg --quiet --batch --import "$HOME/Desktop/mobius-releases.asc" 2>/dev/null
+works "the published key verifies them" env GNUPGHOME="$T/reader" gpg --batch --verify "$T/linux/SHA256SUMS.asc" "$T/linux/SHA256SUMS"
+works "the checksums name the published files" sh -c 'cd "$T/linux" && sha256sum -c SHA256SUMS && test "$(grep -c mobius-desktop_1.2.3_amd64 SHA256SUMS)" = 2'
+touch "$T/built/deb/second.deb"
+stops_with "two .deb files stop it" "Expected one .deb, found 2" sign_linux secret
+
+# --- sign-mac.sh ---------------------------------------------------------------
+M=$T/mac; mkdir -p "$M/scripts"; cp -R "$ROOT/scripts/release" "$M/scripts/"; mkdir -p "$M/src-tauri/target/universal-apple-darwin/release"
+touch "$M/src-tauri/target/universal-apple-darwin/release/mobius-desktop"
+for S in fetch-lima notarize-mac-dmg check-mac-signing; do printf '#!/bin/sh\necho %s >> "$T/log"\n' "$S" > "$M/scripts/$S.sh"; done
+sign_mac() {
+  VERSION=1.2.3 APPLE_CERTIFICATE_P12=$(cat "$T/secret.APPLE_CERTIFICATE_P12") APPLE_CERTIFICATE_P12_PASSWORD=right \
+    APPLE_SIGNING_IDENTITY="Developer ID Application: Test (TEAM1)" APPLE_API_ISSUER=i APPLE_API_KEY=k \
+    APPLE_API_KEY_P8=$1 bash "$M/scripts/release/sign-mac.sh" "$T/macout"
+}
+stops_with "a missing Apple secret is named" "The secret APPLE_API_KEY_P8 is missing" sign_mac ""
+: > "$LOG"; works "the Mac app is packaged and signed" sign_mac p8
+[ -f "$T/macout/Mobius_1.2.3_universal.dmg" ] || broken "the .dmg has the published name"
+[ "$(grep -E '^(fetch|npx|notarize|check|security delete)' "$LOG" | cut -d' ' -f1,2 | tr '\n' ,)" = \
+  "fetch-lima,npx tauri,notarize-mac-dmg,check-mac-signing,security delete-keychain," ] || { cp "$LOG" "$T/last"; broken "sign, notarize, check and clean up, in that order"; }
+passed "it notarizes, checks and removes the certificate, in that order"
+echo "All passed."
