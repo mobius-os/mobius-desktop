@@ -141,6 +141,12 @@ grep -q "release create v1.2.3 .*--draft --target $SHA" "$LOG" || broken "it is 
 on_github v1.2.3-mac true Mobius_1.2.3_universal.dmg; : > "$LOG"
 stops_with "a system is on one draft only" "The release v1.2.3-mac already has" draft
 [ ! -s "$LOG" ] || broken "nothing is sent when another draft has it"
+on_github v1.2.3-linux true mobius-desktop_1.2.3_amd64.deb mobius-desktop_1.2.3_amd64.AppImage SHA256SUMS
+stops_with "every file to delete there is named" "has mobius-desktop_1.2.3_amd64.deb and mobius-desktop_1.2.3_amd64.AppImage." draft
+on_github v1.2.3-linux true mobius-desktop_1.2.3_amd64.AppImage
+stops_with "either Linux file is enough to stop" "The release v1.2.3-linux already has mobius-desktop_1.2.3_amd64.AppImage" draft
+on_github v1.2.2 false mobius-desktop_1.2.2_amd64.deb SHA256SUMS SHA256SUMS.asc
+works "another version's checksums don't" draft
 on_github v1.2.3 false; : > "$LOG"
 stops_with "files of a published release are never replaced" "already published" draft
 [ ! -s "$LOG" ] || broken "nothing is sent to a published release"

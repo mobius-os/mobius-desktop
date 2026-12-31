@@ -224,6 +224,10 @@ To replace a draft after a fix, run the workflow again. It stops if the draft ha
 the old commit that it didn't build itself, such as that installer: delete them from the draft,
 **Re-run failed jobs**, and add them again once they're built from the new one.
 
+Before switching between together and separately, delete the old draft, or that system's files
+from it (for Linux, `SHA256SUMS` and `SHA256SUMS.asc` too). The run can't see drafts until its
+last job, so it would only stop there, after signing; **Re-run failed jobs** then finishes it.
+
 With the draft option off, the files only stay with the run (Summary → Artifacts), so any
 version can be tried. If a signing job fails, such as when Apple is slow, **Re-run failed
 jobs** signs again without building again, after another approval.
@@ -317,10 +321,12 @@ sets up the SimplySign app:
 Send whoever signs `scripts/setup-windows-signing.sh` on its own; it needs nothing else from
 here. It installs the tools, clones this repository to `~/mobius-desktop-app`, and saves the Certum
 login in the keychain, as `<email>|<secret from the QR code>` under
-`mobius-windows-signing`. Then it builds the latest release's signed installer and leaves it
-on the desktop. Running it again does the same for whatever release is then the latest.
+`mobius-windows-signing`. Then it builds the signed installer of the latest release that covers
+Windows (`v<version>` or `v<version>-windows`) and leaves it on the desktop. Running it again
+does the same for whatever release that is by then.
 
-To build another version on that Mac, with its commit checked out:
+To build another version on that Mac, such as one released for Mac and Linux separately and
+not yet for Windows, with its commit checked out:
 
     sh scripts/build-windows-signed.sh
 

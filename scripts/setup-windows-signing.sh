@@ -1,8 +1,10 @@
 #!/bin/sh
-# Prepares the Mac of the person the Certum certificate is issued to, and builds the
-# latest release's signed Windows installer on it: installs the tools, downloads the
-# app's code, saves the Certum login, and runs build-windows-signed.sh. It needs
-# nothing else from this repository, so it can be sent to them on its own.
+# Prepares the Mac of the person the Certum certificate is issued to, and builds on it
+# the signed Windows installer of the latest release that isn't for Mac or Linux alone:
+# installs the tools, downloads the app's code, saves the Certum login, and runs
+# build-windows-signed.sh. It needs nothing else from this repository, so it can be
+# sent to them on its own. For a version without such a release, check out its commit
+# and run build-windows-signed.sh.
 # If it stops, run it again; it's safe to repeat.
 #
 #   sh setup-windows-signing.sh <screenshot of the SimplySign QR code>
@@ -62,7 +64,7 @@ gh auth setup-git --hostname github.com
 gh repo view "$REPO" --json name >/dev/null ||
   fail "your GitHub account can't open $REPO; ask the developer for read access"
 [ -d "$CODE" ] || gh repo clone "$REPO" "$CODE"
-# Not simply the latest: that can be a release for Mac or Linux alone.
+# GitHub's own "latest" can be a release for Mac or Linux alone.
 TAG=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
   --jq 'first(.[].tagName | select(test("^v[0-9.]+(-windows)?$")))')
 git -C "$CODE" fetch -q --tags && git -C "$CODE" checkout -q "$TAG" ||

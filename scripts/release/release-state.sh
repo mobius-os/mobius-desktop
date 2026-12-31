@@ -20,16 +20,19 @@ if [ -n "$TAGGED" ]; then
 fi
 
 RELEASES=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+FILES=
 for PLATFORM in $PLATFORMS; do
   case $PLATFORM in
-    linux) FILE=mobius-desktop_${VERSION}_amd64.deb ;;
-    mac) FILE=Mobius_${VERSION}_universal.dmg ;;
-    windows) FILE=Mobius_${VERSION}_x64-setup.exe ;;
+    linux) FILES="$FILES mobius-desktop_${VERSION}_amd64.deb mobius-desktop_${VERSION}_amd64.AppImage" ;;
+    mac) FILES="$FILES Mobius_${VERSION}_universal.dmg" ;;
+    windows) FILES="$FILES Mobius_${VERSION}_x64-setup.exe" ;;
   esac
-  OTHER=$(jq -r --arg tag "$TAG" --arg file "$FILE" \
-    'first(.[] | select(.tag_name != $tag and any(.assets[]; .name == $file)) | .tag_name) // ""' <<< "$RELEASES")
-  [ -z "$OTHER" ] || fail "The release $OTHER already has $FILE. If it's a draft, delete it there first; otherwise raise the app's version, or turn the draft release off for a trial."
 done
+TAKEN=$(jq -r --arg tag "$TAG" --arg files "$FILES" '($files | split(" ")) as $files |
+  [.[] | select(.tag_name != $tag) | .tag_name as $other | [.assets[].name | select(IN($files[]))] | select(. != []) |
+    "The release \($other) already has \(join(" and "))."] | join(" ")' <<< "$RELEASES")
+# The checksums can't be looked for: their names are the same in every version.
+[ -z "$TAKEN" ] || fail "$TAKEN If that's a draft, first delete those files from it (for Linux, SHA256SUMS and SHA256SUMS.asc too); otherwise raise the app's version, or turn the draft release off for a trial."
 DRAFT=$(jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .draft' <<< "$RELEASES")
 case $DRAFT in
   "") echo none ;;
