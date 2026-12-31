@@ -1,0 +1,3 @@
+# The app has these files built into it (include_str!), and Linux runs some of
+# them inside a workspace's machine, so a build on Windows must not change them.
+* text=auto eol=lf
