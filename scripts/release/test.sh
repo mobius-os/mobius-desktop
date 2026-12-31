@@ -43,6 +43,7 @@ case "$*" in
   "secret set "*"--env release-signing") cat > "$T/secret.$3" ;;
   "secret delete "*) exit 1 ;;
   "release view "*"--json targetCommitish"* | "release view "*"--json assets"*) jq -r "${@: -1}" "$T/draft" ;;
+  "release view "*"--json url"*) echo https://github.com/me/app/releases/draft ;;
   "release "*) echo "$*" >> "$T/log" ;;
   *) echo "gh stand-in: $*" >&2; exit 1 ;;
 esac
@@ -100,12 +101,14 @@ on_draft "$SHA" '[{"name":"by-hand.exe"}]'
 ! grep -q "release create" "$LOG" && grep -q "release upload v1.2.3 .*a.dmg" "$LOG" || broken "the existing draft is kept"
 on_draft main '[{"name":"a.dmg"}]'
 : > "$LOG"; works "a draft of another commit moves to this one when all its files are replaced" draft
-grep -q "release edit v1.2.3 .*--target $SHA" "$LOG" || broken "it names this commit"
+grep -q "release edit v1.2.3 .*--target $SHA" "$LOG" && ! grep -q -e "--notes" "$LOG" || broken "it names this commit and keeps its notes"
+grep -q "commit $SHA: https://" "$GITHUB_STEP_SUMMARY" || broken "the run's summary names the commit"
 on_draft "$(printf 'c%.0s' {1..40})" '[{"name":"a.dmg"},{"name":"by-hand.exe"},{"name":"old.deb"}]'
 : > "$LOG"; stops_with "files of another commit never stay on a draft of this one" "didn't build: by-hand.exe, old.deb." draft
 [ ! -s "$LOG" ] || broken "a stopped draft is left as it was"
 echo '[]' > "$T/releases"; : > "$LOG"; works "a missing draft is made" draft
 grep -q "release create v1.2.3 .*--draft --target $SHA" "$LOG" || broken "it is a draft of this commit"
+! grep -q -e "--notes .*$SHA" "$LOG" || broken "its notes name no commit, which a later run would leave wrong"
 echo '[{"tagName":"v1.2.3","isDraft":false}]' > "$T/releases"; : > "$LOG"
 stops_with "files of a published release are never replaced" "already published" draft
 [ ! -s "$LOG" ] || broken "nothing is sent to a published release"

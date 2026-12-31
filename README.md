@@ -197,9 +197,9 @@ the files and puts them on a draft release. Windows joins them once it's switche
    its lock file) and merge that.
 2. Run the workflow. When it asks, look at what changed since the last release, above all in
    `scripts/` and `.github/`, then approve: **the approval lets that code use the keys.**
-3. While Windows is off, build its installer from the same commit (`git checkout` the one the
-   draft names, then `sh scripts/build-windows-signed.sh`, see Sign the Windows installer) and
-   add it to the draft as `Mobius_<version>_x64-setup.exe`.
+3. While Windows is off, build its installer from the same commit (`git checkout` the one in
+   the run's summary, then `sh scripts/build-windows-signed.sh`, see Sign the Windows
+   installer) and add it to the draft as `Mobius_<version>_x64-setup.exe`.
 4. Test the files of the draft release, add its notes, and publish it. If you made the draft
    first, your notes stay.
 

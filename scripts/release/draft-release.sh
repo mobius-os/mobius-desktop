@@ -12,7 +12,7 @@ set -euo pipefail
 STATE=$(bash "$(dirname "$0")/release-state.sh")
 if [ "$STATE" = none ]; then
   gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
-    --title "Möbius $VERSION" --notes "Built from $GITHUB_SHA."
+    --title "Möbius $VERSION" --notes ""
 else
   WAS_FOR=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
   if [ "$WAS_FOR" != "$GITHUB_SHA" ]; then
@@ -26,5 +26,6 @@ else
   gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA"
 fi
 gh release upload "v$VERSION" "$1"/* --repo "$GITHUB_REPOSITORY" --clobber
-gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json url --jq '"Draft release: " + .url' |
-  tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+URL=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+# Named here, not in the notes: those stay when a later run moves the draft.
+echo "Draft release of commit $GITHUB_SHA: $URL" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
