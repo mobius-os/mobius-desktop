@@ -116,5 +116,6 @@ fi
 umask 022
 gpg --armor --export "$RELEASE_KEY" > "$PUBLIC_KEY"
 step "Done"
+echo "GitHub signs the Linux files with the subkey $SUBKEY. If it leaks, that's the one to revoke (README.md, Keys)."
 echo "Delete the .p12 now: $CERTIFICATE"
 echo "Publish the new public key, $PUBLIC_KEY: a copy from before the subkey can't check releases signed on GitHub."

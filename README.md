@@ -197,8 +197,15 @@ the files and puts them on a draft release. Windows joins them once it's switche
    its lock file) and merge that.
 2. Run the workflow. When it asks, look at what changed since the last release, above all in
    `scripts/` and `.github/`, then approve: **the approval lets that code use the keys.**
-3. Test the files of the draft release, add its notes, and publish it. If you made the draft
+3. While Windows is off, build its installer from the same commit (`git checkout` the one the
+   draft names, then `sh scripts/build-windows-signed.sh`, see Sign the Windows installer) and
+   add it to the draft as `Mobius_<version>_x64-setup.exe`.
+4. Test the files of the draft release, add its notes, and publish it. If you made the draft
    first, your notes stay.
+
+To replace a draft after a fix, run the workflow again. It stops if the draft has files from
+the old commit that it didn't build itself, such as that installer: delete them from the draft,
+**Re-run failed jobs**, and add them again once they're built from the new one.
 
 With the draft option off, the files only stay with the run (Summary → Artifacts), so any
 version can be tried. If a signing job fails, such as when Apple is slow, **Re-run failed
@@ -219,9 +226,10 @@ On the Mac that has the keys, once and whenever one is renewed:
     bash scripts/release/set-up-keys.sh <certificate.p12> <.env with the Apple values>
 
 It checks the environment and every key before it saves any. For Linux it saves a subkey of
-the release key that can only sign; the release key itself stays on that Mac. If the subkey
-leaks, revoke it there (`gpg --edit-key <fingerprint>`, `key 1`, `revkey`) and publish the
-public key again.
+the release key that can only sign, and names it at the end; the release key itself stays on
+that Mac. If the subkey leaks, revoke it there and publish the public key again:
+`gpg --edit-key <fingerprint of the release key>`, then `key <ID of the subkey>`, `revkey` and
+`save`. Select it by its ID: its number depends on the key's other subkeys, revoked ones too.
 
 ### Windows
 

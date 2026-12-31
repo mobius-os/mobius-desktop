@@ -31,7 +31,7 @@ works() { # <name> <command...>
 # --- Stand-ins ---------------------------------------------------------------
 cat > "$T/bin/gh" <<'GH'
 #!/usr/bin/env bash
-# Answers from files in $T: tag_sha, releases, environment and branches (JSON), fail_releases.
+# Answers from files in $T: tag_sha, releases, draft, environment and branches (JSON), fail_releases.
 case "$*" in
   "repo view "*) echo me/app ;;
   *"/deployment-branch-policies "*) jq -r "${@: -1}" "$T/branches" ;;
@@ -42,6 +42,7 @@ case "$*" in
   "release list "*) [ ! -e "$T/fail_releases" ] || { echo "no answer"; exit 1; } >&2; jq -r "${@: -1}" "$T/releases" ;;
   "secret set "*"--env release-signing") cat > "$T/secret.$3" ;;
   "secret delete "*) exit 1 ;;
+  "release view "*"--json targetCommitish"* | "release view "*"--json assets"*) jq -r "${@: -1}" "$T/draft" ;;
   "release "*) echo "$*" >> "$T/log" ;;
   *) echo "gh stand-in: $*" >&2; exit 1 ;;
 esac
@@ -91,8 +92,18 @@ stops_with "a tag on another commit is refused" "already names another commit" c
 # --- draft-release.sh ----------------------------------------------------------
 mkdir -p "$T/files" && touch "$T/files/a.dmg"
 draft() { VERSION=1.2.3 bash "$ROOT/scripts/release/draft-release.sh" "$T/files"; }
-: > "$LOG"; works "an existing draft is filled" draft
+on_draft() { # <commit it's for> <its files (JSON)>
+  echo "{\"targetCommitish\":\"$1\",\"assets\":$2}" > "$T/draft"
+}
+on_draft "$SHA" '[{"name":"by-hand.exe"}]'
+: > "$LOG"; works "an existing draft is filled, beside files added for this commit" draft
 ! grep -q "release create" "$LOG" && grep -q "release upload v1.2.3 .*a.dmg" "$LOG" || broken "the existing draft is kept"
+on_draft main '[{"name":"a.dmg"}]'
+: > "$LOG"; works "a draft of another commit moves to this one when all its files are replaced" draft
+grep -q "release edit v1.2.3 .*--target $SHA" "$LOG" || broken "it names this commit"
+on_draft "$(printf 'c%.0s' {1..40})" '[{"name":"a.dmg"},{"name":"by-hand.exe"},{"name":"old.deb"}]'
+: > "$LOG"; stops_with "files of another commit never stay on a draft of this one" "didn't build: by-hand.exe, old.deb." draft
+[ ! -s "$LOG" ] || broken "a stopped draft is left as it was"
 echo '[]' > "$T/releases"; : > "$LOG"; works "a missing draft is made" draft
 grep -q "release create v1.2.3 .*--draft --target $SHA" "$LOG" || broken "it is a draft of this commit"
 echo '[{"tagName":"v1.2.3","isDraft":false}]' > "$T/releases"; : > "$LOG"
@@ -147,6 +158,8 @@ if gpg --homedir "$(mktemp -d "$T/x.XXXX")" --batch --import-options show-only -
   broken "the release key itself is never saved"
 fi
 passed "only the signing subkey is saved, not the release key"
+grep -qF "the subkey $(gpg --list-keys --with-colons | awk -F: '$1 == "sub" { sub_ = 1 } $1 == "fpr" && sub_ { print $10; exit }')" "$T/last" ||
+  broken "it names the subkey to revoke if it leaks"
 
 mkdir -p "$T/built/deb" "$T/built/appimage"
 echo deb > "$T/built/deb/any name.deb"; echo img > "$T/built/appimage/x.AppImage"

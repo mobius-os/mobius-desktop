@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Puts the files in <folder> on the draft release v$VERSION, which it makes if
-# there is none. Notes and files already on a draft stay, except files with the
-# same names. It never publishes.
+# there is none. A draft's notes stay, and so do other files of this commit. It
+# stops if the draft was for another commit and has files this run doesn't
+# replace: they would be published as if they were built from this one. It never
+# publishes.
 #
 #   VERSION=<version> bash scripts/release/draft-release.sh <folder>
 set -euo pipefail
@@ -12,6 +14,15 @@ if [ "$STATE" = none ]; then
   gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
     --title "Möbius $VERSION" --notes "Built from $GITHUB_SHA."
 else
+  WAS_FOR=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
+  if [ "$WAS_FOR" != "$GITHUB_SHA" ]; then
+    OTHERS=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+      while read -r NAME; do [ -e "$1/$NAME" ] || echo "$NAME"; done)
+    if [ -n "$OTHERS" ]; then
+      echo "::error::The draft v$VERSION was for $WAS_FOR and has files this run didn't build: ${OTHERS//$'\n'/, }. Delete them from the draft and re-run this job, then add them again, built from $GITHUB_SHA." >&2
+      exit 1
+    fi
+  fi
   gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA"
 fi
 gh release upload "v$VERSION" "$1"/* --repo "$GITHUB_REPOSITORY" --clobber
